@@ -521,6 +521,13 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     event.preventDefault();
     void attachments.attachFiles(files);
   };
+  // Erros de anexos (tamanho excedido etc.) têm vida curta: somem sozinhos em
+  // 5s se o usuário não anexar nada novo; o botão de enviar nunca fica travado.
+  useEffect(() => {
+    if (!attachments.error) return;
+    const timer = setTimeout(() => attachments.clearError(), 5_000);
+    return () => clearTimeout(timer);
+  }, [attachments.error]);
   const textareaInputRef = useRef<HTMLInputElement | null>(null);
   const streamRef = useRef<MultiColumnStreamHandle | null>(null);
   const columnLayout = useColumnLayout<HTMLDivElement>();

@@ -132,6 +132,8 @@ export function useAttachments() {
     }
   }, []);
 
+  const clearError = useCallback(() => setError(null), []);
+
   const remove = useCallback((id: string) => {
     setItems((previous) => {
       const target = previous.find((item) => item.id === id);
@@ -148,5 +150,5 @@ export function useAttachments() {
     setError(null);
   }, []);
 
-  return { items, processing, error, fileInputRef, openPicker, attachFiles, remove, clear };
+  return { items, processing, error, fileInputRef, openPicker, attachFiles, remove, clear, clearError };
 }
