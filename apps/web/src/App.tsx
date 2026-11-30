@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent
 import { flushSync } from "react-dom";
 import { JsonGrid, LayoutContainer, LayoutItem, useBibliotecaTheme } from "@alexandretorqueti/biblioteca-global-ui";
 import {
-  AddRounded, AutoAwesomeRounded, CallSplitRounded, ChatBubbleOutlineRounded, ChevronRightRounded,
+  AddRounded, AttachmentRounded, AutoAwesomeRounded, CallSplitRounded, ChatBubbleOutlineRounded, ChevronRightRounded,
   ContentCopyRounded, DarkModeRounded, DataObjectRounded, DeleteOutlineRounded, DownloadRounded, EditRounded, GroupRounded, HubRounded, InfoOutlined, KeyboardArrowDownRounded, LightModeRounded, MicRounded, MoreVertRounded, NotificationsNoneRounded, PsychologyRounded,
   MicOffRounded, RefreshRounded, SendRounded, SettingsRounded, SmartToyOutlined, StopCircleRounded,
   TerminalRounded,
@@ -21,6 +21,8 @@ import { GroupsPanel, GroupChatPane, GroupFormDialog, ManageAgentsDialog, useAge
 import { useTextToSpeech } from "./useTextToSpeech";
 import { MessageSpeechButton, MessageSpeechContext } from "./MessageSpeech";
 import { MultiColumnStream, useColumnLayout, useMeasuredHeight, type MultiColumnStreamHandle } from "./MultiColumnStream";
+import { AttachmentPreviews } from "./AttachmentPreviews";
+import { useAttachments, type AttachmentItem } from "./attachments";
 import { parseVoiceCommand, normalizeText } from "./voiceCommands";
 
 const colors = ["#7c6df2", "#24b47e", "#f0a23a", "#4c9ffe", "#e06c9f", "#27b4c8"];
@@ -491,7 +493,7 @@ function speechRecognitionSupported(): boolean {
 
 function ChatPane({ agent, session, messages, loading, processing, streamText, sendShortcut, models, initialDraft = "", onDraftChange, mobile = false, onToggleChats, onShortcutChange, onSend, onModelChange, onAbort, onFork, onShowDetails, ttsEnabled = false, ttsSpeaking = false, ttsSupported = false, onToggleTts, micEnabled = true, onToggleMic, vramVisible = false, vramEnabled = true, onToggleVram, onVoiceNavigate, onVoiceOpenAgent }: {
   agent?: ApiAgent; session?: ApiSession; messages: ApiMessage[]; loading: boolean; processing: boolean; streamText: string; sendShortcut: SendShortcut;
-  models: ApiModel[]; initialDraft?: string; onDraftChange: (text: string) => void; mobile?: boolean; onToggleChats: () => void; onShortcutChange: (shortcut: SendShortcut) => void; onSend: (message: string) => Promise<void>; onModelChange: (modelRef: string) => Promise<void>; onAbort: () => Promise<void>; onFork: () => void; onShowDetails: () => void;
+  models: ApiModel[]; initialDraft?: string; onDraftChange: (text: string) => void; mobile?: boolean; onToggleChats: () => void; onShortcutChange: (shortcut: SendShortcut) => void; onSend: (message: string, attachments?: AttachmentItem[]) => Promise<void>; onModelChange: (modelRef: string) => Promise<void>; onAbort: () => Promise<void>; onFork: () => void; onShowDetails: () => void;
   ttsEnabled?: boolean; ttsSpeaking?: boolean; ttsSupported?: boolean; onToggleTts?: () => void;
   micEnabled?: boolean; onToggleMic?: () => void;
   vramVisible?: boolean; vramEnabled?: boolean; onToggleVram?: () => void;
@@ -507,6 +509,18 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   draftRef.current = draft;
   const submitDraftRef = useRef<() => void>(() => {});
   const updateDraft = (value: string) => { setDraft(value); onDraftChange(value); clearEnterDebounce(); };
+  // Anexos do composer (botão de upload + colagem Ctrl+V).
+  const attachments = useAttachments();
+  const attachmentsRef = useRef<AttachmentItem[]>([]);
+  attachmentsRef.current = attachments.items;
+  // Colagem (Ctrl+V) de arquivos/imagens no composer: captura antes do
+  // default do textarea para a imagem nunca vira texto no rascunho.
+  const handleComposerPaste = (event: React.ClipboardEvent) => {
+    const files = Array.from(event.clipboardData?.files ?? []);
+    if (files.length === 0) return;
+    event.preventDefault();
+    void attachments.attachFiles(files);
+  };
   const textareaInputRef = useRef<HTMLInputElement | null>(null);
   const streamRef = useRef<MultiColumnStreamHandle | null>(null);
   const columnLayout = useColumnLayout<HTMLDivElement>();
@@ -755,16 +769,28 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     // Lê sempre o valor vivo via refs — seguro para o debounce (setTimeout) chamar
     // sem depender de closure de render.
     const text = (draftRef.current || "").trim();
-    if (!text || busyRef.current || loading) return;
+    if (busyRef.current || loading) return;
+    const pendingAttachments = attachmentsRef.current;
+    if (!text && pendingAttachments.length === 0) return;
     setDraft("");
     onDraftChange("");
     streamRef.current?.stickToEnd();
-    await onSend(text);
+    try {
+      await onSend(text || "(anexo)", pendingAttachments.length > 0 ? pendingAttachments : undefined);
+      attachments.clear(); // só libera as previews (e os objectURLs) após o envio terminar
+    } catch (e) {
+      // Falha de envio: devolve o rascunho e mantém os anexos para nova tentativa.
+      setDraft(text);
+      onDraftChange(text);
+      throw e;
+    }
   };
   submitDraftRef.current = submitDraft;
   const sendForm = async (event: FormEvent) => {
     event.preventDefault();
-    await submitDraft();
+    try {
+      await submitDraft();
+    } catch { /* submitDraft já restaura rascunho/anexos e o send já mostra o erro na tela */ }
     // Retorna o foco para o textarea após enviar
     requestAnimationFrame(() => { textareaInputRef.current?.focus(); });
   };
@@ -835,7 +861,15 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     </Stack></Box>
     <MultiColumnStream ref={streamRef} className="stream-mode" layout={columnLayout.layout} items={streamItems} tail={streamTail} loading={loading} composerHeight={composerMeasure.height} />
     <Box className="stream-composer-row" ref={composerMeasure.ref} style={{ width: columnLayout.layout.columnWidth, left: columnLayout.layout.padX }}>
-    <Box component="form" onSubmit={sendForm} className={`composer-wrap${columnLayout.layout.columns > 1 ? " stream-composer" : ""}`}><Paper className="composer" elevation={0}><TextField inputRef={textareaInputRef} multiline maxRows={5} fullWidth placeholder={loading ? "Carregando histórico…" : busy ? `Escreva aqui (o envio só habilita quando ${agent.name} terminar)…` : `Conversar com ${agent.name} nesta sessão…`} disabled={false} value={draft} onChange={(e) => updateDraft(e.target.value)} minRows={1} variant="standard" InputProps={{ disableUnderline: true }} onFocus={() => { if (recognitionRef.current) stopListening(); }} onKeyDown={(event) => {
+    <Box component="form" onSubmit={sendForm} className={`composer-wrap${columnLayout.layout.columns > 1 ? " stream-composer" : ""}`}><Paper className="composer" elevation={0}>
+      <input ref={attachments.fileInputRef} type="file" multiple hidden onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ""; if (files.length > 0) void attachments.attachFiles(files); }} />
+      {(attachments.items.length > 0 || attachments.error || attachments.processing) && (
+        <Box>
+          {attachments.items.length > 0 && <AttachmentPreviews items={attachments.items} onRemove={attachments.remove} />}
+          {attachments.error && <Typography variant="caption" color="error" role="alert" className="attachment-error">{attachments.error}</Typography>}
+        </Box>
+      )}
+      <TextField inputRef={textareaInputRef} multiline maxRows={5} fullWidth onPaste={handleComposerPaste} placeholder={loading ? "Carregando histórico…" : busy ? `Escreva aqui (o envio só habilita quando ${agent.name} terminar)…` : `Conversar com ${agent.name} nesta sessão…`} disabled={false} value={draft} onChange={(e) => updateDraft(e.target.value)} minRows={1} variant="standard" InputProps={{ disableUnderline: true }} onFocus={() => { if (recognitionRef.current) stopListening(); }} onKeyDown={(event) => {
       // Digitar com o teclado encerra o ditado por voz.
       if (recognitionRef.current) stopListening();
       // Regra única de envio, fiel ao atalho configurado:
@@ -901,11 +935,12 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
           <Select className="send-shortcut" size="small" value={sendShortcut} onChange={(event) => onShortcutChange(event.target.value as SendShortcut)} aria-label="Atalho para enviar mensagem"><MenuItem value="enter">Enter envia</MenuItem><MenuItem value="ctrl-enter">Ctrl+Enter envia</MenuItem></Select>
         </Box>
         <Box className="composer-toolbar-right">
+          <Tooltip title="Anexar arquivo (imagens até 5 MB, outros arquivos até 20 MB) — ou cole com Ctrl+V"><IconButton size="small" onClick={attachments.openPicker} disabled={attachments.processing} aria-label="Anexar arquivo"><AttachmentRounded fontSize="small" /></IconButton></Tooltip>
           {micEnabled && <Tooltip title={!speechRecognitionSupported() ? "Ditado por voz não suportado neste navegador (use Chrome/Edge/Safari)" : listening ? (silenceRemainingMs !== null && silenceRemainingMs > 0 ? `Envia em ${Math.ceil(silenceRemainingMs / 1000)}s — clique para cancelar` : "Parar ditado") : "Ditar por voz (6s de silêncio envia; o mic religa após a resposta)"}><span><Box className="mic-wrap">
           {listening && silenceRemainingMs !== null && silenceRemainingMs > 0 && <CircularProgress className={silenceRemainingMs <= 3000 ? "mic-countdown urgent" : "mic-countdown"} variant="determinate" size={46} thickness={3} value={(silenceRemainingMs / DICTATION_SILENCE_MS) * 100} />}
           <IconButton type="button" className={listening ? "mic-button listening" : "mic-button"} onClick={toggleListening} disabled={!speechRecognitionSupported()} aria-label={listening ? "Parar ditado" : "Ditar por voz"}>{listening ? <StopCircleRounded /> : <MicRounded />}</IconButton>
           </Box></span></Tooltip>}
-          <IconButton type="submit" className="send-button" disabled={!draft.trim() || busy || loading}><SendRounded /></IconButton>
+          <IconButton type="submit" className="send-button" disabled={(!draft.trim() && attachments.items.length === 0) || attachments.processing || busy || loading}><SendRounded /></IconButton>
         </Box>
       </Box></Paper></Box></Box></Box>;
 }
@@ -1246,7 +1281,7 @@ function ConsoleApp() {
   } }), [sessionKey, agentId, loadHistory, loadRoot, loadSessions, recoverGatewayStatus, refreshProcessingAgents, refreshSessionMetadata, setSessionProcessing, markNotificationsRead, pushNotification, promotePendingWhenStopped]);
   useEffect(() => { if (!processing || !sessionKey || !selectedSessionAgentId) return; let cancelled = false; let inactiveChecks = 0; let timer: ReturnType<typeof setTimeout> | undefined; const reconcile = async () => { try { const page = await api.sessions(selectedSessionAgentId, 0, 200); const current = page.sessions.find((session) => session.key === sessionKey); if (current?.hasActiveRun) inactiveChecks = 0; else if (current && ++inactiveChecks >= 2) { cancelled = true; setSessionProcessing(sessionKey, false); if (currentSessionKeyRef.current === sessionKey) { setProcessing(false); setRunId(undefined); await Promise.all([loadHistory(sessionKey, selectedSessionAgentId), refreshSessionMetadata(sessionKey, selectedSessionAgentId)]); } } } catch { /* SSE remains authoritative while reconciliation is unavailable. */ } finally { if (!cancelled) timer = setTimeout(() => void reconcile(), 5_000); } }; timer = setTimeout(() => void reconcile(), 4_000); return () => { cancelled = true; if (timer) clearTimeout(timer); }; }, [processing, sessionKey, selectedSessionAgentId, loadHistory, refreshSessionMetadata, setSessionProcessing]);
   const loadMoreSessions = useCallback(() => { if (agentId && sessionsHasMore && !sessionsLoading && !sessionsLoadingMore) void loadSessions(agentId, sessionsNextOffset, true); }, [agentId, sessionsHasMore, sessionsLoading, sessionsLoadingMore, sessionsNextOffset, loadSessions]);
-  const send = async (message: string) => { if (!selectedAgent || !selectedSession) return; ttsResetRef.current(); const targetSessionKey = selectedSession.key; const targetAgentId = sessionAgentId(selectedSession); const effectiveModelRef = modelRefForVram(selectedSession, selectedAgent); const trimmedMessage = message.trim(); if (/^\/model(?:\s|$)/i.test(trimmedMessage)) { const ref = trimmedMessage.replace(/^\/model\s*/i, "").trim(); const targetModel = models.find((model) => `${model.provider}/${model.id}` === ref || model.alias === ref || model.name === ref); const blockedReason = modelSwitchBlockReason(targetModel, selectedSession); if (blockedReason) { setError(blockedReason); return; } } const wasAutoNamed = /^Chat \d+$/i.test(selectedSession.label ?? selectedSession.title ?? ""); const optimistic = { id: clientId(), role: "user" as const, author: "Alexandre", timestamp: Date.now(), content: message }; optimisticMessagesRef.current.set(targetSessionKey, [...(optimisticMessagesRef.current.get(targetSessionKey) ?? []), optimistic]); terminalTextRef.current = undefined; flushSync(() => { setError(""); setSessionProcessing(targetSessionKey, true); setProcessing(true); setMessages((current) => [...current, optimistic]); }); try { const result = await api.send({ sessionKey: targetSessionKey, agentId: targetAgentId, sessionId, message, ...(effectiveModelRef ? { modelRef: effectiveModelRef, ...(vramModelRef ? { vram: vramEnabled } : {}) } : {}) }); if (currentSessionKeyRef.current === targetSessionKey && processingBySessionRef.current.get(targetSessionKey)) setRunId(result.runId); if (/^\/model(?:\s|$)/i.test(message.trim())) { window.setTimeout(() => void refreshSessionMetadata(targetSessionKey, targetAgentId), 300); window.setTimeout(() => void refreshSessionMetadata(targetSessionKey, targetAgentId), 1_200); } else if (wasAutoNamed && !/^\/(?:model|new|fork|abort)/i.test(message.trim())) { const suggested = suggestSessionName(message); if (suggested && suggested !== (selectedSession.label ?? selectedSession.title)) { try { await api.patchSession({ key: targetSessionKey, agentId: targetAgentId, label: suggested }); setSessions((current) => current.map((item) => item.key === targetSessionKey ? { ...item, label: suggested, title: suggested } : item)); } catch { /* renomeio não crítico */ } } } } catch (e) { optimisticMessagesRef.current.set(targetSessionKey, (optimisticMessagesRef.current.get(targetSessionKey) ?? []).filter((item) => item.id !== optimistic.id)); setSessionProcessing(targetSessionKey, false); if (currentSessionKeyRef.current === targetSessionKey) { setProcessing(false); setRunId(undefined); setError(e instanceof Error ? e.message : String(e)); await loadHistory(targetSessionKey, targetAgentId); } } };
+  const send = async (message: string, pendingAttachments?: AttachmentItem[]) => { if (!selectedAgent || !selectedSession) return; ttsResetRef.current(); const targetSessionKey = selectedSession.key; const targetAgentId = sessionAgentId(selectedSession); const effectiveModelRef = modelRefForVram(selectedSession, selectedAgent); const trimmedMessage = message.trim(); if (/^\/model(?:\s|$)/i.test(trimmedMessage)) { const ref = trimmedMessage.replace(/^\/model\s*/i, "").trim(); const targetModel = models.find((model) => `${model.provider}/${model.id}` === ref || model.alias === ref || model.name === ref); const blockedReason = modelSwitchBlockReason(targetModel, selectedSession); if (blockedReason) { setError(blockedReason); return; } } const wasAutoNamed = /^Chat \d+$/i.test(selectedSession.label ?? selectedSession.title ?? ""); const optimistic = { id: clientId(), role: "user" as const, author: "Alexandre", timestamp: Date.now(), content: message }; optimisticMessagesRef.current.set(targetSessionKey, [...(optimisticMessagesRef.current.get(targetSessionKey) ?? []), optimistic]); terminalTextRef.current = undefined; flushSync(() => { setError(""); setSessionProcessing(targetSessionKey, true); setProcessing(true); setMessages((current) => [...current, optimistic]); }); try { const result = await api.send({ sessionKey: targetSessionKey, agentId: targetAgentId, sessionId, message, ...(pendingAttachments && pendingAttachments.length > 0 ? { attachments: pendingAttachments.map((item) => ({ name: item.name, mimeType: item.mimeType, content: item.base64 })) } : {}), ...(effectiveModelRef ? { modelRef: effectiveModelRef, ...(vramModelRef ? { vram: vramEnabled } : {}) } : {}) }); if (currentSessionKeyRef.current === targetSessionKey && processingBySessionRef.current.get(targetSessionKey)) setRunId(result.runId); if (/^\/model(?:\s|$)/i.test(message.trim())) { window.setTimeout(() => void refreshSessionMetadata(targetSessionKey, targetAgentId), 300); window.setTimeout(() => void refreshSessionMetadata(targetSessionKey, targetAgentId), 1_200); } else if (wasAutoNamed && !/^\/(?:model|new|fork|abort)/i.test(message.trim())) { const suggested = suggestSessionName(message); if (suggested && suggested !== (selectedSession.label ?? selectedSession.title)) { try { await api.patchSession({ key: targetSessionKey, agentId: targetAgentId, label: suggested }); setSessions((current) => current.map((item) => item.key === targetSessionKey ? { ...item, label: suggested, title: suggested } : item)); } catch { /* renomeio não crítico */ } } } } catch (e) { optimisticMessagesRef.current.set(targetSessionKey, (optimisticMessagesRef.current.get(targetSessionKey) ?? []).filter((item) => item.id !== optimistic.id)); setSessionProcessing(targetSessionKey, false); if (currentSessionKeyRef.current === targetSessionKey) { setProcessing(false); setRunId(undefined); setError(e instanceof Error ? e.message : String(e)); await loadHistory(targetSessionKey, targetAgentId); } } };
   const abort = async () => { if (!selectedSession) return; await api.abort({ sessionKey: selectedSession.key, agentId: sessionAgentId(selectedSession), runId }); };
   const nextChatNumber = (targetAgentId: string) => { const existing = sessions.filter((session) => sessionAgentId(session) === targetAgentId && /^Chat \d+$/i.test(session.label ?? session.title ?? "")); const used = new Set(existing.map((session) => Number((session.label ?? session.title ?? "").match(/\d+/)?.[0] ?? 0))); let n = 1; while (used.has(n)) n += 1; return n; };
   const create = async (targetAgentId?: string) => { const target = agents.find((agent) => agent.id === (targetAgentId ?? agentId)); if (!target) return; const label = `Chat ${String(nextChatNumber(target.id)).padStart(2, "0")}`; try { const result = await api.createSession({ agentId: target.id, label }); await loadSessions(target.id); setSessionKey(result.key); } catch (e) { setError(e instanceof Error ? e.message : String(e)); } };

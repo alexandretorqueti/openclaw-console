@@ -743,12 +743,17 @@ app.post("/api/chat/send", async (request) => {
   // schema fechado e rejeitaria campos extras, então são removidos do payload.
   const { vram, modelRef, ...chatParams } = body;
   if (vram !== undefined) await applyVramLoading(vram, modelRef);
+  // Anexos do console: o BFF traduz para a forma do Gateway ({type, mimeType,
+  // fileName, content: base64}) — o schema do Gateway é permissivo, mas a
+  // forma canônica garante a normalização certa. A validação de tamanho
+  // (20MB/arquivo) e rejeição de payload inválido acontece no próprio Gateway.
+  const attachments = body.attachments?.map((attachment) => ({ type: "file", mimeType: attachment.mimeType, fileName: attachment.name, content: attachment.content }));
   // Provider local (lmstudio/*): garante o modelo carregado ANTES de acionar o
   // Gateway — se a carga falhar, despeja ociosos e tenta de novo; falha final
   // vira 503 claro em vez de run travado em OOM no agente.
   const localModelId = localModelManager.idFromRef(modelRef);
   if (localModelId) await localModelManager.ensure(localModelId, body.sessionKey);
-  const payload = record(await rpc("chat.send", { ...chatParams, agentId: canonicalAgentId(body.sessionKey, body.agentId), idempotencyKey: body.idempotencyKey ?? randomUUID() }));
+  const payload = record(await rpc("chat.send", { ...chatParams, ...(attachments ? { attachments } : {}), agentId: canonicalAgentId(body.sessionKey, body.agentId), idempotencyKey: body.idempotencyKey ?? randomUUID() }));
   const runId = typeof payload.runId === "string" ? payload.runId : undefined;
   if (!runId) throw new Error("Gateway did not return a runId");
   return { runId, ...(typeof payload.status === "string" ? { status: payload.status } : {}) };

@@ -176,6 +176,38 @@ button, input, textarea { font: inherit; }
   overflow: hidden;
   box-shadow: 0 12px 38px rgba(0, 0, 0, .18) !important;
 }
+/* ------------------ Anexos (previews acima do campo) ------------------ */
+.attachment-previews {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 12px 0;
+}
+.attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+  padding: 3px 4px 3px 6px;
+  border-radius: 8px;
+  background: rgba(30, 38, 60, .65);
+  border: 1px solid rgba(130, 141, 177, .22);
+}
+.attachment-thumbnail {
+  width: 34px;
+  height: 34px;
+  object-fit: cover;
+  border-radius: 5px;
+  flex: 0 0 auto;
+}
+.attachment-file-icon { width: 34px; height: 34px; display: inline-flex; align-items: center; justify-content: center; color: #9aa3bd; flex: 0 0 auto; }
+.attachment-chip-meta { min-width: 0; display: flex; flex-direction: column; }
+.attachment-chip-name { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attachment-chip-size { line-height: 1.2; }
+.attachment-remove { width: 22px; height: 22px; min-width: 22px; }
+.attachment-error { padding: 0 12px 0; }
+.theme-claro .attachment-chip { background: #eef1f7; border-color: rgba(42, 51, 78, .18); }
+.theme-claro .attachment-file-icon { color: #5a6580; }
 /* ------------------ Área de escrita (esquerda) ------------------ */
 /* O campo de texto pega toda a largura restante e estica até a altura do container.
    fundo próprio distinto da coluna de controles; clicar em qualquer ponto ativa o campo. */

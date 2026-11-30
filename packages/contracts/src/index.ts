@@ -378,7 +378,16 @@ export const ChatSendRequestSchema = z
     thinking: z.string().trim().min(1).optional(),
     fastMode: z.union([z.boolean(), z.literal("auto")]).optional(),
     timeoutMs: z.number().int().min(0).max(3_600_000).optional(),
-    attachments: z.array(z.unknown()).max(20).optional(),
+    // Anexos do console (upload/colagem no composer): base64 puro (sem prefixo
+    // data:) — a mesma forma que o Gateway aceita em chat.send attachments.
+    // Limite por arquivo do Gateway: 20MB (imagens grandes viram referência).
+    attachments: z.array(
+      z.object({
+        name: z.string().trim().min(1).max(255),
+        mimeType: z.string().trim().min(1).max(200),
+        content: z.string().trim().min(1).max(40_000_000),
+      }).strict()
+    ).max(20).optional(),
     // Idempotency key supplied by the caller (the motor kernel generates its own UUID
     // for retries). Optional: when absent the BFF generates one server-side.
     idempotencyKey: z.string().trim().min(1).max(128).optional(),
