@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AddRounded, CloudOutlined, DeleteOutlineRounded, DesktopWindowsRounded, AllInboxRounded, EditRounded,
-  MemoryRounded, PlayArrowRounded, RefreshRounded, StorageRounded, StopCircleRounded,
+  ExpandLessRounded, ExpandMoreRounded, MemoryRounded, PlayArrowRounded, RefreshRounded, StorageRounded, StopCircleRounded,
 } from "@mui/icons-material";
 import {
   Alert, Box, Button, Chip, CircularProgress, Dialog, DialogActions, DialogContent,
@@ -18,6 +18,18 @@ const LOCATION_LABEL: Record<ProviderModel["location"], string> = {
   vram: "VRAM", ram: "RAM", mixed: "VRAM+RAM", cloud: "nuvem", unknown: "—",
 };
 const REFRESH_MS = 20_000;
+const COLLAPSE_KEY = "openclaw…psed";
+
+/** "Ativo" = backend responde OU o container está rodando (vai antes na lista). */
+function isProviderActive(provider: ProviderInfo): boolean {
+  return Boolean(provider.reachable) || provider.container?.state === "running";
+}
+function readCollapsed(): Set<string> {
+  try {
+    const raw = JSON.parse(localStorage.getItem(COLLAPSE_KEY) ?? "[]") as unknown;
+    return Array.isArray(raw) ? new Set(raw.filter((item): item is string => typeof item === "string")) : new Set();
+  } catch { return new Set(); }
+}
 
 type ParamRow = { key: string; value: string; remove?: boolean };
 
@@ -54,7 +66,17 @@ export function ProvidersPanel({ onError }: { onError: (message: string) => void
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
   const [editing, setEditing] = useState<{ provider: ProviderInfo; model: ProviderModel } | null>(null);
+  const [collapsed, setCollapsed] = useState<Set<string>>(readCollapsed);
   const loadRef = useRef(0);
+
+  const toggleCollapsed = useCallback((id: string) => {
+    setCollapsed((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      try { localStorage.setItem(COLLAPSE_KEY, JSON.stringify([...next])); } catch { /* quota: só perde a preferência local */ }
+      return next;
+    });
+  }, []);
 
   const load = useCallback(async () => {
     const ticket = ++loadRef.current;
@@ -103,18 +125,20 @@ export function ProvidersPanel({ onError }: { onError: (message: string) => void
     {data && data.providers.length === 0 && <Alert severity="info" sx={{ mb: 2 }}>Nenhum provider encontrado na config do Gateway (models.providers).</Alert>}
     {data && !data.docker.available && <Alert severity="warning" sx={{ mb: 2 }} icon={false}>Controle de containers indisponível ({data.docker.error ?? "socket não montado"}). A tela segue em modo consulta; para habilitar start/stop, recrie o container com a montagem do Docker socket (compose.yaml).</Alert>}
     <Box className="providers-grid">
-      {(data?.providers ?? []).map((provider) => <ProviderCard key={provider.id} provider={provider} busy={busy === provider.id} dockerAvailable={Boolean(data?.docker.available)} onAction={containerAction} onEditModel={(model) => setEditing({ provider, model })} />)}
+      {(data?.providers ?? []).slice().sort((a, b) => Number(isProviderActive(b)) - Number(isProviderActive(a)) || a.id.localeCompare(b.id)).map((provider) => <ProviderCard key={provider.id} provider={provider} busy={busy === provider.id} dockerAvailable={Boolean(data?.docker.available)} collapsed={collapsed.has(provider.id)} onToggleCollapsed={() => toggleCollapsed(provider.id)} onAction={containerAction} onEditModel={(model) => setEditing({ provider, model })} />)}
     </Box>
     {editing && <ModelParamsDialog provider={editing.provider} model={editing.model} onClose={() => setEditing(null)} onSaved={() => { setEditing(null); window.setTimeout(() => void load(), 400); }} onError={onError} />}
   </Box>;
 }
 
-function ProviderCard({ provider, busy, dockerAvailable, onAction, onEditModel }: {
+function ProviderCard({ provider, busy, dockerAvailable, collapsed, onToggleCollapsed, onAction, onEditModel }: {
   provider: ProviderInfo; busy: boolean; dockerAvailable: boolean;
+  collapsed: boolean; onToggleCollapsed: () => void;
   onAction: (provider: ProviderInfo, action: "start" | "stop") => void;
   onEditModel: (model: ProviderModel) => void;
 }) {
   const container = provider.container;
+  const loadedCount = provider.models.filter((model) => model.loaded === true).length;
   const chip = container ? stateChip(container.state) : provider.kind === "cloud" ? { label: "—", color: "default" as const } : { label: provider.reachable ? "online" : "fora do ar", color: provider.reachable ? "success" as const : "error" as const };
   const running = container?.state === "running";
   return <Box className="provider-card">
@@ -132,8 +156,16 @@ function ProviderCard({ provider, busy, dockerAvailable, onAction, onEditModel }
           <Button size="small" variant={running ? "outlined" : "contained"} color="primary" startIcon={busy ? <CircularProgress size={14} /> : <PlayArrowRounded />} disabled={busy || running} onClick={() => onAction(provider, "start")}>Iniciar</Button>
           <Button size="small" variant="outlined" color="error" startIcon={busy ? <CircularProgress size={14} /> : <StopCircleRounded />} disabled={busy || !running} onClick={() => onAction(provider, "stop")}>Parar</Button>
         </>}
+        <Tooltip title={collapsed ? "Expandir" : "Minimizar"}>
+          <IconButton size="small" onClick={onToggleCollapsed} aria-label={collapsed ? `Expandir ${provider.id}` : `Minimizar ${provider.id}`}>
+            {collapsed ? <ExpandMoreRounded /> : <ExpandLessRounded />}
+          </IconButton>
+        </Tooltip>
       </Stack>
     </Stack>
+    {collapsed ? <Typography variant="caption" color="text.secondary">
+      {provider.models.length} modelo{provider.models.length === 1 ? "" : "s"}{provider.models.length > 0 ? ` · ${loadedCount} carregado${loadedCount === 1 ? "" : "s"}` : ""}
+    </Typography> : <>
     <Typography variant="caption" color="text.secondary" sx={{ display: "block", wordBreak: "break-all" }}>
       {provider.api}{provider.baseUrl ? ` · ${provider.baseUrl}` : ""}{container?.image ? ` · ${container.image}` : ""}
     </Typography>
@@ -159,6 +191,7 @@ function ProviderCard({ provider, busy, dockerAvailable, onAction, onEditModel }
         <Tooltip title="Editar parâmetros de runtime (config do Gateway)"><IconButton size="small" onClick={() => onEditModel(model)} aria-label={`Editar params de ${model.id}`}><EditRounded fontSize="small" /></IconButton></Tooltip>
       </Box>)}
     </Box>
+    </>}
   </Box>;
 }
 
