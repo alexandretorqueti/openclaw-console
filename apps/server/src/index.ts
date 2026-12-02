@@ -672,10 +672,14 @@ async function buildProvidersSnapshot({ config, containers, dockerError, session
   const trackerRate = runActivity.tokPerSecByProvider(now);
   const trackerLast = runActivity.lastUsedByProvider(now);
   const trackerActive: { providerId: string; ref?: string; sessionKey: string }[] = [];
+  const trackerRunBySession = new Map<string, { startedAt: number; lastDeltaAt: number; chars: number }>();
   for (const run of runActivity.active()) {
+    trackerRunBySession.set(run.sessionKey, { startedAt: run.startedAt, lastDeltaAt: run.lastDeltaAt, chars: run.chars });
     const hint = runActivity.modelHint(run.sessionKey);
     if (hint) trackerActive.push({ providerId: providerIdOf(hint).toLowerCase(), ref: hint.toLowerCase(), sessionKey: run.sessionKey });
   }
+  const sessionRates = runActivity.rateBySession(now);
+  const finishedRecent = runActivity.recentlyFinished(15 * 60_000, now);
   const sessionsByProvider = new Map<string, ProvidersSnapshotSession[]>();
   for (const session of sessions) {
     const model = (session.model ?? "").trim();
@@ -795,6 +799,72 @@ async function buildProvidersSnapshot({ config, containers, dockerError, session
       lastUsedAt: lastUsedAt > 0 ? lastUsedAt : null,
     };
 
+    // Chamadas individuais (runs): ativas de qualquer canal (sessions.list) +
+    // as que passaram pelo BFF (tem startedAt e rate) + encerradas ha pouco.
+    const runViews: {
+      sessionKey: string; agentId?: string; modelRef?: string; state: "running" | "finished";
+      startedAt: number | null; lastActivityAt: number | null; endedAt?: number;
+      approxTokPerSec: number | null; usedTokens: number | null; windowTokens: number | null;
+    }[] = [];
+    const seenRuns = new Set<string>();
+    const agentOf = (key: string): string | undefined => (key.startsWith("agent:") ? key.split(":")[1] || undefined : undefined);
+    const roundRate = (value: number | undefined) => (value != null ? Math.round(value * 10) / 10 : null);
+    for (const session of activeSessions) {
+      const tracked = trackerRunBySession.get(session.key);
+      const model = (session.model ?? "").trim();
+      const ref = model.includes("/") ? model : session.modelProvider && model ? `${session.modelProvider}/${model}` : undefined;
+      const last = Math.max(session.updatedAt ?? 0, tracked?.lastDeltaAt ?? 0);
+      runViews.push({
+        sessionKey: session.key,
+        agentId: agentOf(session.key),
+        ...(ref ? { modelRef: ref } : {}),
+        state: "running",
+        startedAt: tracked?.startedAt ?? null,
+        lastActivityAt: last || null,
+        approxTokPerSec: roundRate(sessionRates.get(session.key)),
+        usedTokens: session.totalTokens ?? null,
+        windowTokens: session.contextTokens ?? null,
+      });
+      seenRuns.add(session.key);
+    }
+    for (const run of trackerExtra) {
+      if (seenRuns.has(run.sessionKey)) continue;
+      const tracked = trackerRunBySession.get(run.sessionKey);
+      if (!tracked) continue;
+      runViews.push({
+        sessionKey: run.sessionKey,
+        agentId: agentOf(run.sessionKey),
+        ...(run.ref ? { modelRef: run.ref } : {}),
+        state: "running",
+        startedAt: tracked.startedAt,
+        lastActivityAt: tracked.lastDeltaAt,
+        approxTokPerSec: roundRate(sessionRates.get(run.sessionKey)),
+        usedTokens: Math.round(tracked.chars / 4),
+        windowTokens: null,
+      });
+      seenRuns.add(run.sessionKey);
+    }
+    for (const fin of finishedRecent) {
+      if (seenRuns.has(fin.sessionKey)) continue;
+      if (!fin.modelRef || providerIdOf(fin.modelRef).toLowerCase() !== providerKey) continue;
+      const seconds = Math.max(0.5, (fin.endedAt - fin.startedAt) / 1000);
+      runViews.push({
+        sessionKey: fin.sessionKey,
+        agentId: agentOf(fin.sessionKey),
+        modelRef: fin.modelRef,
+        state: "finished",
+        startedAt: fin.startedAt,
+        lastActivityAt: fin.endedAt,
+        endedAt: fin.endedAt,
+        approxTokPerSec: roundRate(fin.chars / 4 / seconds),
+        usedTokens: Math.round(fin.chars / 4),
+        windowTokens: null,
+      });
+      seenRuns.add(fin.sessionKey);
+    }
+    runViews.sort((a, b) => (a.state === b.state ? (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0) : a.state === "running" ? -1 : 1));
+    const runs = runViews.slice(0, 12);
+
     return {
       id: provider.id,
       ...(provider.api ? { api: provider.api } : {}),
@@ -811,6 +881,7 @@ async function buildProvidersSnapshot({ config, containers, dockerError, session
         },
       } : {}),
       activity,
+      ...(runs.length > 0 ? { runs } : {}),
       models,
     };
   }));

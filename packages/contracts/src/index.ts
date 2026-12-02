@@ -624,6 +624,24 @@ export const ProviderModelSchema = z
   .strict();
 export type ProviderModel = z.infer<typeof ProviderModelSchema>;
 
+/** Uma chamada de modelo observada pelo console (run do Gateway no provider). */
+export const ProviderRunSchema = z
+  .object({
+    sessionKey: NonEmptyStringSchema,
+    agentId: z.string().trim().min(1).optional(),
+    modelRef: z.string().trim().min(1).optional(),
+    state: z.enum(["running", "finished"]),
+    startedAt: z.number().nullable().optional(),
+    lastActivityAt: z.number().nullable().optional(),
+    endedAt: z.number().nullable().optional(),
+    /** tok/s estimado (chars do stream) — null quando o canal não passa pelo BFF. */
+    approxTokPerSec: z.number().nullable().optional(),
+    usedTokens: z.number().nullable().optional(),
+    windowTokens: z.number().nullable().optional(),
+  })
+  .strict();
+export type ProviderRun = z.infer<typeof ProviderRunSchema>;
+
 /** Atividade ao vivo de um provider (runs do Gateway via sessions.list + tracker do BFF). */
 export const ProviderActivitySchema = z
   .object({
@@ -667,6 +685,8 @@ export const ProviderInfoSchema = z
     reachable: z.boolean(),
     container: ProviderContainerSchema.optional(),
     activity: ProviderActivitySchema.optional(),
+    /** Chamadas individuais (runs) neste provider, ativos primeiro. */
+    runs: z.array(ProviderRunSchema).optional(),
     models: z.array(ProviderModelSchema),
     error: z.string().trim().min(1).optional(),
   })

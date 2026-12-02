@@ -62,3 +62,32 @@ test("sweep remove runs stale e hints vencidos", () => {
   assert.equal(activity.active().length, 0);
   assert.equal(activity.modelHint(KEY), undefined);
 });
+
+test("recentlyFinished registra run encerrado com inicio/fim/chars", () => {
+  const activity = new RunActivity();
+  activity.noteSend("agent:x:s-9", "vllm/m", 0);
+  activity.noteChat({ runId: "r9", sessionKey: "agent:x:s-9", state: "delta", deltaText: "abcd".repeat(10) }, 1_000);
+  activity.noteChat({ runId: "r9", sessionKey: "agent:x:s-9", state: "final" }, 6_000);
+  assert.equal(activity.active().length, 0);
+  const finished = activity.recentlyFinished(15 * 60_000, 7_000);
+  assert.equal(finished.length, 1);
+  assert.equal(finished[0].sessionKey, "agent:x:s-9");
+  assert.equal(finished[0].modelRef, "vllm/m");
+  assert.equal(finished[0].startedAt, 1_000);
+  assert.equal(finished[0].endedAt, 6_000);
+  assert.equal(finished[0].chars, 40);
+  assert.equal(activity.recentlyFinished(15 * 60_000, 6_000 + 16 * 60_000).length, 0);
+});
+
+test("rateBySession estimativa tok/s por sessao do tracker", () => {
+  const activity = new RunActivity();
+  const bloco = "xabuna";
+  activity.noteSend("agent:x:s-1", "vllm/a", 0);
+  activity.noteChat({ runId: "ra", sessionKey: "agent:x:s-1", state: "delta", deltaText: bloco.repeat(400) }, 1_000);
+  activity.noteChat({ runId: "ra", sessionKey: "agent:x:s-1", state: "delta", deltaText: bloco }, 11_000);
+  const rate = activity.rateBySession(11_000).get("agent:x:s-1");
+  // 2406 chars ~ 601 tokens em ~10s => ~60 tok/s
+  assert.ok(rate !== undefined && rate > 55 && rate < 65, "rate fora do esperado");
+  activity.noteChat({ runId: "rb", sessionKey: "agent:x:s-2", state: "delta", deltaText: "oi" }, 11_000);
+  assert.equal(activity.rateBySession(11_000).has("agent:x:s-2"), false);
+});

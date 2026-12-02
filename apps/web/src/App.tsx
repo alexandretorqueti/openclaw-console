@@ -1372,7 +1372,7 @@ function ConsoleApp() {
     onSelectNotification={openNotification}
     onMarkAllRead={() => void markNotificationsRead(notifications.map((item) => item.session))} />
     {view === "agents" ? <AgentManagement agents={agents} models={models} status={status} loading={loading} onRefresh={loadRoot} onError={setError} />
-    : view === "providers" ? <ProvidersPanel onError={setError} />
+    : view === "providers" ? <ProvidersPanel onError={setError} onOpenSession={(key) => { const targetAgent = agentIdFromSessionKey(key); if (targetAgent) setAgentId(targetAgent); setSessionKey(key); setView("conversations"); }} />
     : view === "groups" ? <>
       <GroupsPanel
         groups={groupState.groups}

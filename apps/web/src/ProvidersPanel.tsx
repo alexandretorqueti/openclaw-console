@@ -4,7 +4,7 @@
 // editor de params de runtime por modelo (agents.defaults.models[ref].params).
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  AddRounded, ArticleRounded, BoltRounded, CloudOutlined, DeleteOutlineRounded, DesktopWindowsRounded, AllInboxRounded, DownloadRounded, EditRounded,
+  AddRounded, ArticleRounded, BoltRounded, ChatBubbleOutlineRounded, CheckCircleOutlineRounded, CloudOutlined, DeleteOutlineRounded, DesktopWindowsRounded, AllInboxRounded, DownloadRounded, EditRounded,
   ExpandLessRounded, ExpandMoreRounded, MemoryRounded, PauseRounded, PlayArrowRounded, RefreshRounded, CloseRounded, StorageRounded, StopCircleRounded,
 } from "@mui/icons-material";
 import {
@@ -12,7 +12,7 @@ import {
   DialogTitle, Drawer, IconButton, LinearProgress, Stack, TextField, Tooltip, Typography,
 } from "@mui/material";
 import { api } from "./api";
-import type { ProviderInfo, ProviderModel, ProvidersResponse } from "@alexandretorqueti/openclaw-console-contracts";
+import type { ProviderInfo, ProviderModel, ProviderRun, ProvidersResponse } from "@alexandretorqueti/openclaw-console-contracts";
 
 const LOCATION_LABEL: Record<ProviderModel["location"], string> = {
   vram: "VRAM", ram: "RAM", mixed: "VRAM+RAM", cloud: "nuvem", unknown: "—",
@@ -29,6 +29,65 @@ function readCollapsed(): Set<string> {
     const raw = JSON.parse(localStorage.getItem(COLLAPSE_KEY) ?? "[]") as unknown;
     return Array.isArray(raw) ? new Set(raw.filter((item): item is string => typeof item === "string")) : new Set();
   } catch { return new Set(); }
+}
+
+// ── Chamadas (runs) ────────────────────────────────────────────────────────
+// Cada linha é UMA chamada de modelo observada pelo console: sessão de origem,
+// modelo, tok/s estimado, contexto e tempo. O log do drawer pode ser filtrado
+// pela janela de tempo da chamada selecionada.
+
+function runLabels(key: string): { agent?: string; tail: string } {
+  if (key.startsWith("agent:")) {
+    const parts = key.split(":");
+    return { agent: parts[1], tail: parts.slice(2).join(":") || key };
+  }
+  return { tail: key };
+}
+function fmtAgo(ts: number, now = Date.now()): string {
+  const s = Math.max(0, Math.round((now - ts) / 1000));
+  if (s < 5) return "agora";
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.round(s / 60)}min`;
+  return `${Math.round(s / 3600)}h`;
+}
+function fmtSpan(startMs: number, endMs: number): string {
+  const s = Math.max(1, Math.round((endMs - startMs) / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}min${s % 60 >= 30 ? " e 1/2" : ""}`;
+  return `${(s / 3600).toFixed(1)}h`;
+}
+
+function RunRow({ run, onOpenSession, onOpenLog }: { run: ProviderRun; onOpenSession: (sessionKey: string) => void; onOpenLog: (runKey: string) => void }) {
+  const { agent, tail } = runLabels(run.sessionKey);
+  const running = run.state === "running";
+  const now = Date.now();
+  const time = running
+    ? run.startedAt ? fmtSpan(run.startedAt, now) : run.lastActivityAt ? `há ${fmtAgo(run.lastActivityAt, now)}` : "—"
+    : run.startedAt && run.endedAt ? fmtSpan(run.startedAt, run.endedAt) : `há ${fmtAgo(run.endedAt ?? run.lastActivityAt ?? now, now)}`;
+  const modelLabel = run.modelRef ? run.modelRef.split("/").slice(1).join("/") || run.modelRef : undefined;
+  return <Box className={running ? "provider-run-row provider-run-active" : "provider-run-row"}>
+    <Tooltip title={run.sessionKey}>
+      <Stack direction="row" spacing={0.6} alignItems="center" sx={{ minWidth: 0, flex: 1 }}>
+        {running
+          ? <BoltRounded fontSize="small" className="pulse-chip" sx={{ color: "success.main" }} />
+          : <CheckCircleOutlineRounded sx={{ fontSize: 18, opacity: 0.5 }} />}
+        <Typography variant="body2" noWrap sx={{ fontWeight: running ? 700 : 500, opacity: running ? 1 : 0.7 }}>
+          {agent ? `${agent} · ` : ""}{tail}
+        </Typography>
+      </Stack>
+    </Tooltip>
+    {modelLabel && <Chip size="small" variant="outlined" label={modelLabel} sx={{ fontSize: 11, height: 20, maxWidth: 160 }} />
+    }
+    {run.approxTokPerSec != null && <Tooltip title="tok/s estimado pelo stream do console (chars/4)"><Typography variant="caption" sx={{ opacity: 0.85, whiteSpace: "nowrap" }}>≈{run.approxTokPerSec}/s</Typography></Tooltip>}
+    {run.usedTokens != null && run.windowTokens != null && run.windowTokens > 0 && <Typography variant="caption" sx={{ opacity: 0.75, whiteSpace: "nowrap" }}>ctx {fmtK(run.usedTokens)}/{fmtK(run.windowTokens)}</Typography>}
+    <Typography variant="caption" sx={{ opacity: 0.7, minWidth: 46, textAlign: "right", whiteSpace: "nowrap" }}>{time}</Typography>
+    <Tooltip title="Abrir esta conversa">
+      <IconButton size="small" onClick={() => onOpenSession(run.sessionKey)} aria-label="Abrir conversa"><ChatBubbleOutlineRounded fontSize="small" /></IconButton>
+    </Tooltip>
+    <Tooltip title="Log do container nesta janela de tempo">
+      <IconButton size="small" onClick={() => onOpenLog(run.sessionKey)} aria-label="Log desta chamada"><ArticleRounded fontSize="small" /></IconButton>
+    </Tooltip>
+  </Box>;
 }
 
 type ParamRow = { key: string; value: string; remove?: boolean };
@@ -66,12 +125,12 @@ function fmtK(value: number): string {
   return String(Math.round(value));
 }
 
-export function ProvidersPanel({ onError }: { onError: (message: string) => void }) {
+export function ProvidersPanel({ onError, onOpenSession }: { onError: (message: string) => void; onOpenSession: (sessionKey: string) => void }) {
   const [data, setData] = useState<ProvidersResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
   const [editing, setEditing] = useState<{ provider: ProviderInfo; model: ProviderModel } | null>(null);
-  const [logsProviderId, setLogsProviderId] = useState<string | null>(null);
+  const [logTarget, setLogTarget] = useState<{ providerId: string; runKey?: string } | null>(null);
   const [collapsed, setCollapsed] = useState<Set<string>>(readCollapsed);
   const loadRef = useRef(0);
 
@@ -131,19 +190,25 @@ export function ProvidersPanel({ onError }: { onError: (message: string) => void
     {data && data.providers.length === 0 && <Alert severity="info" sx={{ mb: 2 }}>Nenhum provider encontrado na config do Gateway (models.providers).</Alert>}
     {data && !data.docker.available && <Alert severity="warning" sx={{ mb: 2 }} icon={false}>Controle de containers indisponível ({data.docker.error ?? "socket não montado"}). A tela segue em modo consulta; para habilitar start/stop, recrie o container com a montagem do Docker socket (compose.yaml).</Alert>}
     <Box className="providers-grid">
-      {(data?.providers ?? []).slice().sort((a, b) => Number(isProviderActive(b)) - Number(isProviderActive(a)) || a.id.localeCompare(b.id)).map((provider) => <ProviderCard key={provider.id} provider={provider} busy={busy === provider.id} dockerAvailable={Boolean(data?.docker.available)} collapsed={collapsed.has(provider.id)} onToggleCollapsed={() => toggleCollapsed(provider.id)} onAction={containerAction} onEditModel={(model) => setEditing({ provider, model })} onOpenLogs={(target) => setLogsProviderId(target.id)} />)}
+      {(data?.providers ?? []).slice().sort((a, b) => Number(isProviderActive(b)) - Number(isProviderActive(a)) || a.id.localeCompare(b.id)).map((provider) => <ProviderCard key={provider.id} provider={provider} busy={busy === provider.id} dockerAvailable={Boolean(data?.docker.available)} collapsed={collapsed.has(provider.id)} onToggleCollapsed={() => toggleCollapsed(provider.id)} onAction={containerAction} onEditModel={(model) => setEditing({ provider, model })} onOpenLogs={(target, runKey) => setLogTarget({ providerId: target.id, ...(runKey ? { runKey } : {}) })} onOpenSession={onOpenSession} />)}
     </Box>
     {editing && <ModelParamsDialog provider={editing.provider} model={editing.model} onClose={() => setEditing(null)} onSaved={() => { setEditing(null); window.setTimeout(() => void load(), 400); }} onError={onError} />}
-    {logsProviderId && <LogsDrawer provider={(data?.providers ?? []).find((entry) => entry.id === logsProviderId) ?? { id: logsProviderId, kind: "container", reachable: false, models: [] }} onClose={() => setLogsProviderId(null)} />}
+    {logTarget && <LogsDrawer
+      key={`${logTarget.providerId}:${logTarget.runKey ?? ""}`}
+      provider={(data?.providers ?? []).find((entry) => entry.id === logTarget.providerId) ?? { id: logTarget.providerId, kind: "container", reachable: false, models: [] }}
+      initialRunKey={logTarget.runKey}
+      onClose={() => setLogTarget(null)}
+    />}
   </Box>;
 }
 
-function ProviderCard({ provider, busy, dockerAvailable, collapsed, onToggleCollapsed, onAction, onEditModel, onOpenLogs }: {
+function ProviderCard({ provider, busy, dockerAvailable, collapsed, onToggleCollapsed, onAction, onEditModel, onOpenLogs, onOpenSession }: {
   provider: ProviderInfo; busy: boolean; dockerAvailable: boolean;
   collapsed: boolean; onToggleCollapsed: () => void;
   onAction: (provider: ProviderInfo, action: "start" | "stop") => void;
   onEditModel: (model: ProviderModel) => void;
-  onOpenLogs: (provider: ProviderInfo) => void;
+  onOpenLogs: (provider: ProviderInfo, runKey?: string) => void;
+  onOpenSession: (sessionKey: string) => void;
 }) {
   const container = provider.container;
   const loadedCount = provider.models.filter((model) => model.loaded === true).length;
@@ -186,6 +251,10 @@ function ProviderCard({ provider, busy, dockerAvailable, collapsed, onToggleColl
       {activity!.windowTokens > 0 && <Tooltip title={`contexto ocupado ${fmtK(activity!.usedTokens)} tokens · janela somada ${fmtK(activity!.windowTokens)} tokens`}><Chip size="small" variant="outlined" label={`ctx ${fmtK(activity!.usedTokens)}/${fmtK(activity!.windowTokens)}`} /></Tooltip>}
       {activity!.kvPct != null && activity!.kvPct > 0 && <Tooltip title="KV-cache usada (vLLM /metrics)"><Chip size="small" variant="outlined" color={activity!.kvPct > 85 ? "warning" : "default"} label={`KV ${Math.round(activity!.kvPct)}%`} /></Tooltip>}
     </Stack>}
+    {provider.runs && provider.runs.length > 0 && <Box className="provider-runs">
+      <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 750, letterSpacing: 0.4 }}>CHAMADAS</Typography>
+      {provider.runs.map((run) => <RunRow key={run.sessionKey} run={run} onOpenSession={onOpenSession} onOpenLog={(key) => onOpenLogs(provider, key)} />)}
+    </Box>}
     <Box className="provider-models">
       {provider.models.length === 0 && <Typography variant="caption" color="text.secondary">Nenhum modelo declarado na config deste provider.</Typography>}
       {provider.models.map((model) => <Box className="provider-model" key={model.id}>
@@ -297,13 +366,14 @@ function Sparkline({ points }: { points: number[] }) {
   return <svg width={width} height={height} role="img" aria-label="throughput (tok/s)"><path d={path} fill="none" stroke="currentColor" strokeWidth={1.6} /></svg>;
 }
 
-function LogsDrawer({ provider, onClose }: { provider: ProviderInfo; onClose: () => void }) {
+function LogsDrawer({ provider, initialRunKey, onClose }: { provider: ProviderInfo; initialRunKey?: string; onClose: () => void }) {
   const [lines, setLines] = useState<LogLine[]>([]);
   const [status, setStatus] = useState<"conectando" | "ao vivo" | "encerrado" | "erro">("conectando");
   const [errorText, setErrorText] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
   const [follow, setFollow] = useState(true);
   const [points, setPoints] = useState<number[]>([]);
+  const [selectedRunKey, setSelectedRunKey] = useState<string | null>(initialRunKey ?? null);
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
   const followRef = useRef(follow);
@@ -338,8 +408,21 @@ function LogsDrawer({ provider, onClose }: { provider: ProviderInfo; onClose: ()
     if (followRef.current && bodyRef.current) bodyRef.current.scrollTop = bodyRef.current.scrollHeight;
   }, [lines]);
 
+  const runs = provider.runs ?? [];
+  const selectedRun = runs.find((run) => run.sessionKey === selectedRunKey) ?? null;
+  // Janela de tempo da chamada selecionada: linhas do container entre o inicio
+  // e o fim do run (folga de 2s de cada lado). Run sem startedAt conhecido
+  // (canal externo) usa a ultima atividade menos 60s como aproximacao.
+  const logWindow = selectedRun ? {
+    start: (selectedRun.startedAt ?? (selectedRun.lastActivityAt ?? Date.now()) - 60_000) - 2_000,
+    end: selectedRun.state === "finished" && selectedRun.endedAt ? selectedRun.endedAt + 2_000 : null as number | null,
+  } : null;
+  const shownLines = logWindow
+    ? lines.filter((line) => line.ts !== undefined && line.ts >= logWindow.start && (logWindow.end === null || line.ts <= logWindow.end))
+    : lines;
+
   const download = () => {
-    const text = lines.map((line) => `${fmtClock(line.ts)} [${line.stream}] ${line.text}`).join("\n");
+    const text = shownLines.map((line) => `${fmtClock(line.ts)} [${line.stream}] ${line.text}`).join("\n");
     const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
     const anchor = document.createElement("a");
     anchor.href = url;
@@ -380,9 +463,34 @@ function LogsDrawer({ provider, onClose }: { provider: ProviderInfo; onClose: ()
       <IconButton size="small" onClick={onClose} aria-label="Fechar log"><CloseRounded fontSize="small" /></IconButton>
     </Stack>
     {errorText && <Alert severity="warning" sx={{ borderRadius: 0 }} icon={false}>{errorText}</Alert>}
+    {runs.length > 0 && <Stack direction="row" spacing={0.5} alignItems="center" sx={{ px: 1.6, py: 0.8, flexWrap: "wrap", gap: 0.5, borderBottom: "1px solid rgba(255,255,255,0.09)" }}>
+      <Typography variant="caption" sx={{ opacity: 0.7, mr: 0.3 }}>chamada:</Typography>
+      <Chip
+        size="small"
+        label="tudo"
+        color={logWindow ? "default" : "primary"}
+        variant={logWindow ? "outlined" : "filled"}
+        onClick={() => setSelectedRunKey(null)}
+        sx={{ fontSize: 11, height: 22 }}
+      />
+      {runs.slice(0, 8).map((run) => {
+        const { agent, tail } = runLabels(run.sessionKey);
+        const active = run.sessionKey === selectedRunKey;
+        return <Chip
+          key={run.sessionKey}
+          size="small"
+          color={active ? "primary" : run.state === "running" ? "success" : "default"}
+          variant={active ? "filled" : "outlined"}
+          label={`${run.state === "running" ? "● " : ""}${agent ? `${agent} · ` : ""}${tail.length > 26 ? `${tail.slice(0, 26)}…` : tail}`}
+          onClick={() => setSelectedRunKey(run.sessionKey)}
+          sx={{ fontSize: 11, height: 22 }}
+        />;
+      })}
+      {logWindow && <Typography variant="caption" sx={{ opacity: 0.65 }}>{shownLines.length} linha(s) na janela</Typography>}
+    </Stack>}
     <Box ref={bodyRef} className="provider-logs-body">
-      {lines.length === 0 && <Typography variant="caption" sx={{ opacity: 0.55 }}>{status === "erro" ? "Sem linhas (stream indisponível)." : "Aguardando saída do container…"}</Typography>}
-      {lines.map((line, index) => (
+      {shownLines.length === 0 && <Typography variant="caption" sx={{ opacity: 0.55 }}>{logWindow ? "Nenhuma linha do container na janela desta chamada (o backend pode nao ter registrado nada neste intervalo)." : status === "erro" ? "Sem linhas (stream indisponível)." : "Aguardando saída do container…"}</Typography>}
+      {shownLines.map((line, index) => (
         <span key={index} className={line.stream === "stderr" ? "provider-log-line provider-log-stderr" : "provider-log-line"}>
           {fmtClock(line.ts) && <span className="provider-log-ts">{fmtClock(line.ts)} </span>}{line.text}{"\n"}
         </span>
