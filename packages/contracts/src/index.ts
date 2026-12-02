@@ -618,9 +618,32 @@ export const ProviderModelSchema = z
     params: z.record(z.string(), ModelParamValueSchema).optional(),
     /** Commando de carga nativo do backend (ex.: Cmd do container vllm/llama-server). */
     launchArgs: z.array(z.string()).optional(),
+    /** true = gerando agora (run ativo visto pelo BFF, lms ps, /slots ou metrics). */
+    busy: z.boolean().optional(),
   })
   .strict();
 export type ProviderModel = z.infer<typeof ProviderModelSchema>;
+
+/** Atividade ao vivo de um provider (runs do Gateway via sessions.list + tracker do BFF). */
+export const ProviderActivitySchema = z
+  .object({
+    /** Sessões com run ativo usando modelos deste provider. */
+    activeRuns: z.number().int().nonnegative(),
+    /** Sessões (com ou sem run) cujo modelo aponta para este provider. */
+    sessionsUsing: z.number().int().nonnegative(),
+    /** Tokens de contexto ocupados (soma) nas sessões do provider. */
+    usedTokens: z.number().nonnegative(),
+    /** Janela de contexto total (soma) dessas sessões. */
+    windowTokens: z.number().nonnegative(),
+    /** Estimativa (ou métrica real do vLLM) de tokens/s dos runs ativos. */
+    approxTokPerSec: z.number().nullable().optional(),
+    /** % de KV-cache (vLLM) quando o backend expõe /metrics. */
+    kvPct: z.number().nullable().optional(),
+    /** Timestamp ms da última atividade observada (run ou fim de run recente). */
+    lastUsedAt: z.number().nullable().optional(),
+  })
+  .strict();
+export type ProviderActivity = z.infer<typeof ProviderActivitySchema>;
 
 export const ProviderContainerSchema = z
   .object({
@@ -643,6 +666,7 @@ export const ProviderInfoSchema = z
     /** true quando o snapshot conseguiu falar com o backend (HTTP saudável). */
     reachable: z.boolean(),
     container: ProviderContainerSchema.optional(),
+    activity: ProviderActivitySchema.optional(),
     models: z.array(ProviderModelSchema),
     error: z.string().trim().min(1).optional(),
   })

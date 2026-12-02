@@ -500,3 +500,21 @@ body:has(.MuiCssBaseline-root), body { background: #0b1020; }
   background: #fff;
 }
 .theme-claro .message-canvas { background: #eef1f7; border-color: rgba(42, 51, 78, .18); }
+
+/* Log ao vivo + atividade (tela Providers, 2026-12-02) */
+.pulse-chip { animation: provider-pulse 1.6s ease-in-out infinite; }
+@keyframes provider-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }
+@media (prefers-reduced-motion: reduce) { .pulse-chip { animation: none; } }
+.provider-logs-body {
+  flex: 1;
+  overflow: auto;
+  padding: 10px 14px 24px;
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.provider-log-line { display: inline; color: #cfe0f1; }
+.provider-log-stderr { color: #ff9b8a; }
+.provider-log-ts { color: #6a7f96; }

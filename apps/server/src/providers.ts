@@ -340,6 +340,142 @@ export async function lmsLoadedModels(lmsPath: string, home: string | undefined,
   }
 }
 
+// ── Log do container (streaming via socket Docker) ────────────────────────
+
+export interface DockerLogLine { stream: "stdout" | "stderr"; ts?: number; text: string }
+
+export interface DockerLogState { mode: "unknown" | "mux" | "raw"; buffer: Buffer; tail?: string }
+
+function extractTimestamp(line: string): { ts?: number; text: string } {
+  const match = /^(\d{4}-\d{2}-\d{2}T[\d:.]+Z?)\s/.exec(line);
+  if (!match) return { text: line };
+  const ts = Date.parse(match[1].endsWith("Z") ? match[1] : `${match[1]}Z`);
+  return Number.isFinite(ts) ? { ts, text: line.slice(match[0].length) } : { text: line };
+}
+
+function pushLines(state: DockerLogState, stream: DockerLogLine["stream"], chunk: Buffer, out: DockerLogLine[]): void {
+  const pending = (state.tail ?? "") + chunk.toString("utf8");
+  const lines = pending.split("\n");
+  state.tail = lines.pop() ?? "";
+  for (const raw of lines) {
+    if (raw === "") continue;
+    const { ts, text } = extractTimestamp(raw);
+    out.push({ stream, ...(ts !== undefined ? { ts } : {}), text });
+  }
+}
+
+/**
+ * Desmonta o stream do Docker (frames de 8 bytes: magic+stream, tam BE) ou
+ * texto cru quando o container e TTY. Stateful: chama a cada chunk.
+ */
+export function demuxDockerLog(state: DockerLogState, chunk: Buffer): DockerLogLine[] {
+  const out: DockerLogLine[] = [];
+  if (state.mode === "unknown") {
+    const looksMux = chunk.length >= 8 && chunk[0] <= 2 && chunk[1] === 0 && chunk[2] === 0 && chunk[3] === 0;
+    state.mode = looksMux ? "mux" : "raw";
+  }
+  if (state.mode === "raw") {
+    pushLines(state, "stdout", chunk, out);
+    return out;
+  }
+  state.buffer = Buffer.concat([state.buffer, chunk]);
+  while (state.buffer.length >= 8) {
+    const size = state.buffer.readUInt32BE(4);
+    if (state.buffer.length < 8 + size) break;
+    const stream: DockerLogLine["stream"] = state.buffer[0] === 2 ? "stderr" : "stdout";
+    const payload = state.buffer.subarray(8, 8 + size);
+    state.buffer = state.buffer.subarray(8 + size);
+    pushLines(state, stream, payload, out);
+  }
+  return out;
+}
+
+export function dockerLogsStream(options: {
+  socketPath: string;
+  container: string;
+  tail?: number;
+  onLine: (line: DockerLogLine) => void;
+  onError: (error: Error) => void;
+  onEnd?: () => void;
+}): { close: () => void } {
+  let closed = false;
+  let request: http.ClientRequest | undefined;
+  const state: DockerLogState = { mode: "unknown", buffer: Buffer.alloc(0) };
+  const path = `/containers/${encodeURIComponent(options.container)}/logs?stdout=1&stderr=1&timestamps=1&follow=1&tail=${options.tail ?? 300}`;
+  request = http.request({ socketPath: options.socketPath, path, agent: false }, (response) => {
+    const status = response.statusCode ?? 0;
+    if (status >= 400) {
+      options.onError(Object.assign(new Error(`Docker recusou os logs (HTTP ${status})`), { code: "DOCKER_ERROR" }));
+      return;
+    }
+    response.on("data", (chunk: Buffer) => {
+      for (const line of demuxDockerLog(state, chunk)) options.onLine(line);
+    });
+    response.on("end", () => { if (!closed) options.onEnd?.(); });
+    response.on("error", (error) => { if (!closed) options.onError(mapSocketError(error)); });
+  });
+  request.on("error", (error) => { if (!closed) options.onError(mapSocketError(error)); });
+  request.end();
+  return {
+    close: () => { closed = true; try { request?.destroy(); } catch { /* ja fechado */ } },
+  };
+}
+
+// ── Métricas nativas (sondas extras por provider) ────────────────────
+
+/** Prometheus texto → mapa nome→valor (amostra sem labels ou soma de series). */
+export function parsePrometheusMetrics(text: string): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const line of text.split("\n")) {
+    if (line.startsWith("#") || line.trim() === "") continue;
+    const match = /^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+(\S+)(?:\s+\d+)?$/.exec(line.trim());
+    if (!match) continue;
+    const value = Number.parseFloat(match[2]);
+    if (!Number.isFinite(value)) continue;
+    out.set(match[1], (out.get(match[1]) ?? 0) + value);
+  }
+  return out;
+}
+
+export interface VllmMetrics { running?: number; waiting?: number; genTokPerSec?: number; kvPct?: number }
+
+/** vLLM: tok/s reais por delta do contador entre sondas. */
+export function vllmMetrics(
+  samples: Map<string, { at: number; generated: number }>,
+  key: string,
+  metrics: Map<string, number>,
+  now = Date.now(),
+): VllmMetrics {
+  const out: VllmMetrics = {};
+  const running = metrics.get("vllm:num_requests_running");
+  const waiting = metrics.get("vllm:num_requests_waiting");
+  if (running !== undefined) out.running = running;
+  if (waiting !== undefined) out.waiting = waiting;
+  const kv = metrics.get("vllm:gpu_cache_usage_perc") ?? metrics.get("vllm:kv_cache_usage_perc");
+  if (kv !== undefined) out.kvPct = Math.round(kv * 1000) / 10;
+  const generated = metrics.get("vllm:generation_tokens_total") ?? metrics.get("vllm:request_success_total");
+  if (generated !== undefined) {
+    const previous = samples.get(key);
+    if (previous && now > previous.at && generated >= previous.generated) {
+      const seconds = (now - previous.at) / 1000;
+      out.genTokPerSec = Math.round((generated - previous.generated) / seconds * 10) / 10;
+    }
+    samples.set(key, { at: now, generated });
+  }
+  return out;
+}
+
+/** llama-server /slots: algum slot fora de idle => gerando agora. */
+export function slotsBusy(payload: unknown): boolean | undefined {
+  if (!Array.isArray(payload)) return undefined;
+  const rows = payload.flatMap((value) => {
+    const row = value as Record<string, unknown>;
+    return row && typeof row === "object" && typeof row.state === "string" ? [row.state.toLowerCase()] : [];
+  });
+  if (rows.length === 0) return undefined;
+  return rows.some((state) => state !== "idle");
+}
+
 // ── Localização (VRAM/RAM) a partir dos args de carga ─────────────────────────
 
 /**

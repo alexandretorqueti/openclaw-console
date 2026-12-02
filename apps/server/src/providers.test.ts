@@ -112,3 +112,77 @@ test("formatCmd cita argumentos com espaços", () => {
   assert.equal(formatCmd(["./llama-server", "-ngl", "0"]), "./llama-server -ngl 0");
   assert.equal(formatCmd(["--kernel-config", '{"a": 1}']), "--kernel-config '{\"a\": 1}'");
 });
+
+// ── Logs ao vivo (demux do stream Docker) ──────────────────────────────────
+
+import { demuxDockerLog, parsePrometheusMetrics, slotsBusy, vllmMetrics, type DockerLogState } from "./providers.js";
+
+function muxFrame(stream: number, payload: string): Buffer {
+  const body = Buffer.from(payload, "utf8");
+  const header = Buffer.alloc(8);
+  header[0] = stream;
+  header.writeUInt32BE(body.length, 4);
+  return Buffer.concat([header, body]);
+}
+
+test("demuxDockerLog desmonta frames multiplexados stdout/stderr", () => {
+  const state: DockerLogState = { mode: "unknown", buffer: Buffer.alloc(0) };
+  const lines = demuxDockerLog(state, Buffer.concat([
+    muxFrame(1, "2026-12-02T18:00:00.123456789Z hello\n"),
+    muxFrame(2, "err linha\n"),
+  ]));
+  assert.deepEqual(lines, [
+    { stream: "stdout", ts: Date.parse("2026-12-02T18:00:00.123456789Z"), text: "hello" },
+    { stream: "stderr", text: "err linha" },
+  ]);
+});
+
+test("demuxDockerLog acumula linha parcial entre chunks", () => {
+  const state: DockerLogState = { mode: "unknown", buffer: Buffer.alloc(0) };
+  const a = demuxDockerLog(state, muxFrame(1, "parcial "));
+  assert.deepEqual(a, []);
+  const b = demuxDockerLog(state, Buffer.concat([muxFrame(1, "completa\nfim "), muxFrame(1, "1\n")]).subarray(0));
+  assert.equal(b[0]!.text, "parcial completa");
+  assert.equal(b[1]!.text, "fim 1");
+});
+
+test("demuxDockerLog trata tty (texto cru) quando magic não bate", () => {
+  const state: DockerLogState = { mode: "unknown", buffer: Buffer.alloc(0) };
+  const lines = demuxDockerLog(state, Buffer.from("linha 1\nlinha 2\n", "utf8"));
+  assert.deepEqual(lines.map((l) => l.text), ["linha 1", "linha 2"]);
+  assert.equal(state.mode, "raw");
+});
+
+test("parsePrometheusMetrics soma séries e ignora comentários", () => {
+  const text = [
+    "# HELP vllm:generation_tokens_total Total",
+    "# TYPE vllm:generation_tokens_total counter",
+    'vllm:generation_tokens_total{model_name="qwen"} 1000',
+    "vllm:num_requests_running 2",
+    "vllm:gpu_cache_usage_perc 0.375",
+    "broken line here",
+  ].join("\n");
+  const metrics = parsePrometheusMetrics(text);
+  assert.equal(metrics.get("vllm:generation_tokens_total"), 1000);
+  assert.equal(metrics.get("vllm:num_requests_running"), 2);
+  assert.equal(metrics.get("vllm:gpu_cache_usage_perc"), 0.375);
+});
+
+test("vllmMetrics calcula tok/s por delta entre sondas e KV em %", () => {
+  const samples = new Map<string, { at: number; generated: number }>();
+  const first = vllmMetrics(samples, "vllm", parsePrometheusMetrics(
+    "vllm:generation_tokens_total 100\nvllm:num_requests_running 1\nvllm:gpu_cache_usage_perc 0.5\n",
+  ), 1_000);
+  assert.equal(first.genTokPerSec, undefined); // primeira sonda só grava baseline
+  assert.equal(first.running, 1);
+  assert.equal(first.kvPct, 50);
+  const second = vllmMetrics(samples, "vllm", parsePrometheusMetrics("vllm:generation_tokens_total 300\n"), 11_000);
+  assert.equal(second.genTokPerSec, 20); // 200 tokens / 10s
+});
+
+test("slotsBusy detecta geração pelo estado dos slots", () => {
+  assert.equal(slotsBusy([{ state: "idle" }, { state: "running" }]), true);
+  assert.equal(slotsBusy([{ state: "idle" }]), false);
+  assert.equal(slotsBusy({ error: "404" }), undefined);
+  assert.equal(slotsBusy([]), undefined);
+});

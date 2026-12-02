@@ -23,10 +23,12 @@ import {
 import { GatewayClient, type GatewayConnectionStatus, type GatewayEventFrame } from "@alexandretorqueti/openclaw-gateway-client";
 import { normalizeAgentEvent, normalizeAgents, normalizeChatEvent, normalizeHistory, normalizeMessage, normalizeSessions, record } from "./normalizers.js";
 import { buildVramPatch, ollamaModelRef, readNumGpu, shouldApplyVramPatch } from "./vram.js";
+import { providerIdOf, RunActivity } from "./activity.js";
 import {
-  buildModelParamsPatch, classifyProvider, contextFromLaunchArgs, dockerContainerAction, dockerContainerCmd, dockerListContainers,
+  buildModelParamsPatch, classifyProvider, contextFromLaunchArgs, dockerContainerAction, dockerContainerCmd, dockerListContainers, dockerLogsStream,
   formatCmd, lmsLoadedModels, locationFromLaunchArgs, matchContainer, normalizeLmStudioModels, normalizeOpenAiModels, originOf,
-  probeBaseUrl, readProviderConfig, type DockerContainerInfo,
+  parsePrometheusMetrics, probeBaseUrl, slotsBusy, vllmMetrics,
+  readProviderConfig, type DockerContainerInfo, type VllmMetrics,
 } from "./providers.js";
 import { loadOrCreateDeviceIdentity } from "./device-identity.js";
 import { ensureProjectsLink } from "./workspace-project-link.js";
@@ -257,7 +259,7 @@ gateway.on("status", (_connection: GatewayConnectionStatus) => sse("status", sta
 gateway.on("connected", () => { gatewayError = undefined; sse("status", status()); void gateway.request("sessions.subscribe", {}).catch((error: unknown) => { app.log.warn({ err: error }, "failed to subscribe to session changes"); }); });
 gateway.on("error", (error: Error) => { gatewayError = error.message; sse("status", status()); });
 gateway.on("event", (frame: GatewayEventFrame) => {
-  const event = normalizeChatEvent(frame); if (event) { trackChatRun(event); sse("chat", event); }
+  const event = normalizeChatEvent(frame); if (event) { trackChatRun(event); runActivity.noteChat(event); sse("chat", event); }
   // Atividade ao vivo: ferramentas/pensamento chegam como eventos `agent` do
   // Gateway. Sem repassar, o front só os vê quando o histórico é rebuscado no
   // fim da execução (final/aborted/error) ou num F5.
@@ -620,6 +622,19 @@ const providersLmsPath = process.env.OPENCLAW_LMS_PATH?.trim() || `${homedir()}/
 const providersLmsHome = process.env.OPENCLAW_LMS_HOME?.trim() || homedir();
 const providerProbeTimeoutMs = Number.parseInt(process.env.OPENCLAW_PROVIDERS_PROBE_TIMEOUT_MS ?? "", 10) || 2_500;
 
+// Atividade ao vivo (tela Providers): runs vistos pelo BFF + contadores vLLM.
+const runActivity = new RunActivity();
+const vllmTokenSamples = new Map<string, { at: number; generated: number }>();
+setInterval(() => runActivity.sweep(), 60_000).unref();
+
+async function fetchText(url: string): Promise<string | undefined> {
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(providerProbeTimeoutMs) });
+    if (!response.ok) return undefined;
+    return await response.text();
+  } catch { return undefined; }
+}
+
 async function fetchJson(url: string, headers?: Record<string, string>): Promise<unknown | undefined> {
   try {
     const response = await fetch(url, { headers, signal: AbortSignal.timeout(providerProbeTimeoutMs) });
@@ -628,17 +643,51 @@ async function fetchJson(url: string, headers?: Record<string, string>): Promise
   } catch { return undefined; }
 }
 
+interface ProvidersSnapshotSession {
+  key: string;
+  model?: string;
+  modelProvider?: string;
+  hasActiveRun?: boolean;
+  contextTokens?: number;
+  totalTokens?: number;
+  updatedAt?: number;
+}
+
 interface ProvidersSnapshotDeps {
   config: unknown;
   containers: Map<string, DockerContainerInfo> | undefined;
   dockerError?: string;
+  sessions?: ProvidersSnapshotSession[];
 }
 
-async function buildProvidersSnapshot({ config, containers, dockerError }: ProvidersSnapshotDeps): Promise<unknown> {
+async function buildProvidersSnapshot({ config, containers, dockerError, sessions = [] }: ProvidersSnapshotDeps): Promise<unknown> {
   const { providers: rawProviders, defaults } = readProviderConfig(config);
   const defaultsByRef = new Map(defaults.map((entry) => [entry.ref, entry]));
   const lowerRefs = new Map<string, string>();
   for (const entry of defaults) lowerRefs.set(entry.ref.toLowerCase(), entry.ref);
+
+  // Atividade: sessões do Gateway (cobre runs de qualquer canal) + tracker do
+  // BFF (tok/s ao vivo e runs iniciados aqui que ainda não aparecem na lista).
+  const now = Date.now();
+  const trackerRate = runActivity.tokPerSecByProvider(now);
+  const trackerLast = runActivity.lastUsedByProvider(now);
+  const trackerActive: { providerId: string; ref?: string; sessionKey: string }[] = [];
+  for (const run of runActivity.active()) {
+    const hint = runActivity.modelHint(run.sessionKey);
+    if (hint) trackerActive.push({ providerId: providerIdOf(hint).toLowerCase(), ref: hint.toLowerCase(), sessionKey: run.sessionKey });
+  }
+  const sessionsByProvider = new Map<string, ProvidersSnapshotSession[]>();
+  for (const session of sessions) {
+    const model = (session.model ?? "").trim();
+    let providerId: string | undefined;
+    if (model.includes("/")) providerId = providerIdOf(model);
+    else if (session.modelProvider) providerId = session.modelProvider;
+    if (!providerId) continue;
+    const key = providerId.toLowerCase();
+    const list = sessionsByProvider.get(key) ?? [];
+    list.push(session);
+    sessionsByProvider.set(key, list);
+  }
 
   const rows = await Promise.all(rawProviders.map(async (provider) => {
     const kind = classifyProvider(provider.baseUrl);
@@ -657,6 +706,9 @@ async function buildProvidersSnapshot({ config, containers, dockerError }: Provi
     // Residentes por backend (sonda HTTP; nuvem não tem "carregado").
     let resident: Set<string> | undefined;
     let reachable = false;
+    const generating = new Set<string>();
+    let vllm: VllmMetrics | undefined;
+    let slotsGenerating: boolean | undefined;
     if (kind === "cloud") {
       reachable = true;
     } else if (provider.id === "lmstudio" && origin) {
@@ -668,7 +720,11 @@ async function buildProvidersSnapshot({ config, containers, dockerError }: Provi
       if (v0 !== undefined || lms.length > 0) {
         resident = new Set<string>();
         for (const model of normalizeLmStudioModels(v0 ?? {})) if (model.state === "loaded") resident.add(model.id.toLowerCase());
-        for (const loaded of lms) { resident.add(loaded.identifier.toLowerCase()); resident.add(loaded.modelKey.toLowerCase()); }
+        for (const loaded of lms) {
+          resident.add(loaded.identifier.toLowerCase());
+          resident.add(loaded.modelKey.toLowerCase());
+          if (loaded.status.includes("generating")) generating.add(loaded.identifier.toLowerCase());
+        }
       }
     } else if (origin) {
       const openAi = await fetchJson(`${origin}/v1/models`);
@@ -676,24 +732,68 @@ async function buildProvidersSnapshot({ config, containers, dockerError }: Provi
         reachable = true;
         resident = new Set(normalizeOpenAiModels(openAi).map((model) => model.id.toLowerCase()));
       }
+      // Métricas nativas: vLLM expõe /metrics (Prometheus); llama-server,
+      // /slots (estado por slot). Um dos dois sinaliza "gerando agora".
+      const metricsText = await fetchText(`${origin}/metrics`);
+      if (metricsText && metricsText.includes("vllm:")) {
+        vllm = vllmMetrics(vllmTokenSamples, provider.id, parsePrometheusMetrics(metricsText), now);
+      } else {
+        slotsGenerating = slotsBusy(await fetchJson(`${origin}/slots`));
+      }
     }
 
     const configuredIds = new Set(provider.modelIds.map((id) => id.toLowerCase()));
     const ids = [...new Set([...provider.modelIds, ...(resident ? [...resident].filter((id) => !configuredIds.has(id)) : [])])];
+    const providerKey = provider.id.toLowerCase();
+    const using = sessionsByProvider.get(providerKey) ?? [];
+    const activeSessions = using.filter((session) => session.hasActiveRun);
+    const activeSessionKeys = new Set(activeSessions.map((session) => session.key));
+    const activeRefs = new Set<string>();
+    for (const session of activeSessions) {
+      const model = (session.model ?? "").trim();
+      if (model.includes("/")) activeRefs.add(model.toLowerCase());
+      else if (session.modelProvider && model) activeRefs.add(`${session.modelProvider}/${model}`.toLowerCase());
+    }
+    const trackerExtra = trackerActive.filter((run) => run.providerId === providerKey && !activeSessionKeys.has(run.sessionKey));
+    for (const run of trackerExtra) if (run.ref) activeRefs.add(run.ref);
+    const serverBusy = (vllm !== undefined && (vllm.running ?? 0) > 0) || slotsGenerating === true;
     const models = ids.map((modelId) => {
       const ref = `${provider.id}/${modelId}`;
       const entry = defaultsByRef.get(ref) ?? (defaultsByRef.has(modelId) ? defaultsByRef.get(modelId) : undefined) ?? (lowerRefs.has(ref.toLowerCase()) ? defaultsByRef.get(lowerRefs.get(ref.toLowerCase())!) : undefined);
       const isResident = resident ? resident.has(modelId.toLowerCase()) || resident.has(ref.toLowerCase()) : null;
+      const busy = activeRefs.has(ref.toLowerCase()) || generating.has(modelId.toLowerCase()) || (serverBusy && (kind === "container" || kind === "host-process"));
       return {
         id: modelId,
         ...(entry?.alias ? { alias: entry.alias } : {}),
         loaded: kind === "cloud" ? null : resident ? isResident : null,
         location: kind === "cloud" ? "cloud" : isResident ? nativeLocation ?? "unknown" : resident ? "unknown" : "unknown",
+        ...(busy ? { busy: true } : {}),
         ...(entry?.params ? { params: entry.params } : {}),
         ...(nativeContext ? { contextWindow: nativeContext } : {}),
         ...(launchArgs ? { launchArgs } : {}),
       };
     });
+
+    // Contexto: sessões em run ou em uso na última hora — somar centenas de
+    // sessões dormentes (heartbeats de dias) daria um número sem leitura.
+    const recentWindowMs = 60 * 60 * 1000;
+    const forContext = using.filter((session) => session.hasActiveRun || (session.updatedAt ?? 0) > now - recentWindowMs);
+    const usedTokens = forContext.reduce((total, session) => total + (session.totalTokens ?? 0), 0);
+    const windowTokens = forContext.reduce((total, session) => total + (session.contextTokens ?? 0), 0);
+    const lastCandidates = [trackerLast.get(providerKey) ?? 0, ...using.map((session) => session.updatedAt ?? 0)];
+    const lastUsedAt = Math.max(...lastCandidates);
+    const activeRunsCount = activeSessions.length + trackerExtra.length;
+    const rawRate = vllm?.genTokPerSec ?? (activeRunsCount > 0 ? trackerRate.get(providerKey) : undefined);
+    const approxRate = activeRunsCount > 0 || (rawRate ?? 0) > 0 ? rawRate : undefined;
+    const activity = {
+      activeRuns: activeRunsCount,
+      sessionsUsing: using.length,
+      usedTokens,
+      windowTokens,
+      approxTokPerSec: approxRate !== undefined ? Math.round(approxRate * 10) / 10 : null,
+      kvPct: vllm?.kvPct ?? null,
+      lastUsedAt: lastUsedAt > 0 ? lastUsedAt : null,
+    };
 
     return {
       id: provider.id,
@@ -710,6 +810,7 @@ async function buildProvidersSnapshot({ config, containers, dockerError }: Provi
           health: container.health ?? "none",
         },
       } : {}),
+      activity,
       models,
     };
   }));
@@ -735,7 +836,66 @@ app.get("/api/providers", async () => {
     dockerError = error instanceof Error ? error.message : String(error);
     app.log.warn({ err: error }, "providers: Docker indisponível (start/stop desabilitado)");
   }
-  return buildProvidersSnapshot({ config: snapshot.config ?? snapshot.parsed, containers, dockerError });
+  // Sessões do Gateway alimentam o bloco de atividade (runs, contexto, tok/s).
+  // Falha aqui não derruba a tela — atividade fica zerada.
+  let sessions: ProvidersSnapshotSession[] = [];
+  try {
+    sessions = normalizeSessions(await rpc("sessions.list", { limit: 1000, offset: 0, configuredAgentsOnly: true, includeDerivedTitles: false, includeLastMessage: false })).sessions;
+  } catch (error) {
+    app.log.warn({ err: error }, "providers: sessions.list indisponível (atividade limitada)");
+  }
+  return buildProvidersSnapshot({ config: snapshot.config ?? snapshot.parsed, containers, dockerError, sessions });
+});
+
+// Log ao vivo do container de um provider (SSE). Mesma whitelist do start/stop:
+// só container mapeado a provider da config. Frames: event meta/log/error/end.
+app.get("/api/providers/logs", async (request: FastifyRequest, reply: FastifyReply) => {
+  const query = record(request.query);
+  const providerId = typeof query.providerId === "string" ? query.providerId.trim() : "";
+  if (!providerId) throw Object.assign(new Error("providerId é obrigatório"), { code: "INVALID_REQUEST" });
+  const snapshot = record(await rpc("config.get", {}));
+  const { providers } = readProviderConfig(snapshot.config ?? snapshot.parsed);
+  const provider = providers.find((entry) => entry.id === providerId);
+  if (!provider) throw Object.assign(new Error(`Provider "${providerId}" não existe na config do Gateway`), { code: "NOT_FOUND" });
+  let containers: Map<string, DockerContainerInfo>;
+  try {
+    containers = await dockerListContainers(dockerSocketPath);
+  } catch (error) {
+    throw Object.assign(new Error(`Docker indisponível: ${error instanceof Error ? error.message : String(error)}`), { code: "UNAVAILABLE" });
+  }
+  const name = matchContainer(provider, containers, { allowPortMatch: classifyProvider(provider.baseUrl) !== "cloud" });
+  if (!name) throw Object.assign(new Error(`Provider "${providerId}" não está mapeado a um container com logs`), { code: "INVALID_REQUEST" });
+
+  reply.hijack();
+  const origin = typeof request.headers.origin === "string" ? request.headers.origin : undefined;
+  reply.raw.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-transform", Connection: "keep-alive", "X-Accel-Buffering": "no", ...buildCorsHeaders(origin) });
+  reply.raw.write(`event: meta\ndata: ${JSON.stringify({ container: name, providerId })}\n\n`);
+  let closed = false;
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(heartbeat);
+    stream.close();
+    try { reply.raw.end(); } catch { /* já encerrado */ }
+  };
+  const heartbeat = setInterval(() => { try { reply.raw.write(": keepalive\n\n"); } catch { cleanup(); } }, 15_000);
+  const stream = dockerLogsStream({
+    socketPath: dockerSocketPath,
+    container: name,
+    tail: Number.parseInt(typeof query.tail === "string" ? query.tail : "", 10) || 300,
+    onLine: (line) => { try { reply.raw.write(`event: log\ndata: ${JSON.stringify(line)}\n\n`); } catch { cleanup(); } },
+    onError: (error) => {
+      if (closed) return;
+      app.log.warn({ err: error, provider: providerId, container: name }, "providers: stream de logs interrompido");
+      try { reply.raw.write(`event: error\ndata: ${JSON.stringify({ message: error.message })}\n\n`); } catch { /* conexão caindo */ }
+      cleanup();
+    },
+    onEnd: () => {
+      try { reply.raw.write("event: end\ndata: {}\n\n"); } catch { /* conexão caindo */ }
+      cleanup();
+    },
+  });
+  request.raw.on("close", cleanup);
 });
 
 app.post("/api/providers/container", async (request) => {
@@ -956,6 +1116,7 @@ app.post("/api/chat/send", async (request) => {
   // vram/modelRef são do console (checkbox VRAM) — o chat.send do Gateway tem
   // schema fechado e rejeitaria campos extras, então são removidos do payload.
   const { vram, modelRef, ...chatParams } = body;
+  if (modelRef) runActivity.noteSend(body.sessionKey, modelRef);
   if (vram !== undefined) await applyVramLoading(vram, modelRef);
   // Anexos do console: o BFF traduz para a forma do Gateway ({type, mimeType,
   // fileName, content: base64}) — o schema do Gateway é permissivo, mas a

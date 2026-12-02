@@ -100,6 +100,58 @@ export const api = {
     return apiJson<{ state: string }>("/providers/container", { method: "POST", body: JSON.stringify(input) });
   },
   updateModelParams: async (modelRef: string, params: Record<string, string | number | boolean | null>): Promise<{ ok: boolean }> => apiJson("/providers/model-params", { method: "PATCH", body: JSON.stringify({ modelRef, params }) }),
+  // Log ao vivo do container de um provider (SSE via fetch — mesma auth REST).
+  // Promise resolve quando o stream termina; encerra pelo signal (abort).
+  providersLogs: async (
+    providerId: string,
+    handlers: {
+      onMeta?: (meta: { container: string }) => void;
+      onLine?: (line: { stream: "stdout" | "stderr"; ts?: number; text: string }) => void;
+      onError?: (message: string) => void;
+      onEnd?: () => void;
+    },
+    signal: AbortSignal,
+  ): Promise<void> => {
+    const response = await apiFetch(`/providers/logs?providerId=${encodeURIComponent(providerId)}`, { signal });
+    if (!response.ok) {
+      let detail = "";
+      try { detail = ((await response.json()) as { error?: { message?: string } })?.error?.message ?? ""; } catch { /* não-JSON */ }
+      throw new Error(detail || `Logs indisponíveis (HTTP ${response.status})`);
+    }
+    const reader = response.body?.getReader();
+    if (!reader) throw new Error("Resposta sem stream de logs");
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let boundary = buffer.indexOf("\n\n");
+        while (boundary >= 0) {
+          const frame = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          boundary = buffer.indexOf("\n\n");
+          let event = "message";
+          let data = "";
+          for (const line of frame.split("\n")) {
+            if (line.startsWith("event:")) event = line.slice(6).trim();
+            else if (line.startsWith("data:")) data += line.slice(5).trimStart();
+          }
+          if (!data) continue;
+          try {
+            if (event === "meta") handlers.onMeta?.(JSON.parse(data) as { container: string });
+            else if (event === "log") handlers.onLine?.(JSON.parse(data) as { stream: "stdout" | "stderr"; ts?: number; text: string });
+            else if (event === "error") handlers.onError?.((JSON.parse(data) as { message?: string }).message ?? "falha no stream de logs");
+          } catch { /* frame malformado: ignora */ }
+        }
+      }
+    } catch (error) {
+      if (!signal.aborted) handlers.onError?.(error instanceof Error ? error.message : String(error));
+      else return;
+    }
+    handlers.onEnd?.();
+  },
   updateAgent: (input: { agentId: string; name?: string; workspace?: string; model?: string; emoji?: string; avatar?: string }) => client.updateAgent(input),
   deleteAgent: (input: { agentId: string; deleteFiles?: boolean }) => client.deleteAgent({ deleteFiles: false, ...input }),
   agentContextFiles: (agentId: string) => client.getAgentContextFiles(agentId),
