@@ -231,3 +231,78 @@ test("live agent activity: tool update keeps the card alive and truncates huge p
   assert.equal(update.message.status, "running");
   assert.ok(update.message.content.length < 20_000 && update.message.content.endsWith("(truncado)"));
 });
+
+test("normalizes media://inbound refs in user content into attachments", () => {
+  const msg = normalizeMessage({
+    id: "m-media-1",
+    role: "user",
+    content: "MEDIA:media://inbound/teste---d221f5b0-63d8-4b88-890f-12a35d862561.png",
+  });
+  assert.ok(msg);
+  assert.equal(msg.content, "MEDIA:media://inbound/teste---d221f5b0-63d8-4b88-890f-12a35d862561.png");
+  assert.ok(Array.isArray(msg.attachments) && msg.attachments.length === 1);
+  assert.equal(msg.attachments[0].kind, "image");
+  assert.equal(msg.attachments[0].source, "teste---d221f5b0-63d8-4b88-890f-12a35d862561.png");
+  assert.ok(msg.attachments[0].url.includes("/api/media/inbound/"));
+});
+
+test("normalizes canvas JSON in tool content into canvas card", () => {
+  const canvasJson = JSON.stringify({
+    kind: "canvas",
+    view: { url: "/__openclaw__/canvas/documents/cv_123/index.html", id: "cv_123", title: "Diagrama" },
+  });
+  const msg = normalizeMessage({
+    id: "m-canvas-1",
+    role: "tool",
+    content: canvasJson,
+    toolName: "canvas",
+  });
+  assert.ok(msg);
+  assert.ok(msg.canvas);
+  assert.equal(msg.canvas.url, "/__openclaw__/canvas/documents/cv_123/index.html");
+  assert.equal(msg.canvas.title, "Diagrama");
+  assert.equal(msg.canvas.viewId, "cv_123");
+});
+
+test("normalizes canvas block in assistant content array", () => {
+  const msg = normalizeMessage({
+    id: "m-canvas-2",
+    role: "assistant",
+    content: [
+      { type: "text", text: "Pronto, criei o diagrama." },
+      { type: "canvas", preview: { url: "/__openclaw__/canvas/documents/cv_456/index.html", title: "Fluxo" } },
+    ],
+  });
+  assert.ok(msg);
+  assert.equal(msg.content, "Pronto, criei o diagrama.");
+  assert.ok(msg.canvas);
+  assert.equal(msg.canvas.url, "/__openclaw__/canvas/documents/cv_456/index.html");
+  assert.equal(msg.canvas.title, "Fluxo");
+});
+
+test("ignores non-canvas JSON in tool content", () => {
+  const msg = normalizeMessage({
+    id: "m-canvas-3",
+    role: "tool",
+    content: JSON.stringify({ kind: "other", view: { url: "http://x" } }),
+    toolName: "canvas",
+  });
+  assert.ok(msg);
+  assert.equal(msg.canvas, undefined);
+});
+
+test("dedupes repeated media refs in content array", () => {
+  const msg = normalizeMessage({
+    id: "m-media-2",
+    role: "user",
+    content: [
+      { type: "text", text: "olha" },
+      { type: "image", source: "media://inbound/abc.png" },
+      { type: "text", text: "MEDIA: abc.png" },
+    ],
+  });
+  assert.ok(msg);
+  assert.ok(Array.isArray(msg.attachments));
+  assert.equal(msg.attachments.length, 1);
+  assert.equal(msg.attachments[0].source, "abc.png");
+});

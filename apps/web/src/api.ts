@@ -1,7 +1,7 @@
 import { OpenClawConsoleClient } from "@alexandretorqueti/openclaw-console-client";
 import { API_BASE_URL, getStoredToken } from "./auth";
 import type {
-  Agent, AgentContextFile, ChatEvent as ContractChatEvent, ChatActivityEvent as ContractChatActivityEvent, ChatMessage, GatewayStatus as ContractGatewayStatus, ModelChoice, ModelPreparingEvent, NotificationItem, PatchSessionRequest, Session, SessionChangedEvent, SessionSummary,
+  Agent, AgentContextFile, ChatEvent as ContractChatEvent, ChatActivityEvent as ContractChatActivityEvent, ChatMessage, GatewayStatus as ContractGatewayStatus, ModelChoice, ModelPreparingEvent, NotificationItem, PatchSessionRequest, ProviderInfo, ProvidersResponse, Session, SessionChangedEvent, SessionSummary,
 } from "@alexandretorqueti/openclaw-console-contracts";
 
 export type GatewayStatus = ContractGatewayStatus & { serverVersion?: string };
@@ -16,6 +16,24 @@ export type ApiSessionSummary = SessionSummary;
 export type ChatEvent = ContractChatEvent;
 export type ApiActivityEvent = ContractChatActivityEvent;
 export type ApiModelPreparingEvent = ModelPreparingEvent;
+export type ApiProvider = ProviderInfo;
+
+async function apiFetch(path: string, init?: RequestInit): Promise<Response> {
+  const token = getStoredToken();
+  return fetch(`${API_BASE_URL}${path}`, {
+    ...init,
+    headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(init?.headers ?? {}) },
+  });
+}
+async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await apiFetch(path, init);
+  if (!response.ok) {
+    let detail = "";
+    try { detail = ((await response.json()) as { error?: { message?: string } })?.error?.message ?? ""; } catch { /* não-JSON */ }
+    throw new Error(detail || `Requisição indisponível (HTTP ${response.status})`);
+  }
+  return await response.json() as T;
+}
 
 const client = new OpenClawConsoleClient({ baseUrl: API_BASE_URL, authToken: getStoredToken() });
 const messages = (rows: ChatMessage[]): ApiMessage[] => rows.map(({ createdAt, ...message }) => ({ ...message, timestamp: createdAt }));
@@ -76,6 +94,12 @@ export const api = {
     return typeof payload.vram === "boolean" ? payload.vram : null;
   },
   createAgent: (input: { name: string; workspace: string; model?: string; emoji?: string; avatar?: string }) => client.createAgent(input),
+  // Tela Providers (2026-12-02)
+  providers: async (): Promise<ProvidersResponse> => apiJson<ProvidersResponse>("/providers"),
+  async providerContainerAction(input: { providerId: string; action: "start" | "stop"; timeoutSeconds?: number }): Promise<{ state: string }> {
+    return apiJson<{ state: string }>("/providers/container", { method: "POST", body: JSON.stringify(input) });
+  },
+  updateModelParams: async (modelRef: string, params: Record<string, string | number | boolean | null>): Promise<{ ok: boolean }> => apiJson("/providers/model-params", { method: "PATCH", body: JSON.stringify({ modelRef, params }) }),
   updateAgent: (input: { agentId: string; name?: string; workspace?: string; model?: string; emoji?: string; avatar?: string }) => client.updateAgent(input),
   deleteAgent: (input: { agentId: string; deleteFiles?: boolean }) => client.deleteAgent({ deleteFiles: false, ...input }),
   agentContextFiles: (agentId: string) => client.getAgentContextFiles(agentId),

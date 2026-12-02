@@ -137,6 +137,32 @@ export type Session = z.infer<typeof SessionSchema>;
 export const ChatRoleSchema = z.enum(["user", "assistant", "system", "tool", "unknown"]);
 export type ChatRole = z.infer<typeof ChatRoleSchema>;
 
+// Anexo de mídia exibido em bolhas de chat. O Gateway persiste imagens
+// recebidas em `media://inbound/<id>` (arquivo em `~/.openclaw/media/inbound/`);
+// o BFF resolve para `/api/media/inbound/<id>` (proxy autenticado) e o front
+// renderiza como `<img>`. `source` é o id do arquivo no media store.
+export const ChatMessageAttachmentSchema = z
+  .object({
+    kind: z.literal("image"),
+    url: z.string().min(1),
+    source: z.string().min(1),
+    mimeType: z.string().min(1).optional(),
+  })
+  .strict();
+export type ChatMessageAttachment = z.infer<typeof ChatMessageAttachmentSchema>;
+
+// Canvas criado pelo agente (ferramenta `canvas`). O Gateway injeta um bloco
+// `{type:"canvas", preview:{url, title}}` no histórico; o BFF o expõe aqui e
+// o front renderiza como card com iframe apontando para `/__openclaw__/canvas/...`.
+export const ChatMessageCanvasSchema = z
+  .object({
+    url: z.string().min(1),
+    title: z.string().optional(),
+    viewId: z.string().optional(),
+  })
+  .strict();
+export type ChatMessageCanvas = z.infer<typeof ChatMessageCanvasSchema>;
+
 export const ChatMessageSchema = z
   .object({
     id: NonEmptyStringSchema,
@@ -149,6 +175,8 @@ export const ChatMessageSchema = z
     status: z.string().optional(),
     stopReason: z.string().optional(),
     toolName: z.string().optional(),
+    attachments: z.array(ChatMessageAttachmentSchema).max(8).optional(),
+    canvas: ChatMessageCanvasSchema.optional(),
   })
   .strict();
 export type ChatMessage = z.infer<typeof ChatMessageSchema>;
@@ -555,3 +583,111 @@ export const BffDeleteSessionResponseSchema = DeleteSessionResponseSchema;
 export const BffSessionMutationResponseSchema = SessionMutationResponseSchema;
 export const BffSessionsDescribeQuerySchema = SessionsDescribeQuerySchema;
 export const BffSessionsDescribeResponseSchema = SessionsDescribeResponseSchema;
+
+// ── Providers (tela Providers, 2026-12-02) ───────────────────────────────────
+// Snapshot dos provedores de modelo da config do Gateway (models.providers +
+// agents.defaults.models), enriquecido com o estado do container que serve cada
+// provider (Docker) e os modelos carregados em cada um.
+
+export const ProviderKindSchema = z.enum(["container", "host-process", "cloud"]);
+export type ProviderKind = z.infer<typeof ProviderKindSchema>;
+
+export const ContainerStateSchema = z.enum([
+  "running", "restarting", "paused", "exited", "dead", "created", "removing", "absent", "unknown",
+]);
+export type ContainerState = z.infer<typeof ContainerStateSchema>;
+
+/** Onde o modelo residente está alocado (melhor esforço por provider). */
+export const ModelLocationSchema = z.enum(["vram", "ram", "mixed", "cloud", "unknown"]);
+export type ModelLocation = z.infer<typeof ModelLocationSchema>;
+
+/** Parâmetro de carga editável: string/número/booleano; null = remover a chave. */
+export const ModelParamValueSchema = z.union([z.string(), z.number(), z.boolean(), z.null()]);
+export type ModelParamValue = z.infer<typeof ModelParamValueSchema>;
+
+export const ProviderModelSchema = z
+  .object({
+    id: NonEmptyStringSchema,
+    alias: z.string().trim().min(1).optional(),
+    /** true = residente no backend; false = conhecido mas descarregado; null = backend não informa. */
+    loaded: z.boolean().nullable(),
+    location: ModelLocationSchema,
+    sizeBytes: z.number().int().nonnegative().optional(),
+    contextWindow: z.number().int().positive().optional(),
+    /** Params de runtime do Gateway (agents.defaults.models[ref].params). */
+    params: z.record(z.string(), ModelParamValueSchema).optional(),
+    /** Commando de carga nativo do backend (ex.: Cmd do container vllm/llama-server). */
+    launchArgs: z.array(z.string()).optional(),
+  })
+  .strict();
+export type ProviderModel = z.infer<typeof ProviderModelSchema>;
+
+export const ProviderContainerSchema = z
+  .object({
+    name: NonEmptyStringSchema,
+    image: z.string().trim().min(1).optional(),
+    state: ContainerStateSchema,
+    /** Texto do Docker (ex.: "Up 9 minutes", "Exited (0) 6 minutes ago"). */
+    status: z.string().trim().min(1).optional(),
+    health: z.enum(["healthy", "unhealthy", "starting", "none"]).optional(),
+  })
+  .strict();
+export type ProviderContainer = z.infer<typeof ProviderContainerSchema>;
+
+export const ProviderInfoSchema = z
+  .object({
+    id: NonEmptyStringSchema,
+    api: z.string().trim().min(1).optional(),
+    baseUrl: z.string().trim().min(1).optional(),
+    kind: ProviderKindSchema,
+    /** true quando o snapshot conseguiu falar com o backend (HTTP saudável). */
+    reachable: z.boolean(),
+    container: ProviderContainerSchema.optional(),
+    models: z.array(ProviderModelSchema),
+    error: z.string().trim().min(1).optional(),
+  })
+  .strict();
+export type ProviderInfo = z.infer<typeof ProviderInfoSchema>;
+
+export const ProvidersResponseSchema = z
+  .object({
+    providers: z.array(ProviderInfoSchema),
+    docker: z.object({ available: z.boolean(), error: z.string().trim().min(1).optional() }).strict(),
+    checkedAt: z.number().int().nonnegative(),
+  })
+  .strict();
+export type ProvidersResponse = z.infer<typeof ProvidersResponseSchema>;
+
+export const ProviderContainerActionRequestSchema = z
+  .object({
+    providerId: NonEmptyStringSchema,
+    action: z.enum(["start", "stop"]),
+    /** Graça do Docker no stop (default do daemon: 10s). */
+    timeoutSeconds: z.number().int().min(0).max(300).optional(),
+  })
+  .strict()
+  .refine((value) => value.action === "start" || value.timeoutSeconds === undefined, {
+    message: "timeoutSeconds só se aplica a stop",
+    path: ["timeoutSeconds"],
+  });
+export type ProviderContainerActionRequest = z.infer<typeof ProviderContainerActionRequestSchema>;
+
+export const ProviderContainerActionResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    providerId: NonEmptyStringSchema,
+    container: NonEmptyStringSchema,
+    action: z.enum(["start", "stop"]),
+    state: ContainerStateSchema,
+  })
+  .strict();
+export type ProviderContainerActionResponse = z.infer<typeof ProviderContainerActionResponseSchema>;
+
+export const UpdateModelParamsRequestSchema = z
+  .object({
+    modelRef: NonEmptyStringSchema.regex(/^[^/]+\/\S+$/, "formato esperado: <provider>/<modelo>"),
+    /** Chave → valor; null remove a chave. Objeto vazio = não alterar (nunca apaga params existentes). */
+    params: z.record(z.string().regex(/^[A-Za-z0-9_.-]+$/, "chave inválida"), ModelParamValueSchema),
+  })
+  .strict();
+export type UpdateModelParamsRequest = z.infer<typeof UpdateModelParamsRequestSchema>;

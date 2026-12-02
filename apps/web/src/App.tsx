@@ -4,7 +4,7 @@ import { JsonGrid, LayoutContainer, LayoutItem, useBibliotecaTheme } from "@alex
 import {
   AddRounded, AttachmentRounded, AutoAwesomeRounded, CallSplitRounded, ChatBubbleOutlineRounded, ChevronRightRounded,
   ContentCopyRounded, DarkModeRounded, DataObjectRounded, DeleteOutlineRounded, DownloadRounded, EditRounded, GroupRounded, HubRounded, InfoOutlined, KeyboardArrowDownRounded, LightModeRounded, MicRounded, MoreVertRounded, NotificationsNoneRounded, PsychologyRounded,
-  MicOffRounded, RefreshRounded, SendRounded, SettingsRounded, SmartToyOutlined, StopCircleRounded,
+  MicOffRounded, RefreshRounded, SendRounded, SettingsRounded, SmartToyOutlined, StorageRounded, StopCircleRounded,
   TerminalRounded,
   VisibilityOffRounded,
   VisibilityRounded,
@@ -18,6 +18,7 @@ import {
 import { api, type ApiAgent, type ApiAgentContextFile, type ApiMessage, type ApiModel, type ApiNotification, type ApiSession, type ApiSessionSummary, type GatewayStatus } from "./api";
 import { readCachedSessions, saveSessions } from "./sessionDb";
 import { GroupsPanel, GroupChatPane, GroupFormDialog, ManageAgentsDialog, useAgentGroups } from "./AgentGroups";
+import { ProvidersPanel } from "./ProvidersPanel";
 import { useTextToSpeech } from "./useTextToSpeech";
 import { MessageSpeechButton, MessageSpeechContext } from "./MessageSpeech";
 import { MultiColumnStream, useColumnLayout, useMeasuredHeight, type MultiColumnStreamHandle } from "./MultiColumnStream";
@@ -26,11 +27,12 @@ import { useAttachments, type AttachmentItem } from "./attachments";
 import { parseVoiceCommand, normalizeText } from "./voiceCommands";
 
 const colors = ["#7c6df2", "#24b47e", "#f0a23a", "#4c9ffe", "#e06c9f", "#27b4c8"];
-type ConsoleView = "conversations" | "agents" | "groups";
+type ConsoleView = "conversations" | "agents" | "groups" | "providers";
 const navigation = [
   { icon: <ChatBubbleOutlineRounded />, label: "Conversas", view: "conversations" as const },
   { icon: <SmartToyOutlined />, label: "Agentes", view: "agents" as const },
   { icon: <GroupRounded />, label: "Grupos", view: "groups" as const },
+  { icon: <StorageRounded />, label: "Providers", view: "providers" as const },
   { icon: <HubRounded />, label: "Workflows" },
   { icon: <DataObjectRounded />, label: "Contratos" },
   { icon: <TerminalRounded />, label: "Modelos" },
@@ -336,13 +338,30 @@ const MessageBubble = memo(function MessageBubble({ message, agent }: { message:
   const [copied, setCopied] = useState(false);
   const isUser = message.role === "user";
   const isSystem = message.role === "system";
+  const attachments = message.attachments ?? [];
+  const canvas = message.canvas;
   if (isSystem) { const isError = message.content.startsWith("⚠️"); return <Box className={isError ? "system-message error" : "system-message"}><CallSplitRounded /><Box><Typography variant="caption">{messageText(message)}</Typography></Box></Box>; }
   return <Box className={isUser ? "message-row user" : "message-row"}>
     {!isUser && <Avatar sx={{ bgcolor: `${agentColor(agent)}25`, border: `1px solid ${agentColor(agent)}55` }}>{agent.emoji ?? "🤖"}</Avatar>}
     <Box className={isUser ? "message-bubble user" : "message-bubble"}><Stack direction="row" justifyContent="space-between" spacing={3}>
       <Typography variant="subtitle2">{message.author ?? (isUser ? "Alexandre" : agent.name)}</Typography>
       <Stack direction="row" spacing={0.3} alignItems="center"><Typography variant="caption" color="text.secondary">{formatChatTimestamp(message.timestamp)}</Typography>{!isUser && <MessageSpeechButton id={message.id} text={messageText(message)} />}{!isUser && <Tooltip title={copied ? "Copiado" : "Copiar resposta"}><IconButton className="copy-message" size="small" aria-label="Copiar resposta" onClick={() => void copyText(messageText(message)).then(() => { setCopied(true); window.setTimeout(() => setCopied(false), 1400); })}><ContentCopyRounded /></IconButton></Tooltip>}</Stack>
-    </Stack><Typography variant="body2" className="message-content">{messageText(message)}</Typography></Box>
+    </Stack>
+    {attachments.length > 0 && <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap sx={{ mt: 1 }}>
+      {attachments.map((a) => (
+        <a key={a.source} href={a.url} target="_blank" rel="noreferrer" className="message-attachment" title="Abrir em nova aba">
+          <img src={a.url} alt={`Anexo: ${a.source}`} loading="lazy" />
+        </a>
+      ))}
+    </Stack>}
+    {canvas && <Box className="message-canvas" sx={{ mt: 1.2 }}>
+      <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 0.5 }}>
+        <Typography variant="caption" color="text.secondary">{canvas.title ?? "Canvas"}</Typography>
+        <a href={canvas.url} target="_blank" rel="noreferrer"><Typography variant="caption" color="primary">Abrir em nova aba</Typography></a>
+      </Stack>
+      <iframe src={canvas.url} title={canvas.title ?? "Canvas"} className="message-canvas-frame" />
+    </Box>}
+    <Typography variant="body2" className="message-content">{messageText(message)}</Typography></Box>
   </Box>;
 });
 async function copyText(value: string) { if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(value); return; } const area = document.createElement("textarea"); area.value = value; area.style.position = "fixed"; area.style.opacity = "0"; document.body.appendChild(area); area.select(); document.execCommand("copy"); area.remove(); }
@@ -1108,6 +1127,7 @@ function ConsoleApp() {
   const isNarrow = viewportWidth <= 900;
   const gridColumns = useMemo(() => {
     if (view === "agents") return `${viewportWidth <= 720 ? 58 : 68}px minmax(0, 1fr)`;
+    if (view === "providers") return `${viewportWidth <= 720 ? 58 : 68}px minmax(0, 1fr)`;
     if (view === "groups") return `${viewportWidth <= 720 ? 58 : 68}px minmax(240px, 300px) minmax(0, 1fr)`;
     if (isNarrow) return `${viewportWidth <= 720 ? 58 : 68}px minmax(0, 1fr)`;
     return `${viewportWidth <= 720 ? 58 : 68}px ${chatsColumnVisible ? "minmax(240px, 300px)" : "minmax(0, 0px)"} minmax(0, 1fr)`;
@@ -1352,6 +1372,7 @@ function ConsoleApp() {
     onSelectNotification={openNotification}
     onMarkAllRead={() => void markNotificationsRead(notifications.map((item) => item.session))} />
     {view === "agents" ? <AgentManagement agents={agents} models={models} status={status} loading={loading} onRefresh={loadRoot} onError={setError} />
+    : view === "providers" ? <ProvidersPanel onError={setError} />
     : view === "groups" ? <>
       <GroupsPanel
         groups={groupState.groups}

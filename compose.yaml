@@ -9,6 +9,10 @@ services:
     container_name: openclaw-console-app
     restart: unless-stopped
     network_mode: host
+    # Gid do grupo `docker` no host (ServerIA: 973) — dá ao usuário `node`
+    # acesso ao /var/run/docker.sock montado abaixo (tela Providers).
+    group_add:
+      - "${DOCKER_GID:-973}"
     environment:
       NODE_ENV: production
       PORT: 6280
@@ -19,8 +23,15 @@ services:
       OPENCLAW_DEVICE_IDENTITY_PATH: /data/state/device.json
       OPENCLAW_AGENT_WORKSPACE_ROOT: ${OPENCLAW_AGENT_WORKSPACE_ROOT:-/data/.openclaw}
       OPENCLAW_SHARED_PROJECTS_PATH: ${OPENCLAW_SHARED_PROJECTS_PATH:-/data/workspace/projects}
+      # Tela Providers: start/stop dos containers de modelos via API do Docker.
+      # ⚠️ O socket equivale a root no host — o BFF só expõe ações para os
+      # containers mapeados aos providers da config do Gateway (whitelist).
+      # Sem esta montagem a tela funciona apenas em modo consulta.
+      OPENCLAW_DOCKER_SOCKET: ${OPENCLAW_DOCKER_SOCKET:-/var/run/docker.sock}
     volumes:
       - ${OPENCLAW_STATE_DIR_HOST:-/home/alexandre/containers/openclaw/openclaw_state}/console-state:/data/state
+      # API do Docker (estado/args/start/stop dos containers de providers).
+      - ${OPENCLAW_DOCKER_SOCKET_HOST:-/var/run/docker.sock}:/var/run/docker.sock
       - ${OPENCLAW_STATE_DIR_HOST:-/home/alexandre/containers/openclaw/openclaw_state}:/data/.openclaw:rw,z
       # CLI `lms` + estado do LM Studio: preparação de modelos locais com
       # evicção de ociosos (apps/server/src/local-model.ts). O `lms` descobre o

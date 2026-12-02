@@ -53,6 +53,70 @@ function thinkingText(value: unknown): string | undefined {
 function isToolCallType(type?: string): boolean {
   return type === "toolcall" || type === "tooluse" || type === "functioncall";
 }
+
+function safeParseJson(value: unknown): unknown {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  try { return JSON.parse(value); } catch { return undefined; }
+}
+
+// Canvas exibido em bolhas de chat. O Gateway persiste o preview como JSON no
+// texto do tool (ferramenta `canvas`); aqui extraímos a URL + título para o
+// front renderizar como card. Mantido em espelho com `coerceCanvasPreview`
+// do OpenClaw (src/chat/canvas-render.ts).
+function canvasPreviewFromText(raw: unknown): ChatMessage["canvas"] {
+  const parsed = record(safeParseJson(raw));
+  if (text(parsed.kind)?.trim().toLowerCase() !== "canvas") return undefined;
+  const view = record(parsed.view);
+  const source = record(parsed.source);
+  const presentation = record(parsed.presentation);
+  const url = text(view.url) ?? text(view.entryUrl) ?? (text(source.type)?.toLowerCase() === "url" ? text(source.url) : undefined);
+  if (!url) return undefined;
+  const title = text(presentation.title) ?? text(view.title);
+  const viewId = text(view.id) ?? text(view.docId);
+  return { url, ...(title ? { title } : {}), ...(viewId ? { viewId } : {}) };
+}
+
+// `media://inbound/<id>` / `MEDIA: <id>` — referência do Gateway para imagens
+// recebidas (arquivo em `~/.openclaw/media/inbound/<id>`). O BFF faz proxy em
+// `/api/media/inbound/<id>`; o front renderiza como `<img>`.
+function extractMediaInboundRefs(value: unknown): Array<{ source: string; mimeType?: string }> {
+  const refs: Array<{ source: string; mimeType?: string }> = [];
+  const seen = new Set<string>();
+  const push = (raw: unknown) => {
+    if (typeof raw !== "string") return;
+    const mInbound = raw.match(/media:\/\/inbound\/([A-Za-z0-9_.-]+)/i);
+    const source = mInbound ? mInbound[1] : (raw.match(/MEDIA:\s*([A-Za-z0-9_.-]+)/i)?.[1]);
+    if (!source) return;
+    if (seen.has(source)) return;
+    seen.add(source);
+    refs.push({ source });
+  };
+  if (typeof value === "string") push(value);
+  if (Array.isArray(value)) {
+    for (const part of value) {
+      const item = record(part);
+      const type = text(item.type)?.toLowerCase().replace(/[_-]/g, "");
+      if (type === "image" || type === "file") {
+        const source = (text(item.source) ?? text(item.url) ?? text(item.id))?.replace(/^media:\/\/inbound\//i, "").replace(/^MEDIA:/i, "").trim();
+        if (source && !seen.has(source)) { seen.add(source); refs.push({ source, ...(text(item.mimeType) ? { mimeType: text(item.mimeType) } : {}) }); }
+        continue;
+      }
+      push(item.text);
+      push(item.content);
+      push(item.output);
+    }
+  }
+  return refs;
+}
+
+function toMessageAttachment(item: { source: string; mimeType?: string }): NonNullable<ChatMessage["attachments"]>[number] {
+  return {
+    kind: "image",
+    url: `/api/media/inbound/${encodeURIComponent(item.source)}`,
+    source: item.source,
+    ...(item.mimeType ? { mimeType: item.mimeType } : {}),
+  };
+}
 function toolCalls(value: unknown): Array<{ name: string; input?: string }> {
   if (!Array.isArray(value)) return [];
   return value.flatMap((part) => {
@@ -178,11 +242,38 @@ export function normalizeMessage(value: unknown): ChatMessage | undefined {
     const isError = bool(row.isError) ?? bool(row.is_error) ?? false;
     status = isError ? "error" : status ?? "completed";
   }
+  // Canvas: o Gateway injeta o preview como JSON no texto do tool (ferramenta
+  // `canvas`) e também como bloco `{type:"canvas"}` no content da mensagem
+  // assistente (chat-display-projection). Extraímos a URL/título para o front
+  // renderizar como card; a URL aponta para `/__openclaw__/canvas/...` do
+  // próprio host do console.
+  let canvas = role === "tool" ? canvasPreviewFromText(content) : undefined;
+  if (!canvas && Array.isArray(body)) {
+    for (const part of body) {
+      const item = record(part);
+      if (text(item.type)?.toLowerCase() === "canvas") {
+        const preview = record(item.preview);
+        const url = text(preview.url) ?? text(preview.entryUrl);
+        if (url) {
+          const title = text(preview.title);
+          const viewId = text(preview.viewId) ?? text(preview.id);
+          canvas = { url, ...(title ? { title } : {}), ...(viewId ? { viewId } : {}) };
+          break;
+        }
+      }
+    }
+  }
+  // Imagens recebidas: o Gateway persiste em `media://inbound/<id>` e coloca a
+  // referência no texto da mensagem (ex.: `MEDIA:media://inbound/<id>`). O BFF
+  // expõe em `/api/media/inbound/<id>` (proxy autenticado do arquivo local).
+  const attachments = extractMediaInboundRefs(body).map(toMessageAttachment);
   const createdAt = timestamp(row.timestamp) ?? timestamp(row.createdAt) ?? timestamp(row.ts);
   const parsed = ChatMessageSchema.safeParse({
     id,
     role, content, ...(thinking ? { thinking } : {}), author: text(row.author) ?? text(row.name), createdAt,
     runId: text(row.runId), status, stopReason: text(row.stopReason), toolName,
+    ...(attachments.length > 0 ? { attachments } : {}),
+    ...(canvas ? { canvas } : {}),
   });
   return parsed.success ? parsed.data : undefined;
 }

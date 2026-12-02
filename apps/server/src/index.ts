@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { homedir } from "node:os";
 import { realpath } from "node:fs/promises";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import * as fs from "node:fs";
+import { createReadStream } from "node:fs";
+import { dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import fastifyStatic from "@fastify/static";
@@ -10,6 +13,7 @@ import {
   ChatAbortRequestSchema, ChatHistoryQuerySchema, ChatMessageGetQuerySchema, ChatMessageGetResponseSchema, ChatSendRequestSchema, CreateSessionRequestSchema,
   CreateAgentRequestSchema, DeleteAgentRequestSchema, DeleteSessionRequestSchema, ForkSessionRequestSchema, GatewayStatusSchema, PatchSessionRequestSchema,
   ModelsResponseSchema,
+  ProviderContainerActionRequestSchema, ProvidersResponseSchema, UpdateModelParamsRequestSchema,
   SessionSummarySchema, SessionSummariesResponseSchema,
   NotificationItemSchema, NotificationsResponseSchema,
   SessionChangedEventSchema, SessionsDescribeQuerySchema, SessionsQuerySchema,
@@ -19,6 +23,11 @@ import {
 import { GatewayClient, type GatewayConnectionStatus, type GatewayEventFrame } from "@alexandretorqueti/openclaw-gateway-client";
 import { normalizeAgentEvent, normalizeAgents, normalizeChatEvent, normalizeHistory, normalizeMessage, normalizeSessions, record } from "./normalizers.js";
 import { buildVramPatch, ollamaModelRef, readNumGpu, shouldApplyVramPatch } from "./vram.js";
+import {
+  buildModelParamsPatch, classifyProvider, contextFromLaunchArgs, dockerContainerAction, dockerContainerCmd, dockerListContainers,
+  formatCmd, lmsLoadedModels, locationFromLaunchArgs, matchContainer, normalizeLmStudioModels, normalizeOpenAiModels, originOf,
+  probeBaseUrl, readProviderConfig, type DockerContainerInfo,
+} from "./providers.js";
 import { loadOrCreateDeviceIdentity } from "./device-identity.js";
 import { ensureProjectsLink } from "./workspace-project-link.js";
 import { completionsUrl, createVoiceQueue, createVoiceWarmer, isPhononModel, pickSummaryModel, summaryCandidates, type LocalModelInfo } from "./voice.js";
@@ -600,6 +609,179 @@ app.get("/api/vram", async (request) => {
   return { vram: current !== 0 };
 });
 
+// ── Tela Providers (2026-12-02) ────────────────────────────────────────────────
+// Snapshot: config do Gateway (providers + params por modelo) + Docker (estado
+// do container, args de carga) + HTTP do backend (modelos residentes). Start/
+// stop restritos a containers mapeados por um provider da config (whitelist).
+// Sem socket do Docker montado → docker.available:false e a UI desabilita os
+// botões de container (o resto da tela segue funcionando).
+const dockerSocketPath = process.env.OPENCLAW_DOCKER_SOCKET?.trim() || "/var/run/docker.sock";
+const providersLmsPath = process.env.OPENCLAW_LMS_PATH?.trim() || `${homedir()}/.lmstudio/bin/lms`;
+const providersLmsHome = process.env.OPENCLAW_LMS_HOME?.trim() || homedir();
+const providerProbeTimeoutMs = Number.parseInt(process.env.OPENCLAW_PROVIDERS_PROBE_TIMEOUT_MS ?? "", 10) || 2_500;
+
+async function fetchJson(url: string, headers?: Record<string, string>): Promise<unknown | undefined> {
+  try {
+    const response = await fetch(url, { headers, signal: AbortSignal.timeout(providerProbeTimeoutMs) });
+    if (!response.ok) return undefined;
+    return await response.json();
+  } catch { return undefined; }
+}
+
+interface ProvidersSnapshotDeps {
+  config: unknown;
+  containers: Map<string, DockerContainerInfo> | undefined;
+  dockerError?: string;
+}
+
+async function buildProvidersSnapshot({ config, containers, dockerError }: ProvidersSnapshotDeps): Promise<unknown> {
+  const { providers: rawProviders, defaults } = readProviderConfig(config);
+  const defaultsByRef = new Map(defaults.map((entry) => [entry.ref, entry]));
+  const lowerRefs = new Map<string, string>();
+  for (const entry of defaults) lowerRefs.set(entry.ref.toLowerCase(), entry.ref);
+
+  const rows = await Promise.all(rawProviders.map(async (provider) => {
+    const kind = classifyProvider(provider.baseUrl);
+    const containerName = containers ? matchContainer(provider, containers, { allowPortMatch: kind !== "cloud" }) : undefined;
+    const container = containerName ? containers?.get(containerName) : undefined;
+    const probe = probeBaseUrl(provider.baseUrl, container);
+    const origin = originOf(probe);
+    let cmd: string[] = [];
+    if (container && containers) {
+      cmd = await dockerContainerCmd(dockerSocketPath, container.name).catch(() => []);
+    }
+    const nativeLocation = kind === "container" || kind === "host-process" ? locationFromLaunchArgsSafe(cmd) : undefined;
+    const nativeContext = contextFromLaunchArgs(cmd);
+    const launchArgs = cmd.length > 0 ? [formatCmd(cmd)] : undefined;
+
+    // Residentes por backend (sonda HTTP; nuvem não tem "carregado").
+    let resident: Set<string> | undefined;
+    let reachable = false;
+    if (kind === "cloud") {
+      reachable = true;
+    } else if (provider.id === "lmstudio" && origin) {
+      const [v0, lms] = await Promise.all([
+        fetchJson(`${origin}/api/v0/models`, lmstudioApiKey ? { Authorization: `Bearer ${lmstudioApiKey}` } : undefined),
+        lmsLoadedModels(providersLmsPath, providersLmsHome, app.log),
+      ]);
+      reachable = v0 !== undefined || lms.length > 0;
+      if (v0 !== undefined || lms.length > 0) {
+        resident = new Set<string>();
+        for (const model of normalizeLmStudioModels(v0 ?? {})) if (model.state === "loaded") resident.add(model.id.toLowerCase());
+        for (const loaded of lms) { resident.add(loaded.identifier.toLowerCase()); resident.add(loaded.modelKey.toLowerCase()); }
+      }
+    } else if (origin) {
+      const openAi = await fetchJson(`${origin}/v1/models`);
+      if (openAi !== undefined) {
+        reachable = true;
+        resident = new Set(normalizeOpenAiModels(openAi).map((model) => model.id.toLowerCase()));
+      }
+    }
+
+    const configuredIds = new Set(provider.modelIds.map((id) => id.toLowerCase()));
+    const ids = [...new Set([...provider.modelIds, ...(resident ? [...resident].filter((id) => !configuredIds.has(id)) : [])])];
+    const models = ids.map((modelId) => {
+      const ref = `${provider.id}/${modelId}`;
+      const entry = defaultsByRef.get(ref) ?? (defaultsByRef.has(modelId) ? defaultsByRef.get(modelId) : undefined) ?? (lowerRefs.has(ref.toLowerCase()) ? defaultsByRef.get(lowerRefs.get(ref.toLowerCase())!) : undefined);
+      const isResident = resident ? resident.has(modelId.toLowerCase()) || resident.has(ref.toLowerCase()) : null;
+      return {
+        id: modelId,
+        ...(entry?.alias ? { alias: entry.alias } : {}),
+        loaded: kind === "cloud" ? null : resident ? isResident : null,
+        location: kind === "cloud" ? "cloud" : isResident ? nativeLocation ?? "unknown" : resident ? "unknown" : "unknown",
+        ...(entry?.params ? { params: entry.params } : {}),
+        ...(nativeContext ? { contextWindow: nativeContext } : {}),
+        ...(launchArgs ? { launchArgs } : {}),
+      };
+    });
+
+    return {
+      id: provider.id,
+      ...(provider.api ? { api: provider.api } : {}),
+      ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+      kind,
+      reachable,
+      ...(container ? {
+        container: {
+          name: container.name,
+          ...(container.image ? { image: container.image } : {}),
+          state: container.state,
+          ...(container.status ? { status: container.status } : {}),
+          health: container.health ?? "none",
+        },
+      } : {}),
+      models,
+    };
+  }));
+
+  return ProvidersResponseSchema.parse({
+    providers: rows,
+    docker: containers ? { available: true } : { available: false, ...(dockerError ? { error: dockerError } : {}) },
+    checkedAt: Date.now(),
+  });
+}
+
+function locationFromLaunchArgsSafe(cmd: string[]): ReturnType<typeof locationFromLaunchArgs> {
+  try { return locationFromLaunchArgs(cmd); } catch { return undefined; }
+}
+
+app.get("/api/providers", async () => {
+  const snapshot = record(await rpc("config.get", {}));
+  let containers: Map<string, DockerContainerInfo> | undefined;
+  let dockerError: string | undefined;
+  try {
+    containers = await dockerListContainers(dockerSocketPath);
+  } catch (error) {
+    dockerError = error instanceof Error ? error.message : String(error);
+    app.log.warn({ err: error }, "providers: Docker indisponível (start/stop desabilitado)");
+  }
+  return buildProvidersSnapshot({ config: snapshot.config ?? snapshot.parsed, containers, dockerError });
+});
+
+app.post("/api/providers/container", async (request) => {
+  const body = ProviderContainerActionRequestSchema.parse(request.body);
+  const snapshot = record(await rpc("config.get", {}));
+  const { providers } = readProviderConfig(snapshot.config ?? snapshot.parsed);
+  const provider = providers.find((entry) => entry.id === body.providerId);
+  if (!provider) throw Object.assign(new Error(`Provider "${body.providerId}" não existe na config do Gateway`), { code: "NOT_FOUND" });
+  let containers: Map<string, DockerContainerInfo>;
+  try {
+    containers = await dockerListContainers(dockerSocketPath);
+  } catch (error) {
+    throw Object.assign(new Error(`Docker indisponível: ${error instanceof Error ? error.message : String(error)}`), { code: "UNAVAILABLE" });
+  }
+  const name = matchContainer(provider, containers, { allowPortMatch: classifyProvider(provider.baseUrl) !== "cloud" });
+  if (!name) throw Object.assign(new Error(`Provider "${body.providerId}" não está mapeado a um container (baseUrl ${provider.baseUrl ?? "—"})`), { code: "INVALID_REQUEST" });
+  const state = await dockerContainerAction(dockerSocketPath, name, body.action, body.action === "stop" ? body.timeoutSeconds : undefined);
+  app.log.info({ provider: body.providerId, container: name, action: body.action, state }, "providers: ação de container executada");
+  return { ok: true as const, providerId: body.providerId, container: name, action: body.action, state };
+});
+
+// Editor de params por modelo (agents.defaults.models[ref].params): merge com
+// null-removal, serializado (mesma disciplina do checkbox VRAM) e validado
+// contra providers existentes para não poluir a config com refs órfãs.
+let paramsWriteChain: Promise<unknown> = Promise.resolve();
+app.patch("/api/providers/model-params", async (request) => {
+  const body = UpdateModelParamsRequestSchema.parse(request.body);
+  const run = async () => {
+    const snapshot = record(await rpc("config.get", {}));
+    const baseHash = typeof snapshot.hash === "string" ? snapshot.hash : undefined;
+    const { providers } = readProviderConfig(snapshot.config ?? snapshot.parsed);
+    const providerId = body.modelRef.slice(0, body.modelRef.indexOf("/"));
+    if (!providers.some((entry) => entry.id === providerId)) {
+      throw Object.assign(new Error(`Provider "${providerId}" não existe na config; corrija a referência do modelo`), { code: "INVALID_REQUEST" });
+    }
+    const patchParams: Record<string, unknown> = { raw: buildModelParamsPatch(body.modelRef, body.params) };
+    if (baseHash) patchParams.baseHash = baseHash;
+    await rpc("config.patch", patchParams);
+    app.log.info({ ref: body.modelRef, keys: Object.keys(body.params) }, "providers: params de modelo atualizados");
+    return { ok: true as const, modelRef: body.modelRef };
+  };
+  const next = paramsWriteChain.then(run, run);
+  paramsWriteChain = next.then(() => undefined, () => undefined);
+  return next;
+});
+
 async function assertValidSessionWorkspacePath(workspacePath: string): Promise<void> {
   if (!isAbsolute(workspacePath)) {
     throw Object.assign(new Error("workspacePath must be an absolute path"), { code: "INVALID_WORKSPACE_PATH" });
@@ -720,6 +902,38 @@ app.get("/api/chat/history", async (request) => {
   const agentId = canonicalAgentId(query.sessionKey, query.agentId);
   const payload = await rpc("chat.history", { sessionKey: query.sessionKey, ...(agentId ? { agentId } : {}), limit: query.limit, offset: query.offset });
   return normalizeHistory(payload, query.sessionKey);
+});
+
+// Proxy de mídia recebida: o Gateway persiste imagens enviadas pelo console em
+// `<state>/media/inbound/<id>` (o id é o slug, ex.: `teste---<uuid>.png`) e o
+// histórico referencia via `media://inbound/<id>` / `MEDIA:`. Este endpoint
+// serve o arquivo com token (o hook de auth já cobre `/api/*`). O front usa a
+// URL relativa `/api/media/inbound/<id>` em `<img>`.
+const MIME_BY_EXT = new Map<string, string>([
+  [".png", "image/png"], [".jpg", "image/jpeg"], [".jpeg", "image/jpeg"],
+  [".gif", "image/gif"], [".webp", "image/webp"], [".svg", "image/svg+xml"],
+  [".bmp", "image/bmp"], [".avif", "image/avif"], [".pdf", "application/pdf"],
+]);
+app.get("/api/media/inbound/:id", async (request, reply) => {
+  const { id } = request.params as { id: string };
+  const safeId = id.trim().replace(/[^A-Za-z0-9._-]/g, "");
+  if (!safeId || safeId === "." || safeId === ".." || safeId.includes("/")) return reply.code(400).send({ error: { code: "BAD_ID", message: "id inválido" } });
+  const dir = resolve(defaultAgentWorkspaceRoot, "media", "inbound");
+  const file = resolve(dir, safeId);
+  if (!file.startsWith(dir + "/") && file !== dir) return reply.code(400).send({ error: { code: "BAD_ID", message: "id inválido" } });
+  let info;
+  try { info = await realpath(file); } catch { return reply.code(404).send({ error: { code: "NOT_FOUND", message: "mídia não encontrada" } }); }
+  const realDir = await realpath(dir).catch(() => dir);
+  if (!info.startsWith(realDir + "/") && info !== realDir) return reply.code(403).send({ error: { code: "FORBIDDEN", message: "acesso negado" } });
+  const stat = await fs.promises.stat(info).catch(() => null);
+  if (!stat || !stat.isFile()) return reply.code(404).send({ error: { code: "NOT_FOUND", message: "mídia não encontrada" } });
+  const ext = extname(info).toLowerCase();
+  const mime = MIME_BY_EXT.get(ext) ?? "application/octet-stream";
+  reply.header("Content-Type", mime);
+  reply.header("Content-Length", stat.size);
+  reply.header("Cache-Control", "private, max-age=3600");
+  const stream = fs.createReadStream(info);
+  return reply.send(stream);
 });
 app.get("/api/chat/message", async (request) => {
   const query = parse(ChatMessageGetQuerySchema, request.query);
