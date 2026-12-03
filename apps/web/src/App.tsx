@@ -633,10 +633,11 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   }, [screenshotBusy, attachments, fetchScreenshot]);
 
   // ---- Modo vigia: em loop, captura a tela do servidor, envia como anexo com
-  // o prompt "Resuma o que vê", espera a resposta terminar, LIMPA o contexto da
-  // sessão (sessions.reset — o histórico visível é arquivado a cada ciclo) e
-  // repete. Desliga ao clicar de novo, ao trocar de sessão (o ChatPane remonta
-  // por key) ou quando uma captura falha (erro aparece no botão por alguns segundos).
+  // um prompt que carrega a MEMÓRIA ROLANTE (resumos dos ciclos anteriores, em
+  // texto, mantida fora do contexto), espera a resposta terminar, LIMPA o
+  // contexto da sessão (sessions.reset) e repete — a IA acompanha a tela com
+  // continuidade sem estourar o contexto. Desliga ao clicar de novo, ao trocar
+  // de sessão (o ChatPane remonta por key) ou quando uma captura falha.
   const [monitorOn, setMonitorOn] = useState(false);
   const [monitorError, setMonitorError] = useState<string | null>(null);
   useEffect(() => {
@@ -649,6 +650,13 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   onSendRef.current = onSend;
   const sessionKeyRef = useRef(session?.key);
   sessionKeyRef.current = session?.key;
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  // Memória rolante do vigia: log EM TEXTO do que a IA viu (e dos pedidos do
+  // usuário durante a vigília). Vai embutido no prompt de cada ciclo e vive FORA
+  // do contexto da sessão — limpar o contexto a cada ciclo não apaga a memória.
+  const memoryRef = useRef<string[]>([]);
+  const memorySeenRef = useRef<Set<string>>(new Set());
   // Melhor esforço: se o reset falhar, o ciclo seguinte continua (só acumula contexto).
   const resetContext = useCallback(async () => {
     const key = sessionKeyRef.current;
@@ -671,6 +679,11 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
       setMonitorOn(false);
     };
     const loop = async () => {
+      // Uma vigília nova começa com memória zerada; o que já estava na conversa
+      // é marcado como "visto" (não entra no log).
+      memoryRef.current = [];
+      memorySeenRef.current = new Set(messagesRef.current.map((m) => m.content ?? ""));
+      let cycle = 0;
       try {
         while (!cancelled) {
           // Só captura com o agente ocioso — nunca interrompe uma resposta em andamento.
@@ -679,17 +692,39 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
           if (cancelled) return;
           const bytes = Uint8Array.from(atob(shot.base64), (c) => c.charCodeAt(0));
           const item: AttachmentItem = { id: `monitor-${Date.now()}`, name: shot.name, mimeType: "image/jpeg", kind: "image", size: bytes.byteLength, previewUrl: null, base64: shot.base64 };
-          await onSendRef.current("Resuma o que vê", [item]);
+          const memory = memoryRef.current;
+          const prompt = memory.length > 0
+            ? `VIGÍLIA — memória do que já foi observado (ciclos anteriores, do mais antigo ao mais recente):\n${memory.slice(-30).join("\n")}\n\nO print ANEXADO é o estado ATUAL da tela. Resuma o que vê agora, destacando MUDANÇAS relevantes em relação à memória e cumprindo os avisos que o usuário pediu (só avise quando o evento aparecer de fato no print).`
+            : "Resuma o que vê";
+          cycle += 1;
+          await onSendRef.current(prompt, [item]);
           if (cancelled) return;
-          // Espera o run começar (o processamento pode atrasar alguns segundos)
-          // e depois terminar; um respiro final deixa o histórico atualizar.
+          // Espera o run começar (o processamento pode atrasar alguns segundos) e terminar.
           let sinceStart = 0;
           while (!busyRef.current && sinceStart < 15_000) { if (cancelled) return; await sleep(250); sinceStart += 250; }
           while (busyRef.current) { if (cancelled) return; await sleep(500); }
-          // Ciclo completo: zera o contexto para o próximo print não acumular.
+          await sleep(900); // assenta o texto final em `messages` antes de extrair o resumo
+          // Registra o ciclo: resposta do assistente após a mensagem que enviamos
+          // (conteúdo idêntico ao prompt = âncora) e pedidos novos do usuário.
+          const list = messagesRef.current;
+          let anchor = -1;
+          for (let i = list.length - 1; i >= 0; i -= 1) { const m = list[i]; if (m.role === "user" && (m.content ?? "") === prompt) { anchor = i; break; } }
+          const tail = list.slice(anchor + 1);
+          const answer = tail.filter((m) => m.role === "assistant" && (m.content ?? "").trim()).pop()?.content.replace(/\s+/g, " ").trim().slice(0, 400) ?? "";
+          if (answer) memory.push(`[ciclo ${cycle}] ${answer}`);
+          for (const m of tail) {
+            const text = (m.content ?? "").trim();
+            if (m.role === "user" && text && !memorySeenRef.current.has(text)) {
+              memorySeenRef.current.add(text);
+              memory.push(`[pedido do usuário] ${text.replace(/\s+/g, " ").slice(0, 300)}`);
+            }
+          }
+          if (memory.length > 60) memory.splice(0, memory.length - 60);
+          // Ciclo completo: zera o contexto para o próximo print não acumular — a
+          // memória sobrevive porque vive fora do contexto, no prompt.
           await resetContext();
           if (cancelled) return;
-          await sleep(1_500); // deixa o gateway consolidar antes do próximo print
+          await sleep(1_200); // deixa o gateway consolidar antes do próximo print
         }
       } catch (e) {
         fail(e instanceof Error ? e.message : String(e));
@@ -1092,7 +1127,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
               {screenshotBusy ? <CircularProgress size={18} thickness={5} /> : <PhotoCameraRounded fontSize="small" />}
             </IconButton>
           </Tooltip>
-          <Tooltip title={monitorError ? `Modo vigia falhou: ${monitorError}` : monitorOn ? "Modo vigia LIGADO: print + \"Resuma o que vê\" a cada resposta; o contexto é limpo a cada ciclo — clique para desligar" : "Modo vigia: imprime a tela do servidor em loop (print → resumo → limpa contexto → print…) até desligar"}>
+          <Tooltip title={monitorError ? `Modo vigia falhou: ${monitorError}` : monitorOn ? "Modo vigia LIGADO: print + resumo a cada resposta; ela LEMBRA do que viu (memória em texto) e o contexto é limpo a cada ciclo — clique para desligar" : "Modo vigia: imprime a tela do servidor em loop com memória do que já viu (print → resumo → limpa contexto → print…) até desligar"}>
             <IconButton size="small" className={`monitor-button${monitorOn ? " monitor-on" : ""}`} onClick={() => setMonitorOn((value) => !value)} aria-label="Modo vigia (prints automáticos)" aria-pressed={monitorOn}>
               {monitorOn ? <VideocamRounded fontSize="small" /> : <VideocamOffOutlined fontSize="small" />}
             </IconButton>
