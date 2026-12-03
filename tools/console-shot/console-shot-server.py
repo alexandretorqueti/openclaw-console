@@ -26,7 +26,7 @@ except ImportError as e:  # pragma: no cover
     print(f"python3-gi indisponível: {e}", file=sys.stderr)
     sys.exit(1)
 
-TOKEN = os.env.get("CONSOLE_SHOT_TOKEN", "")
+TOKEN = os.environ.get("CONSOLE_SHOT_TOKEN", "")
 PORT = int(os.environ.get("CONSOLE_SHOT_PORT", "6285"))
 TIMEOUT_MS = 20_000
 capture_lock = threading.Lock()
