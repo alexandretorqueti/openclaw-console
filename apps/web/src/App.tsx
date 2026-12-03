@@ -346,6 +346,15 @@ function ChatsPanel({ agents, selectedAgentId, onAgentSelect, sessions, summary,
   </Box>;
 }
 
+// <img> de anexo com fallback: se o arquivo sumiu do disco entre a resposta do
+// BFF e o render (ou o token expirou), mostra um chip discreto em vez do ícone
+// quebrado com o texto alt transbordando na bolha.
+function AttachmentImage({ url, source }: { url: string; source: string }) {
+  const [failed, setFailed] = useState(false);
+  if (failed) return <Box className="message-attachment missing"><Typography variant="caption">imagem indisponível</Typography></Box>;
+  return <img src={url} alt={`Anexo: ${source}`} loading="lazy" onError={() => setFailed(true)} />;
+}
+
 const MessageBubble = memo(function MessageBubble({ message, agent }: { message: ApiMessage; agent: ApiAgent }) {
   const [copied, setCopied] = useState(false);
   const isUser = message.role === "user";
@@ -362,7 +371,7 @@ const MessageBubble = memo(function MessageBubble({ message, agent }: { message:
     {attachments.length > 0 && <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap sx={{ mt: 1 }}>
       {attachments.map((a) => (
         <a key={a.source} href={mediaSrc(a.url)} target="_blank" rel="noreferrer" className="message-attachment" title="Abrir em nova aba">
-          <img src={mediaSrc(a.url)} alt={`Anexo: ${a.source}`} loading="lazy" />
+          <AttachmentImage url={mediaSrc(a.url)} source={a.source} />
         </a>
       ))}
     </Stack>}

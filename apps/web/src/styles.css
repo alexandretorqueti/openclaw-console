@@ -492,6 +492,8 @@ body:has(.MuiCssBaseline-root), body { background: #0b1020; }
   background: #0b0e1a;
 }
 .theme-claro .message-attachment { border-color: rgba(42, 51, 78, .18); }
+.message-attachment.missing { line-height: 1.4; padding: 10px 14px; color: #8b93a7; background: rgba(130, 141, 177, .08); }
+.message-attachment.missing p { color: inherit; }
 /* Canvas criado pelo agente (ferramenta `canvas`) — card com iframe. */
 .message-canvas {
   border: 1px solid rgba(130, 141, 177, .22);

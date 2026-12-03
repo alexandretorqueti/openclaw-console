@@ -12,6 +12,7 @@ import {
   type SessionsResponse,
 } from "@alexandretorqueti/openclaw-console-contracts";
 import { isAbsolute, relative, resolve } from "node:path";
+import { statSync } from "node:fs";
 import type { GatewayEventFrame } from "@alexandretorqueti/openclaw-gateway-client";
 
 export function record(value: unknown): Record<string, unknown> {
@@ -92,10 +93,30 @@ function mediaStoreRoot(): string {
 
 const MEDIA_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".avif"]);
 
-function classifyMediaRef(token: string): { source: string; url: string } | undefined {
+// Contexto para montar as URLs públicas de mídia. O BFF vive atrás de um túnel
+// (`OPENCLAW_PUBLIC_URL`, ex.: https://openclaw-api.webconnect.com.br) e os <img>
+// do console NÃO enviam header Authorization — por isso a URL devolvida precisa
+// ser ABSOLUTA e levar o token no query (`?token=`), que o hook de auth já aceita.
+// Sem publicUrl/token (dev local, front e BFF no mesmo host), mantém caminho relativo.
+interface MediaUrlContext { publicUrl?: string; token?: string; }
+let mediaUrlCtx: MediaUrlContext = {};
+export function setMediaUrlContext(ctx: MediaUrlContext): void { mediaUrlCtx = ctx; }
+function absoluteMediaUrl(path: string): string {
+  const base = mediaUrlCtx.publicUrl?.trim();
+  if (!base) return path;
+  const url = new URL(path, base.replace(/\/$/, ""));
+  if (mediaUrlCtx.token) url.searchParams.set("token", mediaUrlCtx.token);
+  return url.toString();
+}
+
+function mediaFileExists(absPath: string): boolean {
+  try { return statSync(absPath).isFile(); } catch { return false; }
+}
+
+function classifyMediaRef(token: string): { source: string; url: string; exists?: boolean } | undefined {
   const inbound = token.match(/^media:\/\/inbound\/([A-Za-z0-9._-]+)$/i)?.[1]
     ?? (/^[A-Za-z0-9._-]+$/.test(token) ? token : undefined);
-  if (inbound) return { source: inbound, url: `/api/media/inbound/${encodeURIComponent(inbound)}` };
+  if (inbound) return { source: inbound, url: absoluteMediaUrl(`/api/media/inbound/${encodeURIComponent(inbound)}`) };
   if (token.startsWith("/")) {
     const rel = relative(mediaStoreRoot(), token);
     if (!rel || rel.startsWith("..") || isAbsolute(rel)) return undefined;
@@ -103,12 +124,17 @@ function classifyMediaRef(token: string): { source: string; url: string } | unde
     if (segments.length !== 2 || segments.some((segment) => !/^[A-Za-z0-9._-]+$/.test(segment))) return undefined;
     const dot = segments[1].lastIndexOf(".");
     if (dot < 0 || !MEDIA_IMAGE_EXTS.has(segments[1].slice(dot).toLowerCase())) return undefined;
-    return { source: rel, url: `/api/media/file/${segments.map(encodeURIComponent).join("/")}` };
+    // O Gateway pode citar um MEDIA: cujo arquivo nunca foi gravado (ex.: modelo
+    // antecipa o caminho antes do task de geração concluir). Sem o arquivo, a
+    // rota de proxy daria 404 e o <img> apareceria quebrado na bolha. Marcamos
+    // como inexistente: a linha MEDIA: sai do texto, mas nenhum anexo é criado.
+    const exists = mediaFileExists(resolve(mediaStoreRoot(), rel));
+    return { source: rel, url: absoluteMediaUrl(`/api/media/file/${segments.map(encodeURIComponent).join("/")}`), exists };
   }
   return undefined;
 }
 
-type MediaRef = { source: string; url: string; raw: string; mimeType?: string };
+type MediaRef = { source: string; url: string; raw: string; mimeType?: string; exists?: boolean };
 
 function extractMediaRefs(value: unknown): MediaRef[] {
   const refs: MediaRef[] = [];
@@ -317,8 +343,8 @@ export function normalizeMessage(value: unknown): ChatMessage | undefined {
   // autenticados). No texto do assistente, as referências convertidas saem do
   // texto (a imagem aparece como anexo, não como caminho).
   const mediaRefs = extractMediaRefs(body);
-  const attachments = mediaRefs.map(toMessageAttachment);
-  if (role === "assistant" && attachments.length > 0) content = stripConvertedMediaRefs(content, mediaRefs);
+  const attachments = mediaRefs.filter((ref) => ref.exists !== false).map(toMessageAttachment);
+  if (role === "assistant" && mediaRefs.length > 0) content = stripConvertedMediaRefs(content, mediaRefs);
   const createdAt = timestamp(row.timestamp) ?? timestamp(row.createdAt) ?? timestamp(row.ts);
   const parsed = ChatMessageSchema.safeParse({
     id,

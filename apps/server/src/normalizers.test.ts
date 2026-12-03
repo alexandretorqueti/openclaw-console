@@ -1,6 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { normalizeAgentEvent, normalizeChatEvent, normalizeHistory, normalizeMessage, normalizeSessions, record } from "./normalizers.js";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { normalizeAgentEvent, normalizeChatEvent, normalizeHistory, normalizeMessage, normalizeSessions, record, setMediaUrlContext } from "./normalizers.js";
+
+// Cria uma raiz de workspace temporária com um arquivo de mídia real, para os
+// testes do ramo `MEDIA:/absoluto` (o normalizador verifica existência em disco).
+function mediaRootWith(...relPaths: string[]): string {
+  const root = mkdtempSync(join(tmpdir(), "oc-media-"));
+  for (const rel of relPaths) {
+    const abs = join(root, "media", rel);
+    mkdirSync(join(abs, ".."), { recursive: true });
+    writeFileSync(abs, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  }
+  return root;
+}
 
 test("derives context percentage and keeps each session model independent", () => {
   const result = normalizeSessions({ sessions: [
@@ -309,12 +324,13 @@ test("dedupes repeated media refs in content array", () => {
 
 test("normalizes generated-media MEDIA absolute paths into /api/media/file attachments and strips them from assistant text", () => {
   const previous = process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
-  process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = "/state";
+  const root = mediaRootWith("tool-image-generation/arvore-solitaria---21990f8d.png");
+  process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = root;
   try {
     const msg = normalizeMessage({
       id: "m-media-gen-1",
       role: "assistant",
-      content: "Pronta! 🌲 Neve por todo lado.\n\nMEDIA:/state/media/tool-image-generation/arvore-solitaria---21990f8d.png",
+      content: `Pronta! 🌲 Neve por todo lado.\n\nMEDIA:${root}/media/tool-image-generation/arvore-solitaria---21990f8d.png`,
     });
     assert.ok(msg);
     assert.equal(msg.content, "Pronta! 🌲 Neve por todo lado.");
@@ -328,23 +344,62 @@ test("normalizes generated-media MEDIA absolute paths into /api/media/file attac
   }
 });
 
-test("keeps MEDIA references outside the media store (or non-image) as plain text", () => {
+test("builds absolute media URLs with public host + token when the BFF public URL is set", () => {
   const previous = process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
-  process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = "/state";
+  const root = mediaRootWith("tool-image-generation/arvore---21990f8d.png");
+  process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = root;
+  setMediaUrlContext({ publicUrl: "https://openclaw-api.webconnect.com.br", token: "tok-123" });
+  try {
+    const msg = normalizeMessage({
+      id: "m-media-abs-1",
+      role: "assistant",
+      content: `MEDIA:${root}/media/tool-image-generation/arvore---21990f8d.png`,
+    });
+    assert.ok(msg);
+    assert.equal(msg.attachments?.[0]?.url, "https://openclaw-api.webconnect.com.br/api/media/file/tool-image-generation/arvore---21990f8d.png?token=tok-123");
+  } finally {
+    setMediaUrlContext({});
+    if (previous === undefined) delete process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+    else process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = previous;
+  }
+});
+
+test("keeps MEDIA references outside the media store (or non-image) as plain text", () => {  const previous = process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+  const root = mediaRootWith("generated/ok---1.png");
+  process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = root;
   try {
     const msg = normalizeMessage({
       id: "m-media-gen-2",
       role: "assistant",
       content: [
-        { type: "text", text: "valores\nMEDIA:/etc/passwd\nMEDIA:/state/media/generated/nota.mp3\nMEDIA:/state/media/generated/ok---1.png" },
+        { type: "text", text: `valores\nMEDIA:/etc/passwd\nMEDIA:${root}/media/generated/nota.mp3\nMEDIA:${root}/media/generated/ok---1.png` },
       ],
     });
     assert.ok(msg);
     assert.ok(Array.isArray(msg.attachments) && msg.attachments.length === 1);
     assert.equal(msg.attachments[0].source, "generated/ok---1.png");
     assert.ok(msg.content.includes("MEDIA:/etc/passwd"));
-    assert.ok(msg.content.includes("MEDIA:/state/media/generated/nota.mp3"));
+    assert.ok(msg.content.includes(`${root}/media/generated/nota.mp3`));
     assert.ok(!msg.content.includes("ok---1.png"));
+  } finally {
+    if (previous === undefined) delete process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+    else process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = previous;
+  }
+});
+
+test("MEDIA path that does not exist on disk: line is stripped but no broken attachment is created", () => {
+  const previous = process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+  const root = mediaRootWith();
+  process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = root;
+  try {
+    const msg = normalizeMessage({
+      id: "m-media-gen-3",
+      role: "assistant",
+      content: `Claro! Aqui está a imagem.\n\nMEDIA:${root}/media/tool-image-generation/fluxcpu_00005---5f8c5a3d.png`,
+    });
+    assert.ok(msg);
+    assert.equal(msg.attachments, undefined);
+    assert.equal(msg.content, "Claro! Aqui está a imagem.");
   } finally {
     if (previous === undefined) delete process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
     else process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = previous;
