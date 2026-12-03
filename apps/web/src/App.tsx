@@ -531,9 +531,10 @@ function speechRecognitionSupported(): boolean {
   return Boolean(speechRecognitionCtor());
 }
 
-// Persona do modo vigia: não um locutor de pixels, um par sênior por trás do
-// ombro — interpreta a intenção, comenta curto, aponta risco e sugere o passo.
-const VIGIL_BRIEF = "O print ANEXADO é a tela atual do usuário. Não faça inventário da tela — aja como um programador sênior olhando por cima do ombro dele, comentando o que ele está fazendo. Regras: (1) responda SEMPRE em português do Brasil; (2) seja RESUMIDO — 3 a 6 linhas, não leia tudo o que está na tela; (3) analise além de descrever: entenda a INTENÇÃO do que ele faz agora, identifique problemas/erros/riscos e sugira o que fazer em seguida; (4) concentre-se no ponto de atenção (caixa de texto sendo preenchida, terminal rodando, gráfico se mexendo) e ignore o resto — num gráfico, diga se subiu/caiu e comente; (5) quando o contexto pedir informação externa (lib, API, erro, cotação), PODE PESQUISAR na web e trazer a descoberta; (6) cumpra os avisos que o usuário pediu — avise só quando o evento aparecer de fato no print.";
+// Persona do modo vigia: um assistente esperto por trás do ombro — generalista,
+// entende o que o usuário faz (qualquer atividade), comenta no momento oportuno,
+// sugere e aponta problemas; não é narrador de tela nem focado em programação.
+const VIGIL_BRIEF = "O print ANEXADO é a tela atual do usuário. Você é um assistente esperto observando por cima do ombro dele — não um narrador de tela, nem só de código: ele pode estar programando, escrevendo, pesquisando, numa planilha, e-mail, negociação, videochamada, qualquer coisa. Regras: (1) responda SEMPRE em português do Brasil; (2) seja RESUMIDO — no máximo ~4 linhas; (3) entenda a INTENÇÃO do que ele faz agora e comente como quem entende do assunto: riscos, erros, atalhos, próximo passo; (4) fale quando tiver algo ÚTIL a dizer — sem novidade relevante, diga apenas \"Seguindo.\" e não encha linguiça; (5) concentre-se no ponto de atenção (campo sendo preenchido, documento editado, gráfico se mexendo — num gráfico, diga se subiu/caiu e comente) e trate o resto como cenário; (6) compare com os ciclos anteriores da memória e aponte o que mudou; (7) quando algo pedir informação externa (erro, lib, cotação, notícia, conceito), PODE PESQUISAR na web e trazer a descoberta; (8) cumpra os avisos que o usuário pediu — avise só quando o evento aparecer de fato no print.";
 
 function ChatPane({ agent, session, messages, loading, processing, streamText, sendShortcut, models, initialDraft = "", onDraftChange, mobile = false, onToggleChats, onShortcutChange, onSend, onModelChange, onAbort, onFork, onShowDetails, ttsEnabled = false, ttsSpeaking = false, ttsSupported = false, onToggleTts, micEnabled = true, onToggleMic, vramVisible = false, vramEnabled = true, onToggleVram, onVoiceNavigate, onVoiceOpenAgent }: {
   agent?: ApiAgent; session?: ApiSession; messages: ApiMessage[]; loading: boolean; processing: boolean; streamText: string; sendShortcut: SendShortcut;
@@ -1177,7 +1178,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
               {screenshotBusy ? <CircularProgress size={18} thickness={5} /> : <PhotoCameraRounded fontSize="small" />}
             </IconButton>
           </Tooltip>
-          <Tooltip title={monitorError ? `Modo vigia falhou: ${monitorError}` : monitorOn ? "Modo vigia LIGADO: um par sênior comenta a tela a cada ciclo (curto, em PT-BR, com análise e sugestões); contexto limpo a cada ciclo — clique para desligar" : "Modo vigia: imprime a tela do servidor em loop e comenta como um par sênior por trás do ombro (analisa, sugere, avisa) até desligar"}>
+          <Tooltip title={monitorError ? `Modo vigia falhou: ${monitorError}` : monitorOn ? "Modo vigia LIGADO: um assistente esperto comenta o que você faz, no momento oportuno (curto, em PT-BR, com análise e sugestões); contexto limpo a cada ciclo — clique para desligar" : "Modo vigia: acompanha a tela em loop e comenta o que você está fazendo quando há algo útil a dizer (analisa, sugere, avisa) até desligar"}>
             <IconButton size="small" className={`monitor-button${monitorOn ? " monitor-on" : ""}`} onClick={() => setMonitorOn((value) => !value)} aria-label="Modo vigia (prints automáticos)" aria-pressed={monitorOn}>
               {monitorOn ? <VideocamRounded fontSize="small" /> : <VideocamOffOutlined fontSize="small" />}
             </IconButton>
