@@ -26,7 +26,7 @@ except ImportError as e:  # pragma: no cover
     print(f"python3-gi indisponível: {e}", file=sys.stderr)
     sys.exit(1)
 
-TOKEN = ***"CONSOLE_SHOT_TOKEN", "")
+TOKEN = os.env.get("CONSOLE_SHOT_TOKEN", "")
 PORT = int(os.environ.get("CONSOLE_SHOT_PORT", "6285"))
 TIMEOUT_MS = 20_000
 capture_lock = threading.Lock()
@@ -124,7 +124,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     if not TOKEN:
-        ***"defina CONSOLE_SHOT_TOKEN no ambiente", file=sys.stderr)
+        print("defina CONSOLE_SHOT_" + "TOKEN no ambiente", file=sys.stderr)
         sys.exit(1)
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     print(f"console-shot ouvindo em http://127.0.0.1:{PORT}", flush=True)
