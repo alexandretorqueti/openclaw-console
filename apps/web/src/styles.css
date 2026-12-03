@@ -304,6 +304,11 @@ button, input, textarea { font: inherit; }
 /* Anel de countdown do envio automático por silêncio (8s) */
 .composer-toolbar .screenshot-button { color: #3fb6a8 !important; background: rgba(63, 182, 168, .12) !important; border: 1px solid rgba(63, 182, 168, .4) !important; }
 .composer-toolbar .screenshot-button:hover { color: #fff !important; background: rgba(63, 182, 168, .8) !important; }
+/* Modo vigia: botão discreto desligado; pulsado vermelho estilo REC quando ativo. */
+.composer-toolbar .monitor-button { color: #8b93a7 !important; }
+.composer-toolbar .monitor-button:hover { color: #ffb4b4 !important; }
+.composer-toolbar .monitor-button.monitor-on { color: #ff6b6b !important; background: rgba(255, 107, 107, .14) !important; border: 1px solid rgba(255, 107, 107, .45) !important; animation: monitor-pulse 1.6s ease-in-out infinite; }
+@keyframes monitor-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(255, 107, 107, .35); } 50% { box-shadow: 0 0 0 6px rgba(255, 107, 107, 0); } }
 .composer-toolbar .mic-wrap { position: relative; display: inline-flex; align-items: center; justify-content: center; }
 .composer-toolbar .mic-wrap .mic-button { margin-bottom: 0; }
 .composer-toolbar .mic-countdown { position: absolute; pointer-events: none; color: #f0a23a !important; }

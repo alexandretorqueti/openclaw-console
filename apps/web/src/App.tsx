@@ -4,7 +4,7 @@ import { JsonGrid, LayoutContainer, LayoutItem, useBibliotecaTheme } from "@alex
 import {
   AddRounded, AttachmentRounded, AutoAwesomeRounded, CallSplitRounded, ChatBubbleOutlineRounded, ChevronRightRounded,
   ContentCopyRounded, DarkModeRounded, DataObjectRounded, DeleteOutlineRounded, DownloadRounded, EditRounded, GroupRounded, HubRounded, InfoOutlined, KeyboardArrowDownRounded, LightModeRounded, MicRounded, MoreVertRounded, NotificationsNoneRounded, PsychologyRounded,
-  MicOffRounded, PhotoCameraRounded, RefreshRounded, SendRounded, SettingsRounded, SmartToyOutlined, StorageRounded, StopCircleRounded,
+  MicOffRounded, PhotoCameraRounded, RefreshRounded, SendRounded, SettingsRounded, SmartToyOutlined, StorageRounded, StopCircleRounded, VideocamOffOutlined, VideocamRounded,
   TerminalRounded,
   VisibilityOffRounded,
   VisibilityRounded,
@@ -604,40 +604,84 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     const timer = setTimeout(() => setScreenshotError(null), 5_000);
     return () => clearTimeout(timer);
   }, [screenshotError]);
+  // Captura o print via BFF (helper console-shot no host); o BFF já devolve o
+  // JPEG em baixa resolução (lado máx. 800px), pronto para anexar.
+  const fetchScreenshot = useCallback(async (): Promise<{ name: string; base64: string }> => {
+    const response = await fetch(`${API_BASE_URL}/screenshot`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${getStoredToken() ?? ""}` },
+    });
+    const data = (await response.json().catch(() => null)) as { name?: string; base64?: string; error?: string | { code?: string; message?: string } } | null;
+    const errText = typeof data?.error === "string" ? data.error : data?.error?.message;
+    if (!response.ok || !data?.base64) throw new Error(errText || `Falha ao capturar a tela (HTTP ${response.status}).`);
+    return { name: data.name || `print-tela-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.jpg`, base64: data.base64 };
+  }, []);
   const captureScreen = useCallback(async () => {
     if (screenshotBusy) return;
     setScreenshotBusy(true);
     setScreenshotError(null);
     try {
-      const response = await fetch(`${API_BASE_URL}/screenshot`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${getStoredToken() ?? ""}` },
-      });
-      const data = (await response.json().catch(() => null)) as { name?: string; base64?: string; error?: string | { code?: string; message?: string } } | null;
-      const errText = typeof data?.error === "string" ? data.error : data?.error?.message;
-      if (!response.ok || !data?.base64) throw new Error(errText || `Falha ao capturar a tela (HTTP ${response.status}).`);
-      const maxSide = 800; // baixa resolução — cabe no limite de visão e vai leve no chat
-      const image = new Image();
-      image.onload = () => {
-        const scale = Math.min(1, maxSide / Math.max(image.width, image.height));
-        const canvas = document.createElement("canvas");
-        canvas.width = Math.max(1, Math.round(image.width * scale));
-        canvas.height = Math.max(1, Math.round(image.height * scale));
-        const context = canvas.getContext("2d");
-        if (!context) throw new Error("Não foi possível redimensionar a captura no navegador.");
-        context.drawImage(image, 0, 0, canvas.width, canvas.height);
-        const url = canvas.toDataURL("image/jpeg", 0.8);
-        const file = new File([new Uint8Array(atob(url.split(",")[1]).split("").map((c) => c.charCodeAt(0)))], data.name || `print-tela-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.jpg`, { type: "image/jpeg" });
-        void attachments.attachFiles([file]).catch((e: unknown) => setScreenshotError(e instanceof Error ? e.message : String(e)));
-        setScreenshotBusy(false);
-      };
-      image.onerror = () => { setScreenshotError("A captura veio em formato inválido."); setScreenshotBusy(false); };
-      image.src = `data:image/jpeg;base64,${data.base64}`;
+      const shot = await fetchScreenshot();
+      const bytes = Uint8Array.from(atob(shot.base64), (c) => c.charCodeAt(0));
+      const file = new File([bytes], shot.name, { type: "image/jpeg" });
+      void attachments.attachFiles([file]).catch((e: unknown) => setScreenshotError(e instanceof Error ? e.message : String(e)));
     } catch (e) {
       setScreenshotError(e instanceof Error ? e.message : String(e));
+    } finally {
       setScreenshotBusy(false);
     }
-  }, [screenshotBusy, attachments]);
+  }, [screenshotBusy, attachments, fetchScreenshot]);
+
+  // ---- Modo vigia: em loop, captura a tela do servidor, envia como anexo com
+  // o prompt "Resuma o que vê", espera a resposta terminar e repete. Desliga
+  // ao clicar de novo, ao trocar de sessão (o ChatPane remonta por key) ou quando
+  // uma captura falha (erro aparece no botão por alguns segundos).
+  const [monitorOn, setMonitorOn] = useState(false);
+  const [monitorError, setMonitorError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!monitorError) return;
+    const timer = setTimeout(() => setMonitorError(null), 6_000);
+    return () => clearTimeout(timer);
+  }, [monitorError]);
+  // Refs vivas: o loop roda entre renders e não pode capturar closures velhas.
+  const onSendRef = useRef(onSend);
+  onSendRef.current = onSend;
+  const monitorOnRef = useRef(monitorOn);
+  monitorOnRef.current = monitorOn;
+  useEffect(() => {
+    if (!monitorOn) return;
+    let cancelled = false;
+    const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+    const fail = (message: string) => {
+      cancelled = true;
+      setMonitorError(message);
+      setMonitorOn(false);
+    };
+    const loop = async () => {
+      try {
+        while (!cancelled) {
+          // Só captura com o agente ocioso — nunca interrompe uma resposta em andamento.
+          while (busyRef.current) { if (cancelled) return; await sleep(500); }
+          const shot = await fetchScreenshot();
+          if (cancelled) return;
+          const bytes = Uint8Array.from(atob(shot.base64), (c) => c.charCodeAt(0));
+          const item: AttachmentItem = { id: `monitor-${Date.now()}`, name: shot.name, mimeType: "image/jpeg", kind: "image", size: bytes.byteLength, previewUrl: null, base64: shot.base64 };
+          await onSendRef.current("Resuma o que vê", [item]);
+          if (cancelled) return;
+          // Espera o run começar (o processamento pode atrasar alguns segundos)
+          // e depois terminar; um respiro final deixa o histórico atualizar.
+          let sinceStart = 0;
+          while (!busyRef.current && sinceStart < 15_000) { if (cancelled) return; await sleep(250); sinceStart += 250; }
+          while (busyRef.current) { if (cancelled) return; await sleep(500); }
+          await sleep(1_500);
+        }
+      } catch (e) {
+        fail(e instanceof Error ? e.message : String(e));
+      }
+    };
+    void loop();
+    return () => { cancelled = true; };
+  }, [monitorOn, fetchScreenshot]);
   const [listening, setListening] = useState(false);
   const [silenceRemainingMs, setSilenceRemainingMs] = useState<number | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
@@ -1030,6 +1074,11 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
           <Tooltip title={screenshotError ? `Print da tela falhou: ${screenshotError}` : "Tirar print da tela do servidor e anexar à conversa (baixa resolução)"}>
             <IconButton size="small" className="screenshot-button" onClick={() => void captureScreen()} disabled={screenshotBusy || attachments.processing} aria-label="Tirar print da tela">
               {screenshotBusy ? <CircularProgress size={18} thickness={5} /> : <PhotoCameraRounded fontSize="small" />}
+            </IconButton>
+          </Tooltip>
+          <Tooltip title={monitorError ? `Modo vigia falhou: ${monitorError}` : monitorOn ? "Modo vigia LIGADO: print + \"Resuma o que vê\" a cada resposta — clique para desligar" : "Modo vigia: imprime a tela do servidor em loop (print → resumo → print…) até desligar"}>
+            <IconButton size="small" className={`monitor-button${monitorOn ? " monitor-on" : ""}`} onClick={() => setMonitorOn((value) => !value)} aria-label="Modo vigia (prints automáticos)" aria-pressed={monitorOn}>
+              {monitorOn ? <VideocamRounded fontSize="small" /> : <VideocamOffOutlined fontSize="small" />}
             </IconButton>
           </Tooltip>
           {micEnabled && <Tooltip title={!speechRecognitionSupported() ? "Ditado por voz não suportado neste navegador (use Chrome/Edge/Safari)" : listening ? (silenceRemainingMs !== null && silenceRemainingMs > 0 ? `Envia em ${Math.ceil(silenceRemainingMs / 1000)}s — clique para cancelar` : "Parar ditado") : "Ditar por voz (6s de silêncio envia; o mic religa após a resposta)"}><span><Box className="mic-wrap">
