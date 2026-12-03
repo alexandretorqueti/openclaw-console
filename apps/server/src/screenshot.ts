@@ -1,9 +1,9 @@
-// Print da tela do host: o botão do chat chama POST /api/screenshot e o BFF
-// captura a tela local com `screenshot-desktop` (npm), reduz a resolução com
-// `sharp` (JPEG de qualidade baixa) e devolve o base64 para o front anexar à
-// conversa. A captura roda no container do BFF (host network), então printa a
-// tela do próprio servidor onde o OpenClaw roda.
-import { spawn } from "node:child_process";
+// Print da tela do host para o botão do chat. O ServerIA roda GNOME em
+// Wayland, e o screenshot-desktop (X11) só enxergaria o Xwayland rootless
+// (tela vazia) — a captura real é feita pelo helper console-shot no host
+// (tools/console-shot/), que usa o portal XDG e escuta em 127.0.0.1. O BFF
+// busca o PNG do helper, reduz para baixa resolução com `sharp` e devolve
+// base64 para o front anexar à conversa.
 import sharp from "sharp";
 
 export type ScreenshotResult = { name: string; base64: string };
@@ -11,37 +11,35 @@ export type ScreenshotResult = { name: string; base64: string };
 const MAX_SIDE = 800;
 const JPEG_QUALITY = 70;
 
-/**
- * Captura a tela do host onde o BFF roda. Usa o binário local do pacote
- * `screenshot-desktop` (node_modules/.bin) — sem dependência de PATH, que no
- * container não tem o X/`scrot` no caminho do processo.
- */
 export async function captureScreenshot(): Promise<ScreenshotResult> {
-  const raw = await new Promise<Buffer>((resolvePromise, rejectPromise) => {
-    const child = spawn("screenshot-desktop", { stdio: ["ignore", "pipe", "pipe"] });
-    const chunks: Buffer[] = [];
-    let stderr = "";
-    child.stdout.on("data", (chunk: Buffer) => { chunks.push(chunk); });
-    child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
-    child.on("error", (error) => rejectPromise(error));
-    child.on("close", (code) => {
-      if (code !== 0) {
-        rejectPromise(Object.assign(new Error(`screenshot-desktop saiu com código ${code}${stderr ? `: ${stderr.slice(0, 300)}` : ""}`), { code: "SCREENSHOT_FAILED" }));
-        return;
-      }
-      resolvePromise(Buffer.concat(chunks));
+  const shotUrl = process.env.CONSOLE_SHOT_URL || "http://127.0.0.1:6285";
+  const shotToken = process.env.CONSOLE_SHOT_TOKEN || "";
+  if (!shotToken) {
+    throw Object.assign(new Error("Serviço de captura não configurado: defina CONSOLE_SHOT_TOKEN no .env e suba o helper openclaw-console-shot no host."), { code: "SHOT_UNCONFIGURED" });
+  }
+  let upstream: Response;
+  try {
+    upstream = await fetch(`${shotUrl}/shot`, {
+      headers: { Authorization: `Bearer ${shotToken}` },
+      signal: AbortSignal.timeout(25_000),
     });
-  });
-  if (raw.length === 0) throw Object.assign(new Error("A captura da tela veio vazia."), { code: "SCREENSHOT_EMPTY" });
+  } catch (error: unknown) {
+    throw Object.assign(new Error(`Não foi possível alcançar o serviço de captura do host (${shotUrl}): ${error instanceof Error ? error.message : String(error)}`), { code: "SHOT_UNREACHABLE" });
+  }
+  if (!upstream.ok) {
+    const detail = (await upstream.text().catch(() => "")).slice(0, 300);
+    throw Object.assign(new Error(`Serviço de captura respondeu HTTP ${upstream.status}${detail ? `: ${detail}` : ""}`), { code: "SHOT_ERROR" });
+  }
+  const raw = Buffer.from(await upstream.arrayBuffer());
+  if (raw.length < 1024) throw Object.assign(new Error("A captura da tela veio vazia."), { code: "SCREENSHOT_EMPTY" });
 
   // Baixa resolução: limita o maior lado e comprime em JPEG — o anexo fica
-  // leve o bastante para o chat e o modelo de visão enxerga sem esforço.
+  // leve para o chat e o modelo de visão enxerga sem esforço.
   const metadata = await sharp(raw).metadata().catch(() => null);
   const width = metadata?.width ?? 0;
   const height = metadata?.height ?? 0;
-  const scale = Math.min(1, MAX_SIDE / Math.max(width, height));
+  const scale = width && height ? Math.min(1, MAX_SIDE / Math.max(width, height)) : 1;
   const jpeg = await sharp(raw)
-    .rotate() // aplica EXIF, caso o screenshot-desktop já o tenha gravado
     .resize({
       width: scale < 1 ? Math.max(1, Math.round(width * scale)) : undefined,
       height: scale < 1 ? Math.max(1, Math.round(height * scale)) : undefined,

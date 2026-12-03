@@ -1,0 +1,18 @@
+# Serviço de USUÁRIO do host (ServerIA) — não é container.
+# Instalação (como alexandre):
+#   cp tools/console-shot/openclaw-console-shot.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now openclaw-console-shot
+# O token vem do .env do repositório (CONSOLE_SHOT_TOKEN).
+[Unit]
+Description=OpenClaw Console - helper de print da tela (portal Wayland)
+After=graphical-session.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/codigofonte/openclaw-console/.env
+ExecStart=/usr/bin/python3 %h/codigofonte/openclaw-console/tools/console-shot/console-shot-server.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
