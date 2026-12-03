@@ -482,10 +482,12 @@ body:has(.MuiCssBaseline-root), body { background: #0b1020; }
   line-height: 0;
 }
 .message-attachment img {
-  width: 100%;
+  /* Proporção nativa: limitar só altura/largura (nunca width:100% + max-height,
+     que cria faixas laterais e deixa a imagem "fininha"). */
+  width: auto;
   height: auto;
-  max-height: 520px;
-  object-fit: contain;
+  max-width: 100%;
+  max-height: min(72vh, 780px);
   display: block;
   background: #0b0e1a;
 }
