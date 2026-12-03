@@ -34,6 +34,7 @@ import { loadOrCreateDeviceIdentity } from "./device-identity.js";
 import { ensureProjectsLink } from "./workspace-project-link.js";
 import { completionsUrl, createVoiceQueue, createVoiceWarmer, isPhononModel, pickSummaryModel, summaryCandidates, type LocalModelInfo } from "./voice.js";
 import { createLocalModelManager } from "./local-model.js";
+import { captureScreenshot } from "./screenshot.js";
 import { registerLmstudioProxy } from "./lmstudio-proxy.js";
 
 const port = Number.parseInt(process.env.PORT ?? "47831", 10);
@@ -598,6 +599,20 @@ app.post("/api/warm-voice", async (_request, response) => {
   return response.code(202).send({ ok: true });
 });
 app.get("/api/voice-status", async () => ({ loaded: await localModels(), activeRuns: activeRuns.size }));
+
+// Print da tela do host para o chat: o botão da barra do composer captura a
+// tela com screenshot-desktop + sharp (baixa resolução) e devolve base64 p/ o
+// front anexar como imagem. Sem auth extra — mesma porta do BFF (túnel).
+app.post("/api/screenshot", async (_request, reply) => {
+  try {
+    const shot = await captureScreenshot();
+    return reply.send(shot);
+  } catch (error: unknown) {
+    const code = error instanceof Error && "code" in error ? String((error as { code?: string }).code) : "SCREENSHOT_FAILED";
+    app.log.error({ err: error }, "Falha ao capturar a tela");
+    return reply.code(500).send({ error: { code, message: error instanceof Error ? error.message : "Falha ao capturar a tela." } });
+  }
+});
 
 // Estado do checkbox VRAM para o chat: reflete a config ATUAL do Gateway para o
 // modelo informado (desmarcado = num_gpu 0 pinado). Provedores que não são

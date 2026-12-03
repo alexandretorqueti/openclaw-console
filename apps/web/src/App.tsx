@@ -4,7 +4,7 @@ import { JsonGrid, LayoutContainer, LayoutItem, useBibliotecaTheme } from "@alex
 import {
   AddRounded, AttachmentRounded, AutoAwesomeRounded, CallSplitRounded, ChatBubbleOutlineRounded, ChevronRightRounded,
   ContentCopyRounded, DarkModeRounded, DataObjectRounded, DeleteOutlineRounded, DownloadRounded, EditRounded, GroupRounded, HubRounded, InfoOutlined, KeyboardArrowDownRounded, LightModeRounded, MicRounded, MoreVertRounded, NotificationsNoneRounded, PsychologyRounded,
-  MicOffRounded, RefreshRounded, SendRounded, SettingsRounded, SmartToyOutlined, StorageRounded, StopCircleRounded,
+  MicOffRounded, PhotoCameraRounded, RefreshRounded, SendRounded, SettingsRounded, SmartToyOutlined, StorageRounded, StopCircleRounded,
   TerminalRounded,
   VisibilityOffRounded,
   VisibilityRounded,
@@ -594,6 +594,48 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   // desligar o botão cancela o envio. Após a resposta do agente, o mic religa
   // sozinho para o fluxo contínuo de ditado. ----
   const DICTATION_SILENCE_MS = 6_000;
+  // ---- Print da tela (screenshot-desktop): o BFF captura a tela do host com
+  // baixa resolução e devolve o JPEG como anexo; o front anexa ao composer.
+  const [screenshotBusy, setScreenshotBusy] = useState(false);
+  const [screenshotError, setScreenshotError] = useState<string | null>(null);
+  // Erros do screenshot somem sozinhos em 5s (mesma regra do erro de anexos).
+  useEffect(() => {
+    if (!screenshotError) return;
+    const timer = setTimeout(() => setScreenshotError(null), 5_000);
+    return () => clearTimeout(timer);
+  }, [screenshotError]);
+  const captureScreen = useCallback(async () => {
+    if (screenshotBusy) return;
+    setScreenshotBusy(true);
+    setScreenshotError(null);
+    try {
+      const response = await fetch(`${API_BASE_URL}/screenshot`, {
+        headers: { Authorization: `Bearer ${getStoredToken() ?? ""}` },
+      });
+      const data = (await response.json().catch(() => null)) as { name?: string; base64?: string; error?: string } | null;
+      if (!response.ok || !data?.base64) throw new Error(data?.error || `Falha ao capturar a tela (HTTP ${response.status}).`);
+      const maxSide = 800; // baixa resolução — cabe no limite de visão e vai leve no chat
+      const image = new Image();
+      image.onload = () => {
+        const scale = Math.min(1, maxSide / Math.max(image.width, image.height));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(image.width * scale));
+        canvas.height = Math.max(1, Math.round(image.height * scale));
+        const context = canvas.getContext("2d");
+        if (!context) throw new Error("Não foi possível redimensionar a captura no navegador.");
+        context.drawImage(image, 0, 0, canvas.width, canvas.height);
+        const url = canvas.toDataURL("image/jpeg", 0.8);
+        const file = new File([new Uint8Array(atob(url.split(",")[1]).split("").map((c) => c.charCodeAt(0)))], data.name || `print-tela-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.jpg`, { type: "image/jpeg" });
+        void attachments.attachFiles([file]).catch((e: unknown) => setScreenshotError(e instanceof Error ? e.message : String(e)));
+        setScreenshotBusy(false);
+      };
+      image.onerror = () => { setScreenshotError("A captura veio em formato inválido."); setScreenshotBusy(false); };
+      image.src = `data:image/jpeg;base64,${data.base64}`;
+    } catch (e) {
+      setScreenshotError(e instanceof Error ? e.message : String(e));
+      setScreenshotBusy(false);
+    }
+  }, [screenshotBusy, attachments]);
   const [listening, setListening] = useState(false);
   const [silenceRemainingMs, setSilenceRemainingMs] = useState<number | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
@@ -983,6 +1025,11 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
         </Box>
         <Box className="composer-toolbar-right">
           <Tooltip title="Anexar arquivo (imagens até 5 MB, outros arquivos até 20 MB) — ou cole com Ctrl+V"><IconButton size="small" onClick={attachments.openPicker} disabled={attachments.processing} aria-label="Anexar arquivo"><AttachmentRounded fontSize="small" /></IconButton></Tooltip>
+          <Tooltip title={screenshotError ? `Print da tela falhou: ${screenshotError}` : "Tirar print da tela do servidor e anexar à conversa (baixa resolução)"}>
+            <IconButton size="small" className="screenshot-button" onClick={() => void captureScreen()} disabled={screenshotBusy || attachments.processing} aria-label="Tirar print da tela">
+              {screenshotBusy ? <CircularProgress size={18} thickness={5} /> : <PhotoCameraRounded fontSize="small" />}
+            </IconButton>
+          </Tooltip>
           {micEnabled && <Tooltip title={!speechRecognitionSupported() ? "Ditado por voz não suportado neste navegador (use Chrome/Edge/Safari)" : listening ? (silenceRemainingMs !== null && silenceRemainingMs > 0 ? `Envia em ${Math.ceil(silenceRemainingMs / 1000)}s — clique para cancelar` : "Parar ditado") : "Ditar por voz (6s de silêncio envia; o mic religa após a resposta)"}><span><Box className="mic-wrap">
           {listening && silenceRemainingMs !== null && silenceRemainingMs > 0 && <CircularProgress className={silenceRemainingMs <= 3000 ? "mic-countdown urgent" : "mic-countdown"} variant="determinate" size={46} thickness={3} value={(silenceRemainingMs / DICTATION_SILENCE_MS) * 100} />}
           <IconButton type="button" className={listening ? "mic-button listening" : "mic-button"} onClick={toggleListening} disabled={!speechRecognitionSupported()} aria-label={listening ? "Parar ditado" : "Ditar por voz"}>{listening ? <StopCircleRounded /> : <MicRounded />}</IconButton>
