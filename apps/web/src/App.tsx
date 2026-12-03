@@ -371,7 +371,7 @@ function groupDisplayMessages(messages: ApiMessage[]): DisplayMessage[] {
   const result: DisplayMessage[] = [];
   for (const message of messages) {
     if (message.thinking) result.push({ kind: "thinking", id: `thinking-${message.id}`, content: message.thinking });
-    if (!message.content && message.role === "assistant") continue;
+    if (!message.content && message.role === "assistant" && !message.attachments?.length) continue;
     if (message.role !== "tool") { result.push({ kind: "message", message }); continue; }
     const previous = result[result.length - 1];
     if (previous?.kind === "activity") previous.messages.push(message);

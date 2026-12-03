@@ -306,3 +306,47 @@ test("dedupes repeated media refs in content array", () => {
   assert.equal(msg.attachments.length, 1);
   assert.equal(msg.attachments[0].source, "abc.png");
 });
+
+test("normalizes generated-media MEDIA absolute paths into /api/media/file attachments and strips them from assistant text", () => {
+  const previous = process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+  process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = "/state";
+  try {
+    const msg = normalizeMessage({
+      id: "m-media-gen-1",
+      role: "assistant",
+      content: "Pronta! 🌲 Neve por todo lado.\n\nMEDIA:/state/media/tool-image-generation/arvore-solitaria---21990f8d.png",
+    });
+    assert.ok(msg);
+    assert.equal(msg.content, "Pronta! 🌲 Neve por todo lado.");
+    assert.ok(Array.isArray(msg.attachments) && msg.attachments.length === 1);
+    assert.equal(msg.attachments[0].kind, "image");
+    assert.equal(msg.attachments[0].source, "tool-image-generation/arvore-solitaria---21990f8d.png");
+    assert.equal(msg.attachments[0].url, "/api/media/file/tool-image-generation/arvore-solitaria---21990f8d.png");
+  } finally {
+    if (previous === undefined) delete process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+    else process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = previous;
+  }
+});
+
+test("keeps MEDIA references outside the media store (or non-image) as plain text", () => {
+  const previous = process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+  process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = "/state";
+  try {
+    const msg = normalizeMessage({
+      id: "m-media-gen-2",
+      role: "assistant",
+      content: [
+        { type: "text", text: "valores\nMEDIA:/etc/passwd\nMEDIA:/state/media/generated/nota.mp3\nMEDIA:/state/media/generated/ok---1.png" },
+      ],
+    });
+    assert.ok(msg);
+    assert.ok(Array.isArray(msg.attachments) && msg.attachments.length === 1);
+    assert.equal(msg.attachments[0].source, "generated/ok---1.png");
+    assert.ok(msg.content.includes("MEDIA:/etc/passwd"));
+    assert.ok(msg.content.includes("MEDIA:/state/media/generated/nota.mp3"));
+    assert.ok(!msg.content.includes("ok---1.png"));
+  } finally {
+    if (previous === undefined) delete process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+    else process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = previous;
+  }
+});

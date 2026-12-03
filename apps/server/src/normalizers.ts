@@ -11,6 +11,7 @@ import {
   type Session,
   type SessionsResponse,
 } from "@alexandretorqueti/openclaw-console-contracts";
+import { isAbsolute, relative, resolve } from "node:path";
 import type { GatewayEventFrame } from "@alexandretorqueti/openclaw-gateway-client";
 
 export function record(value: unknown): Record<string, unknown> {
@@ -76,45 +77,92 @@ function canvasPreviewFromText(raw: unknown): ChatMessage["canvas"] {
   return { url, ...(title ? { title } : {}), ...(viewId ? { viewId } : {}) };
 }
 
-// `media://inbound/<id>` / `MEDIA: <id>` — referência do Gateway para imagens
-// recebidas (arquivo em `~/.openclaw/media/inbound/<id>`). O BFF faz proxy em
-// `/api/media/inbound/<id>`; o front renderiza como `<img>`.
-function extractMediaInboundRefs(value: unknown): Array<{ source: string; mimeType?: string }> {
-  const refs: Array<{ source: string; mimeType?: string }> = [];
+// Referências de mídia que o Gateway coloca no texto das mensagens. Duas formas:
+// - `media://inbound/<id>` / `MEDIA:<id>` — imagens recebidas (arquivo em
+//   `<state>/media/inbound/<id>`); viram `/api/media/inbound/<id>`.
+// - `MEDIA:/caminho/absoluto` — mídia gerada por ferramenta (ex.: `image_generate`),
+//   arquivo em `<state>/media/<subpasta>/<arquivo>` (ex.: `generated/`,
+//   `tool-image-generation/`); viram `/api/media/file/<subpasta>/<arquivo>`.
+// Fora da raiz de mídia, com travessia ou extensão não-imagem: ignorado (o texto do
+// caminho permanece na mensagem). O front renderiza anexos como `<img>`. A raiz usa o
+// mesmo env do BFF (`defaultAgentWorkspaceRoot` em index.ts).
+function mediaStoreRoot(): string {
+  return resolve(process.env.OPENCLAW_AGENT_WORKSPACE_ROOT?.trim() || "/data/.openclaw", "media");
+}
+
+const MEDIA_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".avif"]);
+
+function classifyMediaRef(token: string): { source: string; url: string } | undefined {
+  const inbound = token.match(/^media:\/\/inbound\/([A-Za-z0-9._-]+)$/i)?.[1]
+    ?? (/^[A-Za-z0-9._-]+$/.test(token) ? token : undefined);
+  if (inbound) return { source: inbound, url: `/api/media/inbound/${encodeURIComponent(inbound)}` };
+  if (token.startsWith("/")) {
+    const rel = relative(mediaStoreRoot(), token);
+    if (!rel || rel.startsWith("..") || isAbsolute(rel)) return undefined;
+    const segments = rel.split("/");
+    if (segments.length !== 2 || segments.some((segment) => !/^[A-Za-z0-9._-]+$/.test(segment))) return undefined;
+    const dot = segments[1].lastIndexOf(".");
+    if (dot < 0 || !MEDIA_IMAGE_EXTS.has(segments[1].slice(dot).toLowerCase())) return undefined;
+    return { source: rel, url: `/api/media/file/${segments.map(encodeURIComponent).join("/")}` };
+  }
+  return undefined;
+}
+
+type MediaRef = { source: string; url: string; raw: string; mimeType?: string };
+
+function extractMediaRefs(value: unknown): MediaRef[] {
+  const refs: MediaRef[] = [];
   const seen = new Set<string>();
-  const push = (raw: unknown) => {
-    if (typeof raw !== "string") return;
-    const mInbound = raw.match(/media:\/\/inbound\/([A-Za-z0-9_.-]+)/i);
-    const source = mInbound ? mInbound[1] : (raw.match(/MEDIA:\s*([A-Za-z0-9_.-]+)/i)?.[1]);
-    if (!source) return;
-    if (seen.has(source)) return;
-    seen.add(source);
-    refs.push({ source });
+  const add = (token: string, raw: string, mimeType?: string) => {
+    const classified = classifyMediaRef(token.trim());
+    if (!classified || seen.has(classified.source)) return;
+    seen.add(classified.source);
+    refs.push({ ...classified, raw, ...(mimeType ? { mimeType } : {}) });
   };
-  if (typeof value === "string") push(value);
+  const scan = (value: unknown) => {
+    if (typeof value !== "string") return;
+    for (const match of value.matchAll(/media:\/\/inbound\/[A-Za-z0-9_.-]+|MEDIA:[ \t]*\S+/gi)) {
+      const full = match[0];
+      const token = /^media:\/\//i.test(full) ? full : full.slice(full.indexOf(":") + 1).trim();
+      add(token, full);
+    }
+  };
+  if (typeof value === "string") { scan(value); return refs; }
   if (Array.isArray(value)) {
     for (const part of value) {
       const item = record(part);
       const type = text(item.type)?.toLowerCase().replace(/[_-]/g, "");
       if (type === "image" || type === "file") {
-        const source = (text(item.source) ?? text(item.url) ?? text(item.id))?.replace(/^media:\/\/inbound\//i, "").replace(/^MEDIA:/i, "").trim();
-        if (source && !seen.has(source)) { seen.add(source); refs.push({ source, ...(text(item.mimeType) ? { mimeType: text(item.mimeType) } : {}) }); }
+        const source = text(item.source) ?? text(item.url) ?? text(item.id);
+        if (source) add(source, source, text(item.mimeType));
         continue;
       }
-      push(item.text);
-      push(item.content);
-      push(item.output);
+      scan(item.text);
+      scan(item.content);
+      scan(item.output);
     }
   }
   return refs;
 }
 
-function toMessageAttachment(item: { source: string; mimeType?: string }): NonNullable<ChatMessage["attachments"]>[number] {
+// Remove do texto do assistente as referências `MEDIA:...` já convertidas em anexo,
+// para o caminho bruto do arquivo não aparecer na tela.
+function stripConvertedMediaRefs(content: string, refs: MediaRef[]): string {
+  let out = content;
+  for (const ref of refs) {
+    if (!/^MEDIA:/i.test(ref.raw)) continue;
+    out = out.split(ref.raw).join("");
+  }
+  if (out === content) return content;
+  return out.replace(/[ \t]+$/gm, "").replace(/\n{3,}/g, "\n\n").replace(/\s+$/, "");
+}
+
+function toMessageAttachment(ref: MediaRef): NonNullable<ChatMessage["attachments"]>[number] {
   return {
     kind: "image",
-    url: `/api/media/inbound/${encodeURIComponent(item.source)}`,
-    source: item.source,
-    ...(item.mimeType ? { mimeType: item.mimeType } : {}),
+    url: ref.url,
+    source: ref.source,
+    ...(ref.mimeType ? { mimeType: ref.mimeType } : {}),
   };
 }
 function toolCalls(value: unknown): Array<{ name: string; input?: string }> {
@@ -263,10 +311,14 @@ export function normalizeMessage(value: unknown): ChatMessage | undefined {
       }
     }
   }
-  // Imagens recebidas: o Gateway persiste em `media://inbound/<id>` e coloca a
-  // referência no texto da mensagem (ex.: `MEDIA:media://inbound/<id>`). O BFF
-  // expõe em `/api/media/inbound/<id>` (proxy autenticado do arquivo local).
-  const attachments = extractMediaInboundRefs(body).map(toMessageAttachment);
+  // Mídia nas mensagens: imagens recebidas (`media://inbound/<id>`) e geradas por
+  // ferramenta (`MEDIA:/caminho/absoluto` sob o media store). O BFF expõe em
+  // `/api/media/inbound/<id>` e `/api/media/file/<subpasta>/<arquivo>` (proxies
+  // autenticados). No texto do assistente, as referências convertidas saem do
+  // texto (a imagem aparece como anexo, não como caminho).
+  const mediaRefs = extractMediaRefs(body);
+  const attachments = mediaRefs.map(toMessageAttachment);
+  if (role === "assistant" && attachments.length > 0) content = stripConvertedMediaRefs(content, mediaRefs);
   const createdAt = timestamp(row.timestamp) ?? timestamp(row.createdAt) ?? timestamp(row.ts);
   const parsed = ChatMessageSchema.safeParse({
     id,

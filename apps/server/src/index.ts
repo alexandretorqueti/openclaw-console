@@ -1166,6 +1166,32 @@ app.get("/api/media/inbound/:id", async (request, reply) => {
   const stream = fs.createReadStream(info);
   return reply.send(stream);
 });
+// Proxy de mídia GERADA por ferramentas (ex.: `image_generate`): o Gateway grava o
+// arquivo em `<state>/media/<subpasta>/<arquivo>` e referencia no texto da mensagem
+// via `MEDIA:` com o caminho absoluto. O normalizador converte para
+// `/api/media/file/<subpasta>/<arquivo>`; aqui servimos somente imagens dentro do
+// media store, com validação de segmento + realpath (mesma política do inbound).
+const IMAGE_MIME_BY_EXT = new Map([...MIME_BY_EXT].filter(([, mime]) => mime.startsWith("image/")));
+app.get("/api/media/file/:dir/:name", async (request, reply) => {
+  const { dir: dirParam, name } = request.params as { dir: string; name: string };
+  const safeSegment = (value: string) => value !== "." && value !== ".." && /^[A-Za-z0-9._-]+$/.test(value);
+  if (!safeSegment(dirParam) || !safeSegment(name)) return reply.code(400).send({ error: { code: "BAD_PATH", message: "caminho inválido" } });
+  const mime = IMAGE_MIME_BY_EXT.get(extname(name).toLowerCase());
+  if (!mime) return reply.code(415).send({ error: { code: "UNSUPPORTED_MEDIA", message: "somente imagens do media store" } });
+  const mediaDir = resolve(defaultAgentWorkspaceRoot, "media");
+  const file = resolve(mediaDir, dirParam, name);
+  let info;
+  try { info = await realpath(file); } catch { return reply.code(404).send({ error: { code: "NOT_FOUND", message: "mídia não encontrada" } }); }
+  const realDir = await realpath(mediaDir).catch(() => mediaDir);
+  if (!info.startsWith(realDir + "/")) return reply.code(403).send({ error: { code: "FORBIDDEN", message: "acesso negado" } });
+  const stat = await fs.promises.stat(info).catch(() => null);
+  if (!stat || !stat.isFile()) return reply.code(404).send({ error: { code: "NOT_FOUND", message: "mídia não encontrada" } });
+  reply.header("Content-Type", mime);
+  reply.header("Content-Length", stat.size);
+  reply.header("Cache-Control", "private, max-age=3600");
+  const stream = fs.createReadStream(info);
+  return reply.send(stream);
+});
 app.get("/api/chat/message", async (request) => {
   const query = parse(ChatMessageGetQuerySchema, request.query);
   const agentId = canonicalAgentId(query.sessionKey, query.agentId);
