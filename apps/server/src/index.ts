@@ -615,6 +615,19 @@ app.post("/api/screenshot", async (_request, reply) => {
   }
 });
 
+// Limpa o contexto de uma sessão sem trocar de conversa (equivalente ao /reset
+// do chat) — usado pelo modo vigia para cada ciclo começar com contexto limpo.
+app.post("/api/session/reset", async (request, reply) => {
+  const body = parse(z.object({ key: z.string().min(3) }), request.body);
+  try {
+    await rpc("sessions.reset", { key: body.key });
+    return reply.send({ ok: true });
+  } catch (error: unknown) {
+    app.log.error({ err: error }, "Falha ao resetar a sessao");
+    return reply.code(502).send({ error: { code: "SESSION_RESET_FAILED", message: error instanceof Error ? error.message : "Falha ao limpar o contexto da sessao." } });
+  }
+});
+
 // Estado do checkbox VRAM para o chat: reflete a config ATUAL do Gateway para o
 // modelo informado (desmarcado = num_gpu 0 pinado). Provedores que não são
 // Ollama retornam vram=null (a UI esconde o checkbox).

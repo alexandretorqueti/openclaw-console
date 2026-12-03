@@ -633,9 +633,10 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   }, [screenshotBusy, attachments, fetchScreenshot]);
 
   // ---- Modo vigia: em loop, captura a tela do servidor, envia como anexo com
-  // o prompt "Resuma o que vê", espera a resposta terminar e repete. Desliga
-  // ao clicar de novo, ao trocar de sessão (o ChatPane remonta por key) ou quando
-  // uma captura falha (erro aparece no botão por alguns segundos).
+  // o prompt "Resuma o que vê", espera a resposta terminar, LIMPA o contexto da
+  // sessão (sessions.reset — o histórico visível é arquivado a cada ciclo) e
+  // repete. Desliga ao clicar de novo, ao trocar de sessão (o ChatPane remonta
+  // por key) ou quando uma captura falha (erro aparece no botão por alguns segundos).
   const [monitorOn, setMonitorOn] = useState(false);
   const [monitorError, setMonitorError] = useState<string | null>(null);
   useEffect(() => {
@@ -646,8 +647,20 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   // Refs vivas: o loop roda entre renders e não pode capturar closures velhas.
   const onSendRef = useRef(onSend);
   onSendRef.current = onSend;
-  const monitorOnRef = useRef(monitorOn);
-  monitorOnRef.current = monitorOn;
+  const sessionKeyRef = useRef(session?.key);
+  sessionKeyRef.current = session?.key;
+  // Melhor esforço: se o reset falhar, o ciclo seguinte continua (só acumula contexto).
+  const resetContext = useCallback(async () => {
+    const key = sessionKeyRef.current;
+    if (!key) return;
+    try {
+      await fetch(`${API_BASE_URL}/session/reset`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${getStoredToken() ?? ""}` },
+        body: JSON.stringify({ key }),
+      });
+    } catch { /* rede caiu? próximo ciclo tenta de novo */ }
+  }, []);
   useEffect(() => {
     if (!monitorOn) return;
     let cancelled = false;
@@ -673,7 +686,10 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
           let sinceStart = 0;
           while (!busyRef.current && sinceStart < 15_000) { if (cancelled) return; await sleep(250); sinceStart += 250; }
           while (busyRef.current) { if (cancelled) return; await sleep(500); }
-          await sleep(1_500);
+          // Ciclo completo: zera o contexto para o próximo print não acumular.
+          await resetContext();
+          if (cancelled) return;
+          await sleep(1_500); // deixa o gateway consolidar antes do próximo print
         }
       } catch (e) {
         fail(e instanceof Error ? e.message : String(e));
@@ -681,7 +697,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     };
     void loop();
     return () => { cancelled = true; };
-  }, [monitorOn, fetchScreenshot]);
+  }, [monitorOn, fetchScreenshot, resetContext]);
   const [listening, setListening] = useState(false);
   const [silenceRemainingMs, setSilenceRemainingMs] = useState<number | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
@@ -1076,7 +1092,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
               {screenshotBusy ? <CircularProgress size={18} thickness={5} /> : <PhotoCameraRounded fontSize="small" />}
             </IconButton>
           </Tooltip>
-          <Tooltip title={monitorError ? `Modo vigia falhou: ${monitorError}` : monitorOn ? "Modo vigia LIGADO: print + \"Resuma o que vê\" a cada resposta — clique para desligar" : "Modo vigia: imprime a tela do servidor em loop (print → resumo → print…) até desligar"}>
+          <Tooltip title={monitorError ? `Modo vigia falhou: ${monitorError}` : monitorOn ? "Modo vigia LIGADO: print + \"Resuma o que vê\" a cada resposta; o contexto é limpo a cada ciclo — clique para desligar" : "Modo vigia: imprime a tela do servidor em loop (print → resumo → limpa contexto → print…) até desligar"}>
             <IconButton size="small" className={`monitor-button${monitorOn ? " monitor-on" : ""}`} onClick={() => setMonitorOn((value) => !value)} aria-label="Modo vigia (prints automáticos)" aria-pressed={monitorOn}>
               {monitorOn ? <VideocamRounded fontSize="small" /> : <VideocamOffOutlined fontSize="small" />}
             </IconButton>
