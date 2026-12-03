@@ -16,6 +16,10 @@ services:
     environment:
       NODE_ENV: production
       PORT: 6280
+      # Print da tela: o container precisa do socket X11 + runtime do usuário
+      # logado no host para capturar a tela via screenshot-desktop/import.
+      DISPLAY: ${DISPLAY:-:0}
+      XAUTHORITY: ${XAUTHORITY:-/run/user/1000/.Xauthority}
       OPENCLAW_GATEWAY_URL: ws://127.0.0.1:18789
       OPENCLAW_OLLAMA_URL: ${OPENCLAW_OLLAMA_URL:-http://127.0.0.1:11434}
       OPENCLAW_GATEWAY_TOKEN: ${OPENCLAW_GATEWAY_TOKEN:?Defina OPENCLAW_GATEWAY_TOKEN no .env}
@@ -38,3 +42,6 @@ services:
       # servidor via $HOME/.lmstudio; o container roda como uid 1000 (node),
       # mesmo dono dos arquivos no host. rw: o lms escreve estado interno.
       - ${OPENCLAW_LMSTUDIO_HOME_HOST:-/home/alexandre/.lmstudio}:/home/node/.lmstudio
+      # Print da tela: socket X11 + auth do usuário logado no host.
+      - /tmp/.X11-unix:/tmp/.X11-unix
+      - /run/user/1000/.Xauthority:/home/node/.Xauthority:ro

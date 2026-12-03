@@ -9,7 +9,7 @@ COPY packages/client/package.json packages/client/package.json
 RUN npm install -g npm@latest && npm install --include=dev --no-audit --no-fund && ./node_modules/.bin/tsc --version
 # screenshot-desktop precisa de um X display para capturar: no container o BFF
 # roda com network_mode: host + DISPLAY do servidor (mesma tela do Gateway).
-RUN apt-get update && apt-get install -y --no-install-recommends x11-apps x11-utils libx11-6 libxext6 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends imagemagick x11-utils x11-apps libx11-6 libxext6 && rm -rf /var/lib/apt/lists/*
 COPY . .
 RUN npm run build && npm prune --omit=dev
 
