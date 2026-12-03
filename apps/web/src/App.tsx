@@ -652,6 +652,8 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   sessionKeyRef.current = session?.key;
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
+  const ttsSpeakingRef = useRef(ttsSpeaking);
+  ttsSpeakingRef.current = ttsSpeaking;
   // Memória rolante do vigia: log EM TEXTO do que a IA viu (e dos pedidos do
   // usuário durante a vigília). Vai embutido no prompt de cada ciclo e vive FORA
   // do contexto da sessão — limpar o contexto a cada ciclo não apaga a memória.
@@ -720,6 +722,12 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
             }
           }
           if (memory.length > 60) memory.splice(0, memory.length - 60);
+          // Com voz ativa: a fala costuma começar ~1s após a resposta — dá uma
+          // janela para ela começar e depois espera terminar (senão o próximo
+          // print/resumo atropela a leitura no meio).
+          const voiceGraceUntil = Date.now() + 3_000;
+          while (!ttsSpeakingRef.current && Date.now() < voiceGraceUntil) { if (cancelled) return; await sleep(250); }
+          while (ttsSpeakingRef.current) { if (cancelled) return; await sleep(500); }
           // Ciclo completo: zera o contexto para o próximo print não acumular — a
           // memória sobrevive porque vive fora do contexto, no prompt.
           await resetContext();
