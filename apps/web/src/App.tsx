@@ -659,6 +659,35 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   // do contexto da sessão — limpar o contexto a cada ciclo não apaga a memória.
   const memoryRef = useRef<string[]>([]);
   const memorySeenRef = useRef<Set<string>>(new Set());
+  // Detecção de tela parada: assinatura em miniatura (grayscale ~80px de lado)
+  // do print anterior; se o RMS da diferença for ínfimo, o ciclo fica barato.
+  const lastShotSigRef = useRef<Uint8Array | null>(null);
+  const screenSignature = useCallback((base64: string): Promise<Uint8Array | null> => new Promise((resolve) => {
+    const image = new Image();
+    image.onload = () => {
+      const w = 80;
+      const h = Math.max(1, Math.round((w * image.height) / image.width));
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const context = canvas.getContext("2d", { willReadFrequently: true });
+      if (!context) return resolve(null);
+      context.drawImage(image, 0, 0, w, h);
+      const data = context.getImageData(0, 0, w, h).data;
+      const gray = new Uint8Array(w * h);
+      for (let i = 0, p = 0; i < data.length; i += 4, p += 1) gray[p] = Math.round((data[i] * 299 + data[i + 1] * 587 + data[i + 2] * 114) / 1000);
+      resolve(gray);
+    };
+    image.onerror = () => resolve(null);
+    image.src = `data:image/jpeg;base64,${base64}`;
+  }), []);
+  const screenUnchanged = useCallback((current: Uint8Array | null): boolean => {
+    const previous = lastShotSigRef.current;
+    if (!current || !previous || current.length !== previous.length) return false;
+    let sum = 0;
+    for (let i = 0; i < current.length; i += 1) { const d = current[i] - previous[i]; sum += d * d; }
+    return Math.sqrt(sum / current.length) / 255 < 0.015; // <1,5% de brilho médio — cursor relógio etc. não contam
+  }, []);
   // Melhor esforço: se o reset falhar, o ciclo seguinte continua (só acumula contexto).
   const resetContext = useCallback(async () => {
     const key = sessionKeyRef.current;
@@ -685,6 +714,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
       // é marcado como "visto" (não entra no log).
       memoryRef.current = [];
       memorySeenRef.current = new Set(messagesRef.current.map((m) => m.content ?? ""));
+      lastShotSigRef.current = null;
       let cycle = 0;
       try {
         while (!cancelled) {
@@ -692,14 +722,22 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
           while (busyRef.current) { if (cancelled) return; await sleep(500); }
           const shot = await fetchScreenshot();
           if (cancelled) return;
+          // Tela parada? Ciclo econômico: sem print anexado, sem memória no
+          // prompt — a IA só confirma que nada mudou (a voz lê a linha curta).
+          const signature = await screenSignature(shot.base64);
+          if (cancelled) return;
+          const unchanged = signature !== null && screenUnchanged(signature);
+          if (signature) lastShotSigRef.current = signature;
+          const memory = memoryRef.current;
           const bytes = Uint8Array.from(atob(shot.base64), (c) => c.charCodeAt(0));
           const item: AttachmentItem = { id: `monitor-${Date.now()}`, name: shot.name, mimeType: "image/jpeg", kind: "image", size: bytes.byteLength, previewUrl: null, base64: shot.base64 };
-          const memory = memoryRef.current;
-          const prompt = memory.length > 0
+          const prompt = unchanged
+            ? "VIGÍLIA: a tela está IDÊNTICA ao print do ciclo anterior (sem mudança perceptível). Não analise nada — responda apenas: \"Tela inalterada\"."
+            : memory.length > 0
             ? `VIGÍLIA — memória do que já foi observado (ciclos anteriores, do mais antigo ao mais recente):\n${memory.slice(-30).join("\n")}\n\nO print ANEXADO é o estado ATUAL da tela. Resuma o que vê agora, destacando MUDANÇAS relevantes em relação à memória e cumprindo os avisos que o usuário pediu (só avise quando o evento aparecer de fato no print).`
             : "Resuma o que vê";
           cycle += 1;
-          await onSendRef.current(prompt, [item]);
+          await onSendRef.current(prompt, unchanged ? undefined : [item]);
           if (cancelled) return;
           // Espera o run começar (o processamento pode atrasar alguns segundos) e terminar.
           let sinceStart = 0;
@@ -713,7 +751,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
           for (let i = list.length - 1; i >= 0; i -= 1) { const m = list[i]; if (m.role === "user" && (m.content ?? "") === prompt) { anchor = i; break; } }
           const tail = list.slice(anchor + 1);
           const answer = tail.filter((m) => m.role === "assistant" && (m.content ?? "").trim()).pop()?.content.replace(/\s+/g, " ").trim().slice(0, 400) ?? "";
-          if (answer) memory.push(`[ciclo ${cycle}] ${answer}`);
+          if (answer) memory.push(unchanged ? `[ciclo ${cycle}] tela inalterada` : `[ciclo ${cycle}] ${answer}`);
           for (const m of tail) {
             const text = (m.content ?? "").trim();
             if (m.role === "user" && text && !memorySeenRef.current.has(text)) {
