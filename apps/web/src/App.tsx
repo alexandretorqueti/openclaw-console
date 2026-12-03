@@ -368,7 +368,7 @@ const MessageBubble = memo(function MessageBubble({ message, agent }: { message:
       <Typography variant="subtitle2">{message.author ?? (isUser ? "Alexandre" : agent.name)}</Typography>
       <Stack direction="row" spacing={0.3} alignItems="center"><Typography variant="caption" color="text.secondary">{formatChatTimestamp(message.timestamp)}</Typography>{!isUser && <MessageSpeechButton id={message.id} text={messageText(message)} />}{!isUser && <Tooltip title={copied ? "Copiado" : "Copiar resposta"}><IconButton className="copy-message" size="small" aria-label="Copiar resposta" onClick={() => void copyText(messageText(message)).then(() => { setCopied(true); window.setTimeout(() => setCopied(false), 1400); })}><ContentCopyRounded /></IconButton></Tooltip>}</Stack>
     </Stack>
-    {attachments.length > 0 && <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap sx={{ mt: 1 }}>
+    {attachments.length > 0 && <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap sx={{ mt: 1, minWidth: 0, maxWidth: "100%" }}>
       {attachments.map((a) => (
         <a key={a.source} href={mediaSrc(a.url)} target="_blank" rel="noreferrer" className="message-attachment" title="Abrir em nova aba">
           <AttachmentImage url={mediaSrc(a.url)} source={a.source} />

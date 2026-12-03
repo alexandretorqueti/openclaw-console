@@ -486,7 +486,10 @@ body:has(.MuiCssBaseline-root), body { background: #0b1020; }
   border-radius: 8px;
   overflow: hidden;
   border: 1px solid rgba(130, 141, 177, .22);
-  line-height: 0;
+  /* line-height:0 foi REMOVIDO: com img quebrada (404/token vencido) o texto alt
+     era desenhado sobre uma caixa de altura zero e transbordava da bolha, se
+     sobrepondo às mensagens vizinhas. O img é display:block, então não há gap
+     inline a esconder. */
 }
 .message-attachment img {
   /* Proporção nativa: limitar só altura/largura (nunca width:100% + max-height,
@@ -497,6 +500,11 @@ body:has(.MuiCssBaseline-root), body { background: #0b1020; }
   max-height: min(72vh, 780px);
   display: block;
   background: #0b0e1a;
+  /* Se a imagem quebrar antes do fallback React agir, o alt (herdado daqui) sai
+     como legenda discreta — não como link roxo grande atravessando a tela. */
+  font-size: .76rem;
+  line-height: 1.4;
+  color: #8b93a7;
 }
 .theme-claro .message-attachment { border-color: rgba(42, 51, 78, .18); }
 .message-attachment.missing { line-height: 1.4; padding: 10px 14px; color: #8b93a7; background: rgba(130, 141, 177, .08); }
