@@ -470,12 +470,12 @@ body:has(.MuiCssBaseline-root), body { background: #0b1020; }
 .collapsed-activity-items { display: flex; flex-direction: column; gap: 6px; padding: 8px; }
 .collapsed-activity-items .technical-activity,
 .collapsed-activity-items .thinking-activity { width: 100%; margin: 0; }
-/* Anexos exibidos em bolhas de chat (imagem enviada pelo usuário, resolvida
-   pelo BFF via /api/media/inbound/<id>). */
+/* Anexos exibidos em bolhas de chat (imagem recebida ou gerada por IA, resolvida
+   pelo BFF via /api/media/inbound/<id> e /api/media/file/<sub>/<arq>). A imagem
+   gerada deve aparecer inteira (sem crop), na largura da bolha, com um teto alto. */
 .message-attachment {
   display: inline-block;
-  max-width: 220px;
-  max-height: 160px;
+  max-width: 100%;
   border-radius: 8px;
   overflow: hidden;
   border: 1px solid rgba(130, 141, 177, .22);
@@ -484,9 +484,10 @@ body:has(.MuiCssBaseline-root), body { background: #0b1020; }
 .message-attachment img {
   width: 100%;
   height: auto;
-  max-height: 160px;
-  object-fit: cover;
+  max-height: 520px;
+  object-fit: contain;
   display: block;
+  background: #0b0e1a;
 }
 .theme-claro .message-attachment { border-color: rgba(42, 51, 78, .18); }
 /* Canvas criado pelo agente (ferramenta `canvas`) — card com iframe. */
