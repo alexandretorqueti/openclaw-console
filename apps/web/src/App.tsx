@@ -531,6 +531,10 @@ function speechRecognitionSupported(): boolean {
   return Boolean(speechRecognitionCtor());
 }
 
+// Persona do modo vigia: não um locutor de pixels, um par sênior por trás do
+// ombro — interpreta a intenção, comenta curto, aponta risco e sugere o passo.
+const VIGIL_BRIEF = "O print ANEXADO é a tela atual do usuário. Não faça inventário da tela — aja como um programador sênior olhando por cima do ombro dele, comentando o que ele está fazendo. Regras: (1) responda SEMPRE em português do Brasil; (2) seja RESUMIDO — 3 a 6 linhas, não leia tudo o que está na tela; (3) analise além de descrever: entenda a INTENÇÃO do que ele faz agora, identifique problemas/erros/riscos e sugira o que fazer em seguida; (4) concentre-se no ponto de atenção (caixa de texto sendo preenchida, terminal rodando, gráfico se mexendo) e ignore o resto — num gráfico, diga se subiu/caiu e comente; (5) quando o contexto pedir informação externa (lib, API, erro, cotação), PODE PESQUISAR na web e trazer a descoberta; (6) cumpra os avisos que o usuário pediu — avise só quando o evento aparecer de fato no print.";
+
 function ChatPane({ agent, session, messages, loading, processing, streamText, sendShortcut, models, initialDraft = "", onDraftChange, mobile = false, onToggleChats, onShortcutChange, onSend, onModelChange, onAbort, onFork, onShowDetails, ttsEnabled = false, ttsSpeaking = false, ttsSupported = false, onToggleTts, micEnabled = true, onToggleMic, vramVisible = false, vramEnabled = true, onToggleVram, onVoiceNavigate, onVoiceOpenAgent }: {
   agent?: ApiAgent; session?: ApiSession; messages: ApiMessage[]; loading: boolean; processing: boolean; streamText: string; sendShortcut: SendShortcut;
   models: ApiModel[]; initialDraft?: string; onDraftChange: (text: string) => void; mobile?: boolean; onToggleChats: () => void; onShortcutChange: (shortcut: SendShortcut) => void; onSend: (message: string, attachments?: AttachmentItem[]) => Promise<void>; onModelChange: (modelRef: string) => Promise<void>; onAbort: () => Promise<void>; onFork: () => void; onShowDetails: () => void;
@@ -734,8 +738,8 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
           const prompt = unchanged
             ? "VIGÍLIA: a tela está IDÊNTICA ao print do ciclo anterior (sem mudança perceptível). Não analise nada — responda apenas: \"Tela inalterada\"."
             : memory.length > 0
-            ? `VIGÍLIA — memória do que já foi observado (ciclos anteriores, do mais antigo ao mais recente):\n${memory.slice(-30).join("\n")}\n\nO print ANEXADO é o estado ATUAL da tela. Resuma o que vê agora, destacando MUDANÇAS relevantes em relação à memória e cumprindo os avisos que o usuário pediu (só avise quando o evento aparecer de fato no print).`
-            : "Resuma o que vê";
+            ? `VIGÍLIA — memória do que já foi observado (ciclos anteriores, do mais antigo ao mais recente):\n${memory.slice(-30).join("\n")}\n\n${VIGIL_BRIEF}`
+            : VIGIL_BRIEF;
           cycle += 1;
           await onSendRef.current(prompt, unchanged ? undefined : [item]);
           if (cancelled) return;
@@ -1173,7 +1177,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
               {screenshotBusy ? <CircularProgress size={18} thickness={5} /> : <PhotoCameraRounded fontSize="small" />}
             </IconButton>
           </Tooltip>
-          <Tooltip title={monitorError ? `Modo vigia falhou: ${monitorError}` : monitorOn ? "Modo vigia LIGADO: print + resumo a cada resposta; ela LEMBRA do que viu (memória em texto) e o contexto é limpo a cada ciclo — clique para desligar" : "Modo vigia: imprime a tela do servidor em loop com memória do que já viu (print → resumo → limpa contexto → print…) até desligar"}>
+          <Tooltip title={monitorError ? `Modo vigia falhou: ${monitorError}` : monitorOn ? "Modo vigia LIGADO: um par sênior comenta a tela a cada ciclo (curto, em PT-BR, com análise e sugestões); contexto limpo a cada ciclo — clique para desligar" : "Modo vigia: imprime a tela do servidor em loop e comenta como um par sênior por trás do ombro (analisa, sugere, avisa) até desligar"}>
             <IconButton size="small" className={`monitor-button${monitorOn ? " monitor-on" : ""}`} onClick={() => setMonitorOn((value) => !value)} aria-label="Modo vigia (prints automáticos)" aria-pressed={monitorOn}>
               {monitorOn ? <VideocamRounded fontSize="small" /> : <VideocamOffOutlined fontSize="small" />}
             </IconButton>
