@@ -16,6 +16,7 @@ import {
   LinearProgress, Menu, MenuItem, Paper, Popover, Select, Stack, Switch, TextField, Tooltip, Typography,
 } from "@mui/material";
 import { api, type ApiAgent, type ApiAgentContextFile, type ApiMessage, type ApiModel, type ApiNotification, type ApiSession, type ApiSessionSummary, type GatewayStatus } from "./api";
+import { API_BASE_URL, getStoredToken } from "./auth";
 import { readCachedSessions, saveSessions } from "./sessionDb";
 import { GroupsPanel, GroupChatPane, GroupFormDialog, ManageAgentsDialog, useAgentGroups } from "./AgentGroups";
 import { ProvidersPanel } from "./ProvidersPanel";
@@ -88,6 +89,17 @@ function relativeTime(value?: number) {
 }
 function messageText(message: ApiMessage) {
   return message.content || "";
+}
+// O BFF pode devolver URLs de mídia relativas (`/api/media/...`). Em produção o
+// front roda em origem diferente da API (Pages vs. túnel), então `src` relativo
+// quebraria a imagem. Reescrevemos para a base da API com o token no query
+// (as rotas de mídia aceitam `?token=*** <img> não envia header).
+function mediaSrc(url: string): string {
+  if (!url.startsWith("/api/")) return url;
+  const absolute = new URL(`${API_BASE_URL}${url.slice("/api".length)}`);
+  const token = getStoredToken();
+  if (token) absolute.searchParams.set("token", token);
+  return absolute.toString();
 }
 function messageTimestampMs(message: ApiMessage): number | undefined {
   if (typeof message.timestamp !== "number" || !Number.isFinite(message.timestamp)) return undefined;
@@ -349,8 +361,8 @@ const MessageBubble = memo(function MessageBubble({ message, agent }: { message:
     </Stack>
     {attachments.length > 0 && <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap sx={{ mt: 1 }}>
       {attachments.map((a) => (
-        <a key={a.source} href={a.url} target="_blank" rel="noreferrer" className="message-attachment" title="Abrir em nova aba">
-          <img src={a.url} alt={`Anexo: ${a.source}`} loading="lazy" />
+        <a key={a.source} href={mediaSrc(a.url)} target="_blank" rel="noreferrer" className="message-attachment" title="Abrir em nova aba">
+          <img src={mediaSrc(a.url)} alt={`Anexo: ${a.source}`} loading="lazy" />
         </a>
       ))}
     </Stack>}
