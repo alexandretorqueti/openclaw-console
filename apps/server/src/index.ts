@@ -601,8 +601,9 @@ app.post("/api/warm-voice", async (_request, response) => {
 app.get("/api/voice-status", async () => ({ loaded: await localModels(), activeRuns: activeRuns.size }));
 
 // Print da tela do host para o chat: o botão da barra do composer captura a
-// tela com screenshot-desktop + sharp (baixa resolução) e devolve base64 p/ o
-// front anexar como imagem. Sem auth extra — mesma porta do BFF (túnel).
+// Print da tela do servidor para o botão do chat: o BFF consulta o helper
+// console-shot no host (portal Wayland, tools/console-shot/) e devolve o JPEG
+// de baixa resolução em base64. Auth: mesmo token do console (hook global).
 app.post("/api/screenshot", async (_request, reply) => {
   try {
     const shot = await captureScreenshot();

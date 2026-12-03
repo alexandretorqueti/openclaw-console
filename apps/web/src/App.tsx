@@ -594,8 +594,8 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   // desligar o botão cancela o envio. Após a resposta do agente, o mic religa
   // sozinho para o fluxo contínuo de ditado. ----
   const DICTATION_SILENCE_MS = 6_000;
-  // ---- Print da tela (screenshot-desktop): o BFF captura a tela do host com
-  // baixa resolução e devolve o JPEG como anexo; o front anexa ao composer.
+  // ---- Print da tela: o BFF consulta o helper console-shot no host (portal
+  // Wayland), que captura a tela real; o front reduz e anexa ao composer.
   const [screenshotBusy, setScreenshotBusy] = useState(false);
   const [screenshotError, setScreenshotError] = useState<string | null>(null);
   // Erros do screenshot somem sozinhos em 5s (mesma regra do erro de anexos).
@@ -610,10 +610,12 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     setScreenshotError(null);
     try {
       const response = await fetch(`${API_BASE_URL}/screenshot`, {
+        method: "POST",
         headers: { Authorization: `Bearer ${getStoredToken() ?? ""}` },
       });
-      const data = (await response.json().catch(() => null)) as { name?: string; base64?: string; error?: string } | null;
-      if (!response.ok || !data?.base64) throw new Error(data?.error || `Falha ao capturar a tela (HTTP ${response.status}).`);
+      const data = (await response.json().catch(() => null)) as { name?: string; base64?: string; error?: string | { code?: string; message?: string } } | null;
+      const errText = typeof data?.error === "string" ? data.error : data?.error?.message;
+      if (!response.ok || !data?.base64) throw new Error(errText || `Falha ao capturar a tela (HTTP ${response.status}).`);
       const maxSide = 800; // baixa resolução — cabe no limite de visão e vai leve no chat
       const image = new Image();
       image.onload = () => {
