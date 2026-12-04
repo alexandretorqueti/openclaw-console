@@ -614,7 +614,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     return () => clearTimeout(timer);
   }, [screenshotError]);
   // Captura o print via BFF (helper console-shot no host); o BFF já devolve o
-  // JPEG em baixa resolução (lado máx. 800px), pronto para anexar.
+  // JPEG em resolução reduzida mas legível (lado máx. 1280px), pronto p/ anexar.
   const fetchScreenshot = useCallback(async (): Promise<{ name: string; base64: string }> => {
     const response = await fetch(`${API_BASE_URL}/screenshot`, {
       method: "POST",

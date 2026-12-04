@@ -8,8 +8,11 @@ import sharp from "sharp";
 
 export type ScreenshotResult = { name: string; base64: string };
 
-const MAX_SIDE = 800;
-const JPEG_QUALITY = 70;
+// Baixa resoluçao mas LEGÍVEL: o monitor é 4K (3840x2160); a ~800px o texto
+// pequeno (abas, menus, terminal) vira ruído e o modelo não identifica o que
+// está na tela. 1280 no maior lado mantém o texto legível (~90KB) p/ visão.
+const MAX_SIDE = 1280;
+const JPEG_QUALITY = 75;
 
 export async function captureScreenshot(): Promise<ScreenshotResult> {
   const shotUrl = process.env.CONSOLE_SHOT_URL || "http://127.0.0.1:6285";
