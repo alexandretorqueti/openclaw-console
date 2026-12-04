@@ -631,8 +631,9 @@ function buildWav(pcm: Buffer): Buffer {
 
 // ---- Lease do vigia global: garante um único loop entre abas/navegadores ----
 // O modo vigia persiste em localStorage — toda aba do console ligaria o loop e
-// os ciclos se resetariam mutuamente. O loop dono renova a cada 15s; TTL de 30s
-// libera o lease se a aba fechar sem cleanup (outra aba assume em seguida).
+// os ciclos se resetariam mutuamente. O loop dono renova a cada ~20s; TTL de 120s
+// tolera o throttling de timers em abas ocultas (Chrome alinha timers a ~1/min)
+// sem deixar o lease flutuar entre abas.
 let vigiaLease: { clientId: string; expiresAt: number } = { clientId: "", expiresAt: 0 };
 app.post("/api/vigia/lease", async (request) => {
   const body = (request.body ?? {}) as { clientId?: string; release?: boolean };
@@ -644,7 +645,7 @@ app.post("/api/vigia/lease", async (request) => {
     return { owner: false };
   }
   if (vigiaLease.clientId === clientId || now >= vigiaLease.expiresAt) {
-    vigiaLease = { clientId, expiresAt: now + 30_000 };
+    vigiaLease = { clientId, expiresAt: now + 120_000 };
     return { owner: true };
   }
   return { owner: false };
