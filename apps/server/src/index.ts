@@ -32,6 +32,7 @@ import {
 } from "./providers.js";
 import { loadOrCreateDeviceIdentity } from "./device-identity.js";
 import { ensureProjectsLink } from "./workspace-project-link.js";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { completionsUrl, createVoiceQueue, createVoiceWarmer, isPhononModel, pickSummaryModel, summaryCandidates, type LocalModelInfo } from "./voice.js";
 import { createLocalModelManager } from "./local-model.js";
 import { captureScreenshot } from "./screenshot.js";
@@ -377,6 +378,26 @@ const SpeechSummaryRequestSchema = z.object({ text: z.string().trim().min(1).max
 // config do Gateway (baseUrl do provider; apiKey só se string simples —
 // referências de segredo chegam redigidas do snapshot e provedores locais
 // OpenAI-compatíveis normalmente não usam chave). A config muda pouco: cache 60s.
+// O container roda em network_mode host: aliases da rede Docker (ex. "vllm")
+// não resolvem aqui. Se o hostname não resolve, reescreve para 127.0.0.1 —
+// os serviços de IA expõem as portas no host (ex. docker port vllm → 0.0.0.0:8000).
+// Sem esse ajuste a preferência 1 da cascata de resumo falhava em silêncio
+// desde 2026-11-28 e caía para o modelo local de fallback.
+async function hostAliasToLoopback(baseUrl: string): Promise<string> {
+  try {
+    const url = new URL(baseUrl);
+    if (url.hostname === "localhost" || /^[\d.]+$/.test(url.hostname) || url.hostname.startsWith("[")) return baseUrl;
+    try {
+      await dnsLookup(url.hostname);
+      return baseUrl;
+    } catch {
+      url.hostname = "127.0.0.1";
+      return url.toString();
+    }
+  } catch {
+    return baseUrl;
+  }
+}
 let compactionCache: { at: number; value: { baseUrl: string; apiKey?: string; model: string } | null } = { at: 0, value: null };
 async function resolveCompactionEndpoint(): Promise<{ baseUrl: string; apiKey?: string; model: string } | null> {
   const now = Date.now();
@@ -407,7 +428,7 @@ async function resolveCompactionEndpoint(): Promise<{ baseUrl: string; apiKey?: 
         }
         const apiKey = typeof provider.apiKey === "string" && provider.apiKey.trim() ? provider.apiKey.trim() : undefined;
         if (baseUrl && api === "openai-completions") {
-          value = { baseUrl, ...(apiKey ? { apiKey } : {}), model: modelId };
+          value = { baseUrl: await hostAliasToLoopback(baseUrl), ...(apiKey ? { apiKey } : {}), model: modelId };
         } else {
           app.log.warn({ provider: providerId, api, hasBaseUrl: Boolean(baseUrl) }, "speech summary: provider de compactação não é OpenAI-compatível com baseUrl; ignorando");
         }
@@ -494,6 +515,69 @@ app.post("/api/speech-summary", async (request, reply) => {
   app.log.error({ failure }, "resumo por voz: todos os candidatos falharam");
   return reply.code(502).send({ error: { code: "UPSTREAM_ERROR", message: "Não foi possível gerar o resumo por voz" } });
   });
+});
+// Filler dinâmico (Alexandre, 2026-12-04): segundo fluxo de espera — um modelo
+// rápido gera UMA frase curta e humanizada sobre o momento (contexto do pedido)
+// e o TTS sintetiza com a voz padrão. O frontend chama no envio da mensagem e
+// toca o áudio quando ficar pronto (os pré-gravados de /fillers cobrem a lacuna
+// até lá). FORA da voiceQueue de propósito: nunca pode atrasar a fala principal.
+const FillerRequestSchema = z.object({ context: z.string().trim().max(300).optional() }).strict();
+app.post("/api/filler", async (request, reply) => {
+  const body = parse(FillerRequestSchema, request.body);
+  const fillerMessages = [
+    {
+      role: "system",
+      content: [
+        "Você é Kauã, um assistente jovem e descontraído.",
+        "Crie UMA única frase curta (no máximo 9 palavras) em português brasileiro, para ser FALADA em voz alta enquanto a resposta do sistema demora a chegar.",
+        "Tom humanizado: calmo, com empatia ou humor leve (ex.: 'tá demorando um pouco, eu sei...', 'deixa eu dar uma olhada nisso aqui').",
+        "Se houver contexto do pedido, comente de leve sobre ele, sem citar detalhes técnicos, nomes de arquivo ou comandos.",
+        "Responda SOMENTE com a frase — sem aspas, sem emoji, sem explicação.",
+      ].join("\n"),
+    },
+    { role: "user", content: body.context ? `Pedido do usuário: ${body.context}` : "Gere uma frase de espera genérica e natural." },
+  ];
+  // Cascata rápida: (1) modelo de compactação (27B AWQ, vLLM na 5090 — o mais
+  // rápido residente); (2) fallback local pequeno. Sem fila, sem espera de GPU.
+  const candidates: { baseUrl: string; apiKey?: string; model: string }[] = [];
+  const compaction = await resolveCompactionEndpoint();
+  if (compaction) candidates.push(compaction);
+  candidates.push({ baseUrl: lmstudioUrl, ...(lmstudioApiKey ? { apiKey: lmstudioApiKey } : {}), model: speechSummaryModel });
+  let phrase = "";
+  let usedModel = "";
+  for (const candidate of candidates) {
+    try {
+      const upstream = await fetch(completionsUrl(candidate.baseUrl), {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(candidate.apiKey ? { Authorization: `Bearer ${candidate.apiKey}` } : {}) },
+        body: JSON.stringify({ model: candidate.model, temperature: 1.0, max_tokens: 60, messages: fillerMessages }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!upstream.ok) continue;
+      const payload = record(await upstream.json());
+      const choices = Array.isArray(payload.choices) ? payload.choices : [];
+      const message = choices.length > 0 ? record(record(choices[0]).message) : {};
+      const content = typeof message.content === "string" ? message.content.trim().replace(/^["'“”‘’]+|["'“”‘’]+$/g, "") : "";
+      if (content) { phrase = content.slice(0, 120); usedModel = candidate.model; break; }
+    } catch { /* candidato inacessível/lento: tenta o próximo */ }
+  }
+  if (!phrase) return reply.code(502).send({ error: { code: "UPSTREAM_ERROR", message: "Não foi possível gerar a frase de espera" } });
+  try {
+    const audio = await fetch(`${ttsUrl}/v1/audio/speech`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "audio/wav", ...(ttsApiKey ? { Authorization: `Bearer ${ttsApiKey}` } : {}) },
+      body: JSON.stringify({ model: ttsModel, input: phrase, voice: ttsVoice, response_format: "wav" }),
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!audio.ok) return reply.code(502).send({ error: { code: "UPSTREAM_ERROR", message: `TTS do filler falhou (${audio.status})` } });
+    app.log.info({ phrase, model: usedModel }, "filler dinâmico gerado");
+    reply.header("Cache-Control", "no-store");
+    reply.type("audio/wav");
+    return reply.send(Buffer.from(await audio.arrayBuffer()));
+  } catch (error: unknown) {
+    app.log.warn({ err: error }, "filler dinâmico: TTS indisponível");
+    return reply.code(502).send({ error: { code: "UPSTREAM_ERROR", message: "TTS do filler indisponível" } });
+  }
 });
 const TTS_MAX_INPUT = 4000; // folga de chunking por requisição (aceito pelo backend TTS; mantido conservador para qualquer backend)
 const TTS_SAMPLE_RATE = 24000; // WAV 16-bit mono 24 kHz gerado pelo Phonon
