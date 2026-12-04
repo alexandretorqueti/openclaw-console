@@ -563,8 +563,8 @@ const isSilentReply = (text: string | undefined): boolean => {
 // A chave é fixa; o contexto é zerado a cada ciclo (a memória rolante vive no
 // prompt) e a sessão pode ser aberta normalmente na lista de chats do main.
 const VIGIA_AGENT_ID = "main";
-const VIGIA_SESSION_KEY = "***";
-const VIGIA_MODE_STORAGE_KEY = "***";
+const VIGIA_SESSION_KEY = "agent:main:vigia";
+const VIGIA_MODE_STORAGE_KEY = "openclaw-console:vigia:mode";
 type MonitorMode = "off" | "screen" | "webcam";
 
 // Captura tela (/screenshot) ou webcam (/webcam) via BFF — o BFF já devolve o
