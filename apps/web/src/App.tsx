@@ -1676,11 +1676,15 @@ function ConsoleApp() {
           const memory = vigiaMemoryRef.current;
           const brief = monitorMode === "webcam" ? vigiaConfig.briefWebcam : vigiaConfig.briefScreen;
           const alvo = monitorMode === "webcam" ? "frame da webcam" : "print da tela";
-          const prompt = unchanged
+          const promptBase = unchanged
             ? `VIGÍLIA: o ${alvo} está IDÊNTICO ao do ciclo anterior (sem mudança perceptível). Não analise nada. Responda APENAS com a palavra NO_REPLY — sem nenhuma outra palavra, pontuação ou explicação.`
             : memory.length > 0
             ? `VIGÍLIA — memória do que já foi observado (ciclos anteriores, do mais antigo ao mais recente):\n${memory.slice(-30).join("\n")}\n\n${brief}`
             : brief;
+          // Regra fixa do executor: agentes gerais (main) têm instrução global
+          // de mandar mensagens por tool  no vigia isso rouba a resposta do
+          // loop (tool message + NO_REPLY final = ciclo mudo). Proibir no prompt.
+          const prompt = `${promptBase}\n\nREGRA DE EXECUÇÃO: você é a fala do monitor. NÃO use ferramentas (message, exec etc.) nem envie mensagens por outros canais. Responda SOMENTE com o texto curto do comentário (ou NO_REPLY).`
           if (!(await renewLease())) continue;
           cycle += 1;
           await api.send({
