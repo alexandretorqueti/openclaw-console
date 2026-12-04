@@ -1522,15 +1522,24 @@ function ConsoleApp() {
     void loadSessions(target.id);
   }, [agents, agentId, loadSessions]);
   const renameSession = async (session: ApiSession) => { const label = window.prompt("Novo nome da sessão:", session.label ?? session.title)?.trim(); if (!label || label === (session.label ?? session.title)) return; try { await api.patchSession({ key: session.key, agentId: sessionAgentId(session), label }); setSessions((current) => current.map((item) => item.key === session.key ? { ...item, label, title: label } : item)); } catch (e) { setError(e instanceof Error ? e.message : String(e)); } };
-  // Loop do vigia global: captura → envia na sessão dedicada → espera o run
-  // terminar (busy vem do SSE por sessão) → extrai a resposta do HISTÓRICO da
-  // sessão (funciona com qualquer chat aberto) → fala (voz sempre ativa) →
-  // reset do contexto → repete. Desliga em falha de captura/rede (monitorError).
+  // Loop do vigia global: captura → envia na sessão dedicada → espera a resposta
+  // chegar no HISTÓRICO da sessão (robusto a eventos SSE perdidos e runs longos)
+  // → fala (voz sempre ativa) → reset do contexto → repete. Falha de captura/rede
+  // desliga o modo (monitorError); toda espera tem timeout — se o busy grudar, o
+  // loop força um reset e segue em vez de travar para sempre.
   useEffect(() => {
     if (monitorMode === "off") return;
     let cancelled = false;
     const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
     const isBusy = () => Boolean(processingBySessionRef.current.get(VIGIA_SESSION_KEY));
+    const waitForIdle = async (maxMs: number): Promise<boolean> => {
+      const until = Date.now() + maxMs;
+      while (Date.now() < until) {
+        if (cancelled || !isBusy()) return true;
+        await sleep(500);
+      }
+      return !isBusy();
+    };
     const fail = (message: string) => {
       cancelled = true;
       setMonitorError(message);
@@ -1544,8 +1553,13 @@ function ConsoleApp() {
       let cycle = 0;
       try {
         while (!cancelled) {
-          // Só captura com a sessão vigia ociosa — nunca interrompe um run.
-          while (isBusy()) { if (cancelled) return; await sleep(500); }
+          // Só captura com a sessão vigia ociosa — nunca interrompe um run. Se o
+          // busy grudou (evento terminal perdido no SSE), força reset e segue.
+          if (!(await waitForIdle(120_000))) {
+            await resetSessionContext(VIGIA_SESSION_KEY);
+            await sleep(1_000);
+          }
+          if (cancelled) return;
           const shot = await fetchCapture(monitorMode === "webcam" ? "webcam" : "screenshot");
           if (cancelled) return;
           // Cena parada? Ciclo econômico: sem anexo, sem memória no prompt — a
@@ -1570,23 +1584,38 @@ function ConsoleApp() {
             ...(unchanged ? {} : { attachments: [{ name: shot.name, mimeType: "image/jpeg", content: shot.base64 }] }),
           });
           if (cancelled) return;
-          // Espera o run começar (pode atrasar alguns segundos) e terminar.
-          let sinceStart = 0;
-          while (!isBusy() && sinceStart < 15_000) { if (cancelled) return; await sleep(250); sinceStart += 250; }
-          while (isBusy()) { if (cancelled) return; await sleep(500); }
-          await sleep(900); // assenta a persistência antes de ler o histórico
-          // Extrai a resposta do histórico da sessão dedicada (âncora: o prompt
-          // exato que enviamos) e os pedidos novos do usuário (chat direto na
-          // sessão vigia também entra na memória).
-          const history = await api.history(VIGIA_SESSION_KEY, VIGIA_AGENT_ID);
-          const list = history.messages;
+          // Espera a resposta pelo HISTÓRICO (não só pelo busy do SSE): poll até
+          // aparecer mensagem do assistente após o prompt-âncora COM o run
+          // encerrado (evita ler resposta parcial). Timeout generoso: o modelo é
+          // compartilhado e o run pode enfileirar atrás de outras chamadas.
+          const deadline = Date.now() + 240_000;
+          let answer = "";
+          let list: ApiMessage[] = [];
           let anchor = -1;
-          for (let i = list.length - 1; i >= 0; i -= 1) { const m = list[i]; if (m.role === "user" && (m.content ?? "") === prompt) { anchor = i; break; } }
-          const tail = list.slice(anchor + 1);
-          const answer = tail.filter((m) => m.role === "assistant" && (m.content ?? "").trim()).pop()?.content.replace(/\s+/g, " ").trim().slice(0, 400) ?? "";
+          let sawAnswer = false;
+          while (Date.now() < deadline) {
+            if (cancelled) return;
+            await sleep(2_000);
+            try {
+              const history = await api.history(VIGIA_SESSION_KEY, VIGIA_AGENT_ID);
+              list = history.messages;
+              anchor = -1;
+              for (let k = list.length - 1; k >= 0; k -= 1) { const m = list[k]; if (m.role === "user" && (m.content ?? "") === prompt) { anchor = k; break; } }
+              const candidate = anchor >= 0
+                ? list.slice(anchor + 1).filter((m) => m.role === "assistant" && (m.content ?? "").trim()).pop()?.content.replace(/\s+/g, " ").trim() ?? ""
+                : "";
+              if (candidate) sawAnswer = true;
+              if (sawAnswer && !isBusy()) { answer = candidate.slice(0, 400); break; }
+            } catch { /* histórico indisponível? próximo poll */ }
+          }
+          if (cancelled) return;
+          // Registra o ciclo na memória rolante (ela vive fora do contexto).
           if (unchanged) memory.push(`[ciclo ${cycle}] ${monitorMode === "webcam" ? "webcam" : "tela"} inalterada`);
+          else if (!sawAnswer) memory.push(`[ciclo ${cycle}] (sem resposta — run demorou demais)`);
           else if (answer && isSilentReply(answer)) memory.push(`[ciclo ${cycle}] (silêncio — nada a acrescentar)`);
           else if (answer) memory.push(`[ciclo ${cycle}] ${answer}`);
+          // Pedidos digitados direto na sessão vigia também entram na memória.
+          const tail = anchor >= 0 ? list.slice(anchor + 1) : [];
           for (const m of tail) {
             const text = (m.content ?? "").trim();
             if (m.role === "user" && text && text !== prompt && !vigiaMemorySeenRef.current.has(text)) {
