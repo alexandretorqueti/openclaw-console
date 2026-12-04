@@ -555,7 +555,10 @@ const isSilentReply = (text: string | undefined): boolean => {
   const idx = trimmed.toUpperCase().indexOf("NO_REPLY");
   if (idx < 0) return false;
   const rest = (trimmed.slice(0, idx) + trimmed.slice(idx + "NO_REPLY".length)).replace(/[.!?\s]/g, "");
-  return rest.length <= 30;
+  if (rest.length <= 30) return true;
+  // Modo de falha frequente: o modelo escreve um "nada de novo" longo e TERMINA
+  // com NO_REPLY. Comentário útil de verdade nunca termina com o token → silêncio.
+  return trimmed.toUpperCase().endsWith("NO_REPLY");
 };
 
 // ---- Vigia global (botão da rail): sessão dedicada do agente `main`, com o
@@ -1236,6 +1239,15 @@ function ConsoleApp() {
   const vigiaMemoryRef = useRef<string[]>([]);
   const vigiaMemorySeenRef = useRef<Set<string>>(new Set());
   const vigiaLastSigRef = useRef<Uint8Array | null>(null);
+  // Lease cross-tab: clientId único por aba/instância do console. Só o dono do
+  // lease roda o ciclo (várias abas abertas — inclusive em origens diferentes,
+  // localhost vs túnel — resetavam o contexto umas das outras).
+  const vigiaClientIdRef = useRef("");
+  if (!vigiaClientIdRef.current) {
+    vigiaClientIdRef.current = typeof crypto !== "undefined" && "randomUUID" in crypto
+      ? crypto.randomUUID()
+      : `vigia-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  }
   // Botão da rail: off → tela → webcam → off (modos mutuamente exclusivos).
   const cycleMonitorMode = useCallback(() => setMonitorMode((m) => (m === "off" ? "screen" : m === "screen" ? "webcam" : "off")), []);
   // Streaming TTS: a voz lê os blocos já completos ENQUANTO o texto escreve.
@@ -1532,6 +1544,23 @@ function ConsoleApp() {
     let cancelled = false;
     const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
     const isBusy = () => Boolean(processingBySessionRef.current.get(VIGIA_SESSION_KEY));
+    // Lease no BFF: só um loop por vez entre TODAS as abas/navegadores (localhost
+    // e túnel são origens diferentes — Web Locks não cobriria). Dono renova a
+    // cada 15s; TTL 30s libera o lease se a aba fechar sem cleanup.
+    const clientId = vigiaClientIdRef.current;
+    const leaseBody = (release = false) => JSON.stringify(release ? { clientId, release: true } : { clientId });
+    const renewLease = async (): Promise<boolean> => {
+      try {
+        const r = await fetch(`${API_BASE_URL}/vigia/lease`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${getStoredToken() ?? ""}` },
+          body: leaseBody(),
+        });
+        const d = (await r.json()) as { owner?: boolean };
+        return Boolean(d.owner);
+      } catch { return true; } // BFF fora? a captura falharia em seguida — não bloqueia aqui.
+    };
+    const leaseTimer = setInterval(() => { void renewLease(); }, 15_000);
     const waitForIdle = async (maxMs: number): Promise<boolean> => {
       const until = Date.now() + maxMs;
       while (Date.now() < until) {
@@ -1553,6 +1582,9 @@ function ConsoleApp() {
       let cycle = 0;
       try {
         while (!cancelled) {
+          // Outra aba é a dona do vigia? Este loop fica dormente (tenta de novo
+          // em 5s; assume automaticamente se a aba dona fechar — TTL de 30s).
+          if (!(await renewLease())) { await sleep(5_000); continue; }
           // Só captura com a sessão vigia ociosa — nunca interrompe um run. Se o
           // busy grudou (evento terminal perdido no SSE), força reset e segue.
           if (!(await waitForIdle(120_000))) {
@@ -1588,11 +1620,12 @@ function ConsoleApp() {
           // aparecer mensagem do assistente após o prompt-âncora COM o run
           // encerrado (evita ler resposta parcial). Timeout generoso: o modelo é
           // compartilhado e o run pode enfileirar atrás de outras chamadas.
-          const deadline = Date.now() + 240_000;
+          const deadline = Date.now() + 300_000;
           let answer = "";
           let list: ApiMessage[] = [];
           let anchor = -1;
           let sawAnswer = false;
+          let lastCandidate = "";
           while (Date.now() < deadline) {
             if (cancelled) return;
             await sleep(2_000);
@@ -1604,11 +1637,14 @@ function ConsoleApp() {
               const candidate = anchor >= 0
                 ? list.slice(anchor + 1).filter((m) => m.role === "assistant" && (m.content ?? "").trim()).pop()?.content.replace(/\s+/g, " ").trim() ?? ""
                 : "";
-              if (candidate) sawAnswer = true;
+              if (candidate) { sawAnswer = true; lastCandidate = candidate; }
               if (sawAnswer && !isBusy()) { answer = candidate.slice(0, 400); break; }
             } catch { /* histórico indisponível? próximo poll */ }
           }
           if (cancelled) return;
+          // Resposta atrasada (run passou do timeout mas chegou a persistir no
+          // histórico): usa assim mesmo — melhor falar tarde do que perder.
+          if (!answer && sawAnswer && lastCandidate) answer = lastCandidate.slice(0, 400);
           // Registra o ciclo na memória rolante (ela vive fora do contexto).
           if (unchanged) memory.push(`[ciclo ${cycle}] ${monitorMode === "webcam" ? "webcam" : "tela"} inalterada`);
           else if (!sawAnswer) memory.push(`[ciclo ${cycle}] (sem resposta — run demorou demais)`);
@@ -1646,7 +1682,15 @@ function ConsoleApp() {
       }
     };
     void loop();
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      clearInterval(leaseTimer);
+      void fetch(`${API_BASE_URL}/vigia/lease`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${getStoredToken() ?? ""}` },
+        body: leaseBody(true),
+      }).catch(() => {});
+    };
   }, [monitorMode]);
 
   const deleteSession = async (session: ApiSession) => { if (session.hasActiveRun) return; if (!window.confirm(`Excluir definitivamente a sessão “${session.label ?? session.title}”? O histórico será arquivado pelo Gateway.`)) return; const key = session.key; try { const result = await api.deleteSession({ key, agentId: sessionAgentId(session) }); if (!result.deleted) throw new Error("O Gateway não excluiu a sessão"); setSessions((current) => current.filter((item) => item.key !== key)); processingBySessionRef.current.delete(key); if (currentSessionKeyRef.current === key) setSessionKey(""); } catch (e) { setError(e instanceof Error ? e.message : String(e)); } };
