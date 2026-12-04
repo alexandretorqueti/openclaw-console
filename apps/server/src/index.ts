@@ -521,7 +521,7 @@ app.post("/api/speech-summary", async (request, reply) => {
 // e o TTS sintetiza com a voz padrão. O frontend chama no envio da mensagem e
 // toca o áudio quando ficar pronto (os pré-gravados de /fillers cobrem a lacuna
 // até lá). FORA da voiceQueue de propósito: nunca pode atrasar a fala principal.
-const FillerRequestSchema = z.object({ context: z.string().trim().max(300).optional() }).strict();
+const FillerRequestSchema = z.object({ context: z.string().trim().max(800).optional() }).strict();
 app.post("/api/filler", async (request, reply) => {
   const body = parse(FillerRequestSchema, request.body);
   const fillerMessages = [
@@ -531,7 +531,8 @@ app.post("/api/filler", async (request, reply) => {
         "Você é Kauã, um assistente jovem e descontraído.",
         "Crie UMA única frase curta (no máximo 9 palavras) em português brasileiro, para ser FALADA em voz alta enquanto a resposta do sistema demora a chegar.",
         "Tom humanizado: calmo, com empatia ou humor leve (ex.: 'tá demorando um pouco, eu sei...', 'deixa eu dar uma olhada nisso aqui').",
-        "Se houver contexto do pedido, comente de leve sobre ele, sem citar detalhes técnicos, nomes de arquivo ou comandos.",
+        "O contexto pode ser o pedido do usuário OU o que o assistente está fazendo/pensando neste momento (raciocínio em andamento, ferramenta em uso). No segundo caso, resuma em linguagem simples e falada o que está rolando (ex.: 'tô analisando os logs aqui...', 'deixa eu ler esse arquivo...').",
+        "Nunca cite detalhes técnicos, nomes de arquivo, caminhos ou comandos na frase.",
         "Responda SOMENTE com a frase — sem aspas, sem emoji, sem explicação.",
       ].join("\n"),
     },

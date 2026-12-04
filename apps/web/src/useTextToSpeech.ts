@@ -180,7 +180,9 @@ export function useTextToSpeech() {
   // (/api/filler) em paralelo à espera — entra no 1º slot disponível; os
   // pré-gravados seguem como fallback imediato e para os slots seguintes.
   const fillerDynamicRef = useRef<string | null>(null);
-  const fillerDynamicUsedRef = useRef(false);
+  const fillerContextRef = useRef("");
+  const fillerGenInFlightRef = useRef(false);
+  const fillerLastGenAtRef = useRef(0);
 
   useEffect(() => {
     setSupported(typeof window !== "undefined" && typeof Audio !== "undefined");
@@ -301,6 +303,43 @@ export function useTextToSpeech() {
     }
   }, [playAndWait]);
 
+  // Gera o próximo filler dinâmico (BFF: modelo rápido → frase → TTS). Usado
+  // no arm (contexto = pedido do usuário) e a cada evento de atividade ao vivo
+  // (contexto = thinking/ferramenta — o modelo rápido resume o que o agente
+  // está fazendo agora). Guards: sem geração em voo, sem filler pronto não
+  // tocado, rate limit 6s — nunca compete com a fala principal.
+  const requestDynamicFiller = useCallback((context: string) => {
+    const trimmed = context.trim().slice(0, 800);
+    if (!trimmed || !fillerArmedRef.current) return;
+    if (fillerGenInFlightRef.current || fillerDynamicRef.current) return;
+    const now = Date.now();
+    if (now - fillerLastGenAtRef.current < 6_000) return;
+    fillerGenInFlightRef.current = true;
+    fillerLastGenAtRef.current = now;
+    const token = getStoredToken();
+    void (async () => {
+      try {
+        const response = await fetch(`${API_BASE_URL}/filler`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+          body: JSON.stringify({ context: trimmed }),
+        });
+        if (!response.ok || !fillerArmedRef.current) return;
+        fillerDynamicRef.current = URL.createObjectURL(await response.blob());
+      } catch { /* melhor-esforço: pré-gravados cobrem a lacuna */ }
+      fillerGenInFlightRef.current = false;
+    })();
+  }, []);
+
+  // v2 (Alexandre 2026-12-04): contexto ao vivo — App.tsx chama a cada evento
+  // de atividade (thinking/ferramenta) durante o processamento; gera o próximo
+  // filler dinâmico resumindo o que o agente está fazendo.
+  const setFillerContext = useCallback((context: string) => {
+    if (!context) return;
+    fillerContextRef.current = context.slice(0, 800);
+    requestDynamicFiller(fillerContextRef.current);
+  }, [requestDynamicFiller]);
+
   // Arma os fillers (chamado pelo App.tsx no envio da mensagem). Tick de 1s:
   // toca um WAV aleatório (sem repetir o último) quando o silêncio passa do
   // limiar — 3,5s para o primeiro, 25s para os seguintes. Nunca toca com a
@@ -312,22 +351,9 @@ export function useTextToSpeech() {
     fillerCountRef.current = 0;
     fillerIdleSinceRef.current = Date.now();
     if (fillerDynamicRef.current) { URL.revokeObjectURL(fillerDynamicRef.current); fillerDynamicRef.current = null; }
-    fillerDynamicUsedRef.current = false;
-    const trimmedContext = (context ?? "").trim().slice(0, 300);
-    if (trimmedContext) {
-      const token = getStoredToken();
-      void (async () => {
-        try {
-          const response = await fetch(`${API_BASE_URL}/filler`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-            body: JSON.stringify({ context: trimmedContext }),
-          });
-          if (!response.ok || !fillerArmedRef.current) return;
-          fillerDynamicRef.current = URL.createObjectURL(await response.blob());
-        } catch { /* melhor-esforço: pré-gravados cobrem a lacuna */ }
-      })();
-    }
+    fillerContextRef.current = (context ?? "").trim().slice(0, 800);
+    fillerLastGenAtRef.current = 0; // envio novo: sem rate limit para o 1º dinâmico
+    requestDynamicFiller(fillerContextRef.current);
     if (fillerTimerRef.current) clearInterval(fillerTimerRef.current);
     fillerTimerRef.current = setInterval(() => {
       if (!fillerArmedRef.current || streamEndedRef.current) {
@@ -343,8 +369,8 @@ export function useTextToSpeech() {
       const idleFor = Date.now() - fillerIdleSinceRef.current;
       if (idleFor < (fillerCountRef.current === 0 ? FILLER_FIRST_MS : FILLER_REPEAT_MS)) return;
       const dynamic = fillerDynamicRef.current;
-      if (dynamic && !fillerDynamicUsedRef.current) {
-        fillerDynamicUsedRef.current = true;
+      if (dynamic) {
+        fillerDynamicRef.current = null; // consome; a próxima atividade ao vivo gera outro
         fillerCountRef.current += 1;
         fillerIdleSinceRef.current = Date.now();
         const dynamicAudio = new Audio(dynamic);
@@ -513,7 +539,7 @@ export function useTextToSpeech() {
 
   return {
     enabled, speaking, supported, activity,
-    speak, appendStream, flushStream, resetStream, armFiller,
+    speak, appendStream, flushStream, resetStream, armFiller, setFillerContext,
     speakMessage, stop, toggle,
   };
 }
