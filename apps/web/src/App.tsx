@@ -1759,7 +1759,11 @@ function ConsoleApp() {
           // ciclo atropela a leitura no meio).
           const voiceGraceUntil = Date.now() + 3_000;
           while (!ttsSpeakingRef.current && Date.now() < voiceGraceUntil) { if (cancelled) return; await sleep(250); }
-          while (ttsSpeakingRef.current) { if (cancelled) return; await sleep(500); }
+          // Espera o fim da fala COM TETO: em aba oculta o Chrome pode pausar o
+          // áudio sem disparar o evento de término — sem teto, o flag speaking
+          // trava em true e o vigia congela aqui para sempre (visto em produção).
+          const voiceCapUntil = Date.now() + 60_000;
+          while (ttsSpeakingRef.current && Date.now() < voiceCapUntil) { if (cancelled) return; await sleep(500); }
           // Ciclo completo: zera o contexto da sessão dedicada para o próximo
           // frame não acumular — a memória sobrevive no prompt. Nunca reseta se
           // perdeu a posse (o reset apagaria o ciclo de outra aba).
