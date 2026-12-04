@@ -4,7 +4,7 @@ import { JsonGrid, LayoutContainer, LayoutItem, useBibliotecaTheme } from "@alex
 import {
   AddRounded, AttachmentRounded, AutoAwesomeRounded, CallSplitRounded, ChatBubbleOutlineRounded, ChevronRightRounded,
   ContentCopyRounded, DarkModeRounded, DataObjectRounded, DeleteOutlineRounded, DownloadRounded, EditRounded, GroupRounded, HubRounded, InfoOutlined, KeyboardArrowDownRounded, LightModeRounded, MicRounded, MoreVertRounded, NotificationsNoneRounded, PsychologyRounded,
-  MicOffRounded, PhotoCameraRounded, RefreshRounded, SendRounded, SettingsRounded, SmartToyOutlined, StorageRounded, StopCircleRounded, VideocamOffOutlined, VideocamRounded,
+  DesktopWindowsRounded, MicOffRounded, PhotoCameraRounded, RefreshRounded, SendRounded, SettingsRounded, SmartToyOutlined, StorageRounded, StopCircleRounded, VideocamOffOutlined, VideocamRounded,
   TerminalRounded,
   VisibilityOffRounded,
   VisibilityRounded,
@@ -159,11 +159,12 @@ function downloadChat(agent: ApiAgent | undefined, session: ApiSession | undefin
 }
 function clientId() { return globalThis.crypto?.randomUUID?.() ?? `client-${Date.now()}-${Math.random().toString(36).slice(2)}`; }
 
-function BrandRail({ view, onNavigate, notifications, notificationsAnchor, onToggleNotifications, onCloseNotifications, onSelectNotification, onMarkAllRead }: {
+function BrandRail({ view, onNavigate, notifications, notificationsAnchor, onToggleNotifications, onCloseNotifications, onSelectNotification, onMarkAllRead, monitorMode, monitorError, onCycleMonitorMode }: {
   view: ConsoleView; onNavigate: (view: ConsoleView) => void;
   notifications: ApiNotification[]; notificationsAnchor: HTMLElement | null;
   onToggleNotifications: (anchor: HTMLElement) => void; onCloseNotifications: () => void;
   onSelectNotification: (session: ApiSession) => void; onMarkAllRead: () => void;
+  monitorMode: MonitorMode; monitorError: string | null; onCycleMonitorMode: () => void;
 }) {
   return <Box className="brand-rail">
     <Box className="brand-mark">C</Box>
@@ -181,6 +182,11 @@ function BrandRail({ view, onNavigate, notifications, notificationsAnchor, onTog
       onSelect={onSelectNotification}
       onMarkAllRead={onMarkAllRead}
     />
+    <Tooltip placement="right" title={monitorError ? `Modo vigia falhou: ${monitorError}` : monitorMode === "screen" ? "Vigia de TELA ligado: sessão dedicada do agente main em segundo plano, voz sempre ativa — clique para trocar p/ WEBCAM" : monitorMode === "webcam" ? "Vigia de WEBCAM ligado: sessão dedicada do agente main em segundo plano, voz sempre ativa — clique para desligar" : "Modo vigia: acompanha a TELA ou a WEBCAM do servidor numa sessão dedicada em segundo plano e fala quando há algo útil — clique para ligar (tela → webcam → off)"}>
+      <IconButton className={`rail-button${monitorMode === "screen" ? " monitor-screen" : monitorMode === "webcam" ? " monitor-webcam" : ""}`} onClick={onCycleMonitorMode} aria-label="Modo vigia" aria-pressed={monitorMode !== "off"}>
+        {monitorMode === "screen" ? <DesktopWindowsRounded /> : monitorMode === "webcam" ? <VideocamRounded /> : <VideocamOffOutlined />}
+      </IconButton>
+    </Tooltip>
     <Stack spacing={1.2} alignItems="center" sx={{ mt: 2 }}>
       {navigation.map((item) => <Tooltip title={item.label} placement="right" key={item.label}>
         <IconButton className={item.view === view ? "rail-button active" : "rail-button"} disabled={!item.view} onClick={() => item.view && onNavigate(item.view)}>{item.icon}</IconButton>
@@ -552,6 +558,76 @@ const isSilentReply = (text: string | undefined): boolean => {
   return rest.length <= 30;
 };
 
+// ---- Vigia global (botão da rail): sessão dedicada do agente `main`, com o
+// loop rodando em segundo plano no ConsoleApp — independente do chat aberto.
+// A chave é fixa; o contexto é zerado a cada ciclo (a memória rolante vive no
+// prompt) e a sessão pode ser aberta normalmente na lista de chats do main.
+const VIGIA_AGENT_ID = "main";
+const VIGIA_SESSION_KEY = "***";
+const VIGIA_MODE_STORAGE_KEY = "***";
+type MonitorMode = "off" | "screen" | "webcam";
+
+// Captura tela (/screenshot) ou webcam (/webcam) via BFF — o BFF já devolve o
+// JPEG em resolução reduzida mas legível (lado máx. 1280px), pronto p/ anexar.
+async function fetchCapture(kind: "screenshot" | "webcam"): Promise<{ name: string; base64: string }> {
+  const response = await fetch(`${API_BASE_URL}/${kind}`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${getStoredToken() ?? ""}` },
+  });
+  const data = (await response.json().catch(() => null)) as { name?: string; base64?: string; error?: string | { code?: string; message?: string } } | null;
+  const errText = typeof data?.error === "string" ? data.error : data?.error?.message;
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+  if (kind === "webcam") {
+    if (!response.ok || !data?.base64) throw new Error(errText || `Falha ao capturar a webcam (HTTP ${response.status}).`);
+    return { name: data.name || `webcam-${stamp}.jpg`, base64: data.base64 };
+  }
+  if (!response.ok || !data?.base64) throw new Error(errText || `Falha ao capturar a tela (HTTP ${response.status}).`);
+  return { name: data.name || `print-tela-${stamp}.jpg`, base64: data.base64 };
+}
+
+// Assinatura em miniatura (grayscale ~80px de lado) p/ detecção de cena parada.
+function shotSignature(base64: string): Promise<Uint8Array | null> {
+  return new Promise((resolve) => {
+    const image = new Image();
+    image.onload = () => {
+      const w = 80;
+      const h = Math.max(1, Math.round((w * image.height) / image.width));
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const context = canvas.getContext("2d", { willReadFrequently: true });
+      if (!context) return resolve(null);
+      context.drawImage(image, 0, 0, w, h);
+      const data = context.getImageData(0, 0, w, h).data;
+      const gray = new Uint8Array(w * h);
+      for (let i = 0, p = 0; i < data.length; i += 4, p += 1) gray[p] = Math.round((data[i] * 299 + data[i + 1] * 587 + data[i + 2] * 114) / 1000);
+      resolve(gray);
+    };
+    image.onerror = () => resolve(null);
+    image.src = `data:image/jpeg;base64,${base64}`;
+  });
+}
+
+// RMS da diferença entre assinaturas. threshold: tela 1,5% (cursor/relógio não
+// contam); webcam 4,5% (ruído de sensor e variação de luz).
+function signatureUnchanged(current: Uint8Array | null, previous: Uint8Array | null, threshold: number): boolean {
+  if (!current || !previous || current.length !== previous.length) return false;
+  let sum = 0;
+  for (let i = 0; i < current.length; i += 1) { const d = current[i] - previous[i]; sum += d * d; }
+  return Math.sqrt(sum / current.length) / 255 < threshold;
+}
+
+// Melhor esforço: se o reset falhar, o ciclo seguinte continua (só acumula contexto).
+async function resetSessionContext(key: string): Promise<void> {
+  try {
+    await fetch(`${API_BASE_URL}/session/reset`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${getStoredToken() ?? ""}` },
+      body: JSON.stringify({ key }),
+    });
+  } catch { /* rede caiu? próximo ciclo tenta de novo */ }
+}
+
 function ChatPane({ agent, session, messages, loading, processing, streamText, sendShortcut, models, initialDraft = "", onDraftChange, mobile = false, onToggleChats, onShortcutChange, onSend, onModelChange, onAbort, onFork, onShowDetails, ttsEnabled = false, ttsSpeaking = false, ttsSupported = false, onToggleTts, micEnabled = true, onToggleMic, vramVisible = false, vramEnabled = true, onToggleVram, onVoiceNavigate, onVoiceOpenAgent }: {
   agent?: ApiAgent; session?: ApiSession; messages: ApiMessage[]; loading: boolean; processing: boolean; streamText: string; sendShortcut: SendShortcut;
   models: ApiModel[]; initialDraft?: string; onDraftChange: (text: string) => void; mobile?: boolean; onToggleChats: () => void; onShortcutChange: (shortcut: SendShortcut) => void; onSend: (message: string, attachments?: AttachmentItem[]) => Promise<void>; onModelChange: (modelRef: string) => Promise<void>; onAbort: () => Promise<void>; onFork: () => void; onShowDetails: () => void;
@@ -625,30 +701,8 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     const timer = setTimeout(() => setScreenshotError(null), 5_000);
     return () => clearTimeout(timer);
   }, [screenshotError]);
-  // Captura o print via BFF (helper console-shot no host); o BFF já devolve o
-  // JPEG em resolução reduzida mas legível (lado máx. 1280px), pronto p/ anexar.
-  const fetchScreenshot = useCallback(async (): Promise<{ name: string; base64: string }> => {
-    const response = await fetch(`${API_BASE_URL}/screenshot`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${getStoredToken() ?? ""}` },
-    });
-    const data = (await response.json().catch(() => null)) as { name?: string; base64?: string; error?: string | { code?: string; message?: string } } | null;
-    const errText = typeof data?.error === "string" ? data.error : data?.error?.message;
-    if (!response.ok || !data?.base64) throw new Error(errText || `Falha ao capturar a tela (HTTP ${response.status}).`);
-    return { name: data.name || `print-tela-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.jpg`, base64: data.base64 };
-  }, []);
-  // Frame da webcam do host (rota /api/webcam → helper /cam) — mesmo contrato do
-  // fetchScreenshot; o nome fallback e a mensagem de erro distinguem a origem.
-  const fetchWebcam = useCallback(async (): Promise<{ name: string; base64: string }> => {
-    const response = await fetch(`${API_BASE_URL}/webcam`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${getStoredToken() ?? ""}` },
-    });
-    const data = (await response.json().catch(() => null)) as { name?: string; base64?: string; error?: string | { code?: string; message?: string } } | null;
-    const errText = typeof data?.error === "string" ? data.error : data?.error?.message;
-    if (!response.ok || !data?.base64) throw new Error(errText || `Falha ao capturar a webcam (HTTP ${response.status}).`);
-    return { name: data.name || `webcam-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.jpg`, base64: data.base64 };
-  }, []);
+  // Captura o print da tela via BFF (helper de módulo — o vigia global usa o mesmo).
+  const fetchScreenshot = useCallback(() => fetchCapture("screenshot"), []);
   const captureScreen = useCallback(async () => {
     if (screenshotBusy) return;
     setScreenshotBusy(true);
@@ -665,161 +719,6 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     }
   }, [screenshotBusy, attachments, fetchScreenshot]);
 
-  // ---- Modo vigia: em loop, captura a tela do servidor, envia como anexo com
-  // um prompt que carrega a MEMÓRIA ROLANTE (resumos dos ciclos anteriores, em
-  // texto, mantida fora do contexto), espera a resposta terminar, LIMPA o
-  // contexto da sessão (sessions.reset) e repete — a IA acompanha a tela com
-  // continuidade sem estourar o contexto. Desliga ao clicar de novo, ao trocar
-  // de sessão (o ChatPane remonta por key) ou quando uma captura falha.
-  const [monitorMode, setMonitorMode] = useState<"off" | "screen" | "webcam">("off");
-  // Derivado: mantém as referências existentes (botões, tooltips, loop) intactas.
-  const monitorOn = monitorMode !== "off";
-  const [monitorError, setMonitorError] = useState<string | null>(null);
-  useEffect(() => {
-    if (!monitorError) return;
-    const timer = setTimeout(() => setMonitorError(null), 6_000);
-    return () => clearTimeout(timer);
-  }, [monitorError]);
-  // Refs vivas: o loop roda entre renders e não pode capturar closures velhas.
-  const onSendRef = useRef(onSend);
-  onSendRef.current = onSend;
-  const sessionKeyRef = useRef(session?.key);
-  sessionKeyRef.current = session?.key;
-  const messagesRef = useRef(messages);
-  messagesRef.current = messages;
-  const ttsSpeakingRef = useRef(ttsSpeaking);
-  ttsSpeakingRef.current = ttsSpeaking;
-  // Memória rolante do vigia: log EM TEXTO do que a IA viu (e dos pedidos do
-  // usuário durante a vigília). Vai embutido no prompt de cada ciclo e vive FORA
-  // do contexto da sessão — limpar o contexto a cada ciclo não apaga a memória.
-  const memoryRef = useRef<string[]>([]);
-  const memorySeenRef = useRef<Set<string>>(new Set());
-  // Detecção de tela parada: assinatura em miniatura (grayscale ~80px de lado)
-  // do print anterior; se o RMS da diferença for ínfimo, o ciclo fica barato.
-  const lastShotSigRef = useRef<Uint8Array | null>(null);
-  const screenSignature = useCallback((base64: string): Promise<Uint8Array | null> => new Promise((resolve) => {
-    const image = new Image();
-    image.onload = () => {
-      const w = 80;
-      const h = Math.max(1, Math.round((w * image.height) / image.width));
-      const canvas = document.createElement("canvas");
-      canvas.width = w;
-      canvas.height = h;
-      const context = canvas.getContext("2d", { willReadFrequently: true });
-      if (!context) return resolve(null);
-      context.drawImage(image, 0, 0, w, h);
-      const data = context.getImageData(0, 0, w, h).data;
-      const gray = new Uint8Array(w * h);
-      for (let i = 0, p = 0; i < data.length; i += 4, p += 1) gray[p] = Math.round((data[i] * 299 + data[i + 1] * 587 + data[i + 2] * 114) / 1000);
-      resolve(gray);
-    };
-    image.onerror = () => resolve(null);
-    image.src = `data:image/jpeg;base64,${base64}`;
-  }), []);
-  const screenUnchanged = useCallback((current: Uint8Array | null, threshold = 0.015): boolean => {
-    const previous = lastShotSigRef.current;
-    if (!current || !previous || current.length !== previous.length) return false;
-    let sum = 0;
-    for (let i = 0; i < current.length; i += 1) { const d = current[i] - previous[i]; sum += d * d; }
-    // threshold: tela usa 1,5% (cursor/relógio não contam); webcam usa 4,5% —
-    // ruído de sensor e variação de luz fariam toda cena parecer "mudada".
-    return Math.sqrt(sum / current.length) / 255 < threshold;
-  }, []);
-  // Melhor esforço: se o reset falhar, o ciclo seguinte continua (só acumula contexto).
-  const resetContext = useCallback(async () => {
-    const key = sessionKeyRef.current;
-    if (!key) return;
-    try {
-      await fetch(`${API_BASE_URL}/session/reset`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${getStoredToken() ?? ""}` },
-        body: JSON.stringify({ key }),
-      });
-    } catch { /* rede caiu? próximo ciclo tenta de novo */ }
-  }, []);
-  useEffect(() => {
-    if (monitorMode === "off") return;
-    let cancelled = false;
-    const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-    const fail = (message: string) => {
-      cancelled = true;
-      setMonitorError(message);
-      setMonitorMode("off");
-    };
-    const loop = async () => {
-      // Uma vigília nova começa com memória zerada; o que já estava na conversa
-      // é marcado como "visto" (não entra no log).
-      memoryRef.current = [];
-      memorySeenRef.current = new Set(messagesRef.current.map((m) => m.content ?? ""));
-      lastShotSigRef.current = null;
-      let cycle = 0;
-      try {
-        while (!cancelled) {
-          // Só captura com o agente ocioso — nunca interrompe uma resposta em andamento.
-          while (busyRef.current) { if (cancelled) return; await sleep(500); }
-          const shot = monitorMode === "webcam" ? await fetchWebcam() : await fetchScreenshot();
-          if (cancelled) return;
-          // Tela parada? Ciclo econômico: sem print anexado, sem memória no
-          // prompt — a IA só confirma que nada mudou (a voz lê a linha curta).
-          const signature = await screenSignature(shot.base64);
-          if (cancelled) return;
-          const unchanged = signature !== null && screenUnchanged(signature, monitorMode === "webcam" ? 0.045 : 0.015);
-          if (signature) lastShotSigRef.current = signature;
-          const memory = memoryRef.current;
-          const bytes = Uint8Array.from(atob(shot.base64), (c) => c.charCodeAt(0));
-          const item: AttachmentItem = { id: `monitor-${Date.now()}`, name: shot.name, mimeType: "image/jpeg", kind: "image", size: bytes.byteLength, previewUrl: null, base64: shot.base64 };
-          const brief = monitorMode === "webcam" ? VIGIL_BRIEF_WEBCAM : VIGIL_BRIEF;
-          const alvo = monitorMode === "webcam" ? "frame da webcam" : "print da tela";
-          const prompt = unchanged
-            ? `VIGÍLIA: o ${alvo} está IDÊNTICO ao do ciclo anterior (sem mudança perceptível). Não analise nada. Responda APENAS com a palavra NO_REPLY — sem nenhuma outra palavra, pontuação ou explicação.`
-            : memory.length > 0
-            ? `VIGÍLIA — memória do que já foi observado (ciclos anteriores, do mais antigo ao mais recente):\n${memory.slice(-30).join("\n")}\n\n${brief}`
-            : brief;
-          cycle += 1;
-          await onSendRef.current(prompt, unchanged ? undefined : [item]);
-          if (cancelled) return;
-          // Espera o run começar (o processamento pode atrasar alguns segundos) e terminar.
-          let sinceStart = 0;
-          while (!busyRef.current && sinceStart < 15_000) { if (cancelled) return; await sleep(250); sinceStart += 250; }
-          while (busyRef.current) { if (cancelled) return; await sleep(500); }
-          await sleep(900); // assenta o texto final em `messages` antes de extrair o resumo
-          // Registra o ciclo: resposta do assistente após a mensagem que enviamos
-          // (conteúdo idêntico ao prompt = âncora) e pedidos novos do usuário.
-          const list = messagesRef.current;
-          let anchor = -1;
-          for (let i = list.length - 1; i >= 0; i -= 1) { const m = list[i]; if (m.role === "user" && (m.content ?? "") === prompt) { anchor = i; break; } }
-          const tail = list.slice(anchor + 1);
-          const answer = tail.filter((m) => m.role === "assistant" && (m.content ?? "").trim()).pop()?.content.replace(/\s+/g, " ").trim().slice(0, 400) ?? "";
-          if (unchanged) memory.push(`[ciclo ${cycle}] ${monitorMode === "webcam" ? "webcam" : "tela"} inalterada`);
-          else if (answer && isSilentReply(answer)) memory.push(`[ciclo ${cycle}] (silêncio — nada a acrescentar)`);
-          else if (answer) memory.push(`[ciclo ${cycle}] ${answer}`);
-          for (const m of tail) {
-            const text = (m.content ?? "").trim();
-            if (m.role === "user" && text && !memorySeenRef.current.has(text)) {
-              memorySeenRef.current.add(text);
-              memory.push(`[pedido do usuário] ${text.replace(/\s+/g, " ").slice(0, 300)}`);
-            }
-          }
-          if (memory.length > 60) memory.splice(0, memory.length - 60);
-          // Com voz ativa: a fala costuma começar ~1s após a resposta — dá uma
-          // janela para ela começar e depois espera terminar (senão o próximo
-          // print/resumo atropela a leitura no meio).
-          const voiceGraceUntil = Date.now() + 3_000;
-          while (!ttsSpeakingRef.current && Date.now() < voiceGraceUntil) { if (cancelled) return; await sleep(250); }
-          while (ttsSpeakingRef.current) { if (cancelled) return; await sleep(500); }
-          // Ciclo completo: zera o contexto para o próximo print não acumular — a
-          // memória sobrevive porque vive fora do contexto, no prompt.
-          await resetContext();
-          if (cancelled) return;
-          await sleep(1_200); // deixa o gateway consolidar antes do próximo print
-        }
-      } catch (e) {
-        fail(e instanceof Error ? e.message : String(e));
-      }
-    };
-    void loop();
-    return () => { cancelled = true; };
-  }, [monitorMode, fetchScreenshot, fetchWebcam, resetContext]);
   const [listening, setListening] = useState(false);
   const [silenceRemainingMs, setSilenceRemainingMs] = useState<number | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
@@ -1215,16 +1114,6 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
               {screenshotBusy ? <CircularProgress size={18} thickness={5} /> : <PhotoCameraRounded fontSize="small" />}
             </IconButton>
           </Tooltip>
-          <Tooltip title={monitorError ? `Modo vigia falhou: ${monitorError}` : monitorMode === "screen" ? "Vigia de tela LIGADO: um assistente esperto comenta o que você faz, no momento oportuno (curto, em PT-BR, com análise e sugestões); contexto limpo a cada ciclo — clique para desligar" : "Vigia de tela: acompanha a tela em loop e comenta o que você está fazendo quando há algo útil a dizer (analisa, sugere, avisa) até desligar"}>
-            <IconButton size="small" className={`monitor-button${monitorMode === "screen" ? " monitor-on" : ""}`} onClick={() => setMonitorMode((m) => (m === "screen" ? "off" : "screen"))} aria-label="Modo vigia tela (prints automáticos)" aria-pressed={monitorMode === "screen"}>
-              {monitorMode === "screen" ? <VideocamRounded fontSize="small" /> : <VideocamOffOutlined fontSize="small" />}
-            </IconButton>
-          </Tooltip>
-          <Tooltip title={monitorError && monitorMode === "webcam" ? `Modo vigia falhou: ${monitorError}` : monitorMode === "webcam" ? "Vigia de webcam LIGADO: acompanha o ambiente pela webcam do servidor e comenta quando há algo útil (curto, em PT-BR); nada é gravado — clique para desligar" : "Modo vigia webcam: acompanha o ambiente pela webcam do servidor e comenta quando há algo útil (frame a frame, nada é gravado)"}>
-            <IconButton size="small" className={`monitor-button${monitorMode === "webcam" ? " monitor-on" : ""}`} onClick={() => setMonitorMode((m) => (m === "webcam" ? "off" : "webcam"))} aria-label="Modo vigia webcam" aria-pressed={monitorMode === "webcam"}>
-              {monitorMode === "webcam" ? <VideocamRounded fontSize="small" /> : <VideocamOffOutlined fontSize="small" />}
-            </IconButton>
-          </Tooltip>
           {micEnabled && <Tooltip title={!speechRecognitionSupported() ? "Ditado por voz não suportado neste navegador (use Chrome/Edge/Safari)" : listening ? (silenceRemainingMs !== null && silenceRemainingMs > 0 ? `Envia em ${Math.ceil(silenceRemainingMs / 1000)}s — clique para cancelar` : "Parar ditado") : "Ditar por voz (6s de silêncio envia; o mic religa após a resposta)"}><span><Box className="mic-wrap">
           {listening && silenceRemainingMs !== null && silenceRemainingMs > 0 && <CircularProgress className={silenceRemainingMs <= 3000 ? "mic-countdown urgent" : "mic-countdown"} variant="determinate" size={46} thickness={3} value={(silenceRemainingMs / DICTATION_SILENCE_MS) * 100} />}
           <IconButton type="button" className={listening ? "mic-button listening" : "mic-button"} onClick={toggleListening} disabled={!speechRecognitionSupported()} aria-label={listening ? "Parar ditado" : "Ditar por voz"}>{listening ? <StopCircleRounded /> : <MicRounded />}</IconButton>
@@ -1323,6 +1212,32 @@ function ConsoleApp() {
   // automática era silenciosamente ignorada após ligar o alto-falante.
   const ttsSpeakRef = useRef(tts.speak);
   ttsSpeakRef.current = tts.speak;
+  // ---- Vigia global (rail): sessão dedicada do agente `main`, loop em segundo
+  // plano independente do chat aberto. A voz é SEMPRE ativa para o vigia (fala a
+  // resposta mesmo com o TTS do console desligado) e os comentários também caem
+  // nas notificações quando a sessão vigia não está aberta (lógica SSE existente).
+  const [monitorMode, setMonitorMode] = useState<MonitorMode>(() => {
+    const saved = localStorage.getItem(VIGIA_MODE_STORAGE_KEY);
+    return saved === "screen" || saved === "webcam" ? saved : "off";
+  });
+  const [monitorError, setMonitorError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!monitorError) return;
+    const timer = setTimeout(() => setMonitorError(null), 6_000);
+    return () => clearTimeout(timer);
+  }, [monitorError]);
+  useEffect(() => { localStorage.setItem(VIGIA_MODE_STORAGE_KEY, monitorMode); }, [monitorMode]);
+  const ttsSpeakingRef = useRef(tts.speaking);
+  ttsSpeakingRef.current = tts.speaking;
+  const ttsEnabledRef = useRef(tts.enabled);
+  ttsEnabledRef.current = tts.enabled;
+  // Memória rolante + assinatura de dedupe vivem FORA do contexto da sessão
+  // (o ciclo faz sessions.reset); zeram ao religar o vigia.
+  const vigiaMemoryRef = useRef<string[]>([]);
+  const vigiaMemorySeenRef = useRef<Set<string>>(new Set());
+  const vigiaLastSigRef = useRef<Uint8Array | null>(null);
+  // Botão da rail: off → tela → webcam → off (modos mutuamente exclusivos).
+  const cycleMonitorMode = useCallback(() => setMonitorMode((m) => (m === "off" ? "screen" : m === "screen" ? "webcam" : "off")), []);
   // Streaming TTS: a voz lê os blocos já completos ENQUANTO o texto escreve.
   const ttsAppendRef = useRef(tts.appendStream);
   ttsAppendRef.current = tts.appendStream;
@@ -1607,6 +1522,104 @@ function ConsoleApp() {
     void loadSessions(target.id);
   }, [agents, agentId, loadSessions]);
   const renameSession = async (session: ApiSession) => { const label = window.prompt("Novo nome da sessão:", session.label ?? session.title)?.trim(); if (!label || label === (session.label ?? session.title)) return; try { await api.patchSession({ key: session.key, agentId: sessionAgentId(session), label }); setSessions((current) => current.map((item) => item.key === session.key ? { ...item, label, title: label } : item)); } catch (e) { setError(e instanceof Error ? e.message : String(e)); } };
+  // Loop do vigia global: captura → envia na sessão dedicada → espera o run
+  // terminar (busy vem do SSE por sessão) → extrai a resposta do HISTÓRICO da
+  // sessão (funciona com qualquer chat aberto) → fala (voz sempre ativa) →
+  // reset do contexto → repete. Desliga em falha de captura/rede (monitorError).
+  useEffect(() => {
+    if (monitorMode === "off") return;
+    let cancelled = false;
+    const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+    const isBusy = () => Boolean(processingBySessionRef.current.get(VIGIA_SESSION_KEY));
+    const fail = (message: string) => {
+      cancelled = true;
+      setMonitorError(message);
+      setMonitorMode("off");
+    };
+    const loop = async () => {
+      // Uma vigília nova começa com memória zerada; pedidos já vistos não voltam.
+      vigiaMemoryRef.current = [];
+      vigiaMemorySeenRef.current = new Set();
+      vigiaLastSigRef.current = null;
+      let cycle = 0;
+      try {
+        while (!cancelled) {
+          // Só captura com a sessão vigia ociosa — nunca interrompe um run.
+          while (isBusy()) { if (cancelled) return; await sleep(500); }
+          const shot = await fetchCapture(monitorMode === "webcam" ? "webcam" : "screenshot");
+          if (cancelled) return;
+          // Cena parada? Ciclo econômico: sem anexo, sem memória no prompt — a
+          // IA só confirma que nada mudou (responde NO_REPLY → silêncio total).
+          const signature = await shotSignature(shot.base64);
+          if (cancelled) return;
+          const unchanged = signature !== null && signatureUnchanged(signature, vigiaLastSigRef.current, monitorMode === "webcam" ? 0.045 : 0.015);
+          if (signature) vigiaLastSigRef.current = signature;
+          const memory = vigiaMemoryRef.current;
+          const brief = monitorMode === "webcam" ? VIGIL_BRIEF_WEBCAM : VIGIL_BRIEF;
+          const alvo = monitorMode === "webcam" ? "frame da webcam" : "print da tela";
+          const prompt = unchanged
+            ? `VIGÍLIA: o ${alvo} está IDÊNTICO ao do ciclo anterior (sem mudança perceptível). Não analise nada. Responda APENAS com a palavra NO_REPLY — sem nenhuma outra palavra, pontuação ou explicação.`
+            : memory.length > 0
+            ? `VIGÍLIA — memória do que já foi observado (ciclos anteriores, do mais antigo ao mais recente):\n${memory.slice(-30).join("\n")}\n\n${brief}`
+            : brief;
+          cycle += 1;
+          await api.send({
+            sessionKey: VIGIA_SESSION_KEY,
+            agentId: VIGIA_AGENT_ID,
+            message: prompt,
+            ...(unchanged ? {} : { attachments: [{ name: shot.name, mimeType: "image/jpeg", content: shot.base64 }] }),
+          });
+          if (cancelled) return;
+          // Espera o run começar (pode atrasar alguns segundos) e terminar.
+          let sinceStart = 0;
+          while (!isBusy() && sinceStart < 15_000) { if (cancelled) return; await sleep(250); sinceStart += 250; }
+          while (isBusy()) { if (cancelled) return; await sleep(500); }
+          await sleep(900); // assenta a persistência antes de ler o histórico
+          // Extrai a resposta do histórico da sessão dedicada (âncora: o prompt
+          // exato que enviamos) e os pedidos novos do usuário (chat direto na
+          // sessão vigia também entra na memória).
+          const history = await api.history(VIGIA_SESSION_KEY, VIGIA_AGENT_ID);
+          const list = history.messages;
+          let anchor = -1;
+          for (let i = list.length - 1; i >= 0; i -= 1) { const m = list[i]; if (m.role === "user" && (m.content ?? "") === prompt) { anchor = i; break; } }
+          const tail = list.slice(anchor + 1);
+          const answer = tail.filter((m) => m.role === "assistant" && (m.content ?? "").trim()).pop()?.content.replace(/\s+/g, " ").trim().slice(0, 400) ?? "";
+          if (unchanged) memory.push(`[ciclo ${cycle}] ${monitorMode === "webcam" ? "webcam" : "tela"} inalterada`);
+          else if (answer && isSilentReply(answer)) memory.push(`[ciclo ${cycle}] (silêncio — nada a acrescentar)`);
+          else if (answer) memory.push(`[ciclo ${cycle}] ${answer}`);
+          for (const m of tail) {
+            const text = (m.content ?? "").trim();
+            if (m.role === "user" && text && text !== prompt && !vigiaMemorySeenRef.current.has(text)) {
+              vigiaMemorySeenRef.current.add(text);
+              memory.push(`[pedido do usuário] ${text.replace(/\s+/g, " ").slice(0, 300)}`);
+            }
+          }
+          if (memory.length > 60) memory.splice(0, memory.length - 60);
+          // Voz SEMPRE ativa para o vigia (force) — exceto quando a sessão vigia
+          // está aberta E o TTS do console ligado (aí o streaming já lê a resposta).
+          const streamingCovers = currentSessionKeyRef.current === VIGIA_SESSION_KEY && ttsEnabledRef.current;
+          if (answer && !isSilentReply(answer) && !streamingCovers) {
+            await ttsSpeakRef.current(answer, { force: true });
+          }
+          // Dá uma janela para a fala começar e espera terminar (senão o próximo
+          // ciclo atropela a leitura no meio).
+          const voiceGraceUntil = Date.now() + 3_000;
+          while (!ttsSpeakingRef.current && Date.now() < voiceGraceUntil) { if (cancelled) return; await sleep(250); }
+          while (ttsSpeakingRef.current) { if (cancelled) return; await sleep(500); }
+          // Ciclo completo: zera o contexto da sessão dedicada para o próximo
+          // frame não acumular — a memória sobrevive no prompt.
+          await resetSessionContext(VIGIA_SESSION_KEY);
+          if (cancelled) return;
+          await sleep(1_200); // deixa o gateway consolidar antes do próximo ciclo
+        }
+      } catch (e) {
+        fail(e instanceof Error ? e.message : String(e));
+      }
+    };
+    void loop();
+    return () => { cancelled = true; };
+  }, [monitorMode]);
+
   const deleteSession = async (session: ApiSession) => { if (session.hasActiveRun) return; if (!window.confirm(`Excluir definitivamente a sessão “${session.label ?? session.title}”? O histórico será arquivado pelo Gateway.`)) return; const key = session.key; try { const result = await api.deleteSession({ key, agentId: sessionAgentId(session) }); if (!result.deleted) throw new Error("O Gateway não excluiu a sessão"); setSessions((current) => current.filter((item) => item.key !== key)); processingBySessionRef.current.delete(key); if (currentSessionKeyRef.current === key) setSessionKey(""); } catch (e) { setError(e instanceof Error ? e.message : String(e)); } };
   // Ocultar/mostrar usa o campo archived do Gateway: a sessão continua existindo com
   // histórico intacto, apenas sai da lista de conversas (e para de gerar notificações).
@@ -1633,7 +1646,7 @@ function ConsoleApp() {
 
   const groupState = useAgentGroups(agents);
 
-  return <MessageSpeechContext.Provider value={speechValue}><Box className={`console-shell theme-${themeName} view-${view}${chatsVisible || chatsColumnVisible ? " chats-visible" : ""}`} style={{ gridTemplateColumns: gridColumns }}><BrandRail view={view} onNavigate={setView} notifications={notifications} notificationsAnchor={notificationsAnchor}
+  return <MessageSpeechContext.Provider value={speechValue}><Box className={`console-shell theme-${themeName} view-${view}${chatsVisible || chatsColumnVisible ? " chats-visible" : ""}`} style={{ gridTemplateColumns: gridColumns }}><BrandRail view={view} onNavigate={setView} monitorMode={monitorMode} monitorError={monitorError} onCycleMonitorMode={cycleMonitorMode} notifications={notifications} notificationsAnchor={notificationsAnchor}
     onToggleNotifications={(anchor) => setNotificationsAnchor((current) => current === anchor ? null : anchor)}
     onCloseNotifications={() => setNotificationsAnchor(null)}
     onSelectNotification={openNotification}

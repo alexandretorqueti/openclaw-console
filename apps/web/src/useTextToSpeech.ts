@@ -462,8 +462,10 @@ export function useTextToSpeech() {
   }, []);
 
   // Fala automática de uma vez (texto já completo — ex.: legado/fallback).
-  const speak = useCallback(async (text: string) => {
-    if (!enabledRef.current) return;
+  const speak = useCallback(async (text: string, opts?: { force?: boolean }) => {
+    // force: usado pelo vigia global — a voz do vigia é sempre ativa, mesmo com
+    // o TTS do console desligado (opts.force ignora o enabledRef).
+    if (!enabledRef.current && !opts?.force) return;
     stop();
     const requestId = requestIdRef.current;
     setSpeaking(true);
