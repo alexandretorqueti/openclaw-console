@@ -552,13 +552,12 @@ const isSilentReply = (text: string | undefined): boolean => {
   // Defesa: o modelo às vezes embrulha o NO_REPLY ("Sem novidades aqui. NO_REPLY").
   // Se o token aparece e o RESTO do texto é curto (≤30 chars), é silêncio — falar
   // "sem novidades" em voz alta e na bolha é exatamente o bug que isso evita.
-  const idx = trimmed.toUpperCase().indexOf("NO_REPLY");
-  if (idx < 0) return false;
-  const rest = (trimmed.slice(0, idx) + trimmed.slice(idx + "NO_REPLY".length)).replace(/[.!?\s]/g, "");
-  if (rest.length <= 30) return true;
-  // Modo de falha frequente: o modelo escreve um "nada de novo" longo e TERMINA
-  // com NO_REPLY. Comentário útil de verdade nunca termina com o token → silêncio.
-  return trimmed.toUpperCase().endsWith("NO_REPLY");
+  // O modelo embrulha o NO_REPLY de formas variadas ("Sem novidades. NO_REPLY",
+  // "NO_REPLY\n\n(nada novo no frame...)"). A brief manda usar o token SOMENTE
+  // quando não há nada a dizer — então se a palavra aparece em qualquer posição,
+  // a intenção do modelo é calar; o resto é nota de raciocínio. Comentário útil
+  // de verdade nunca carrega a palavra. Qualquer ocorrência → silêncio.
+  return trimmed.toUpperCase().includes("NO_REPLY");
 };
 
 // ---- Vigia global (botão da rail): sessão dedicada do agente `main`, com o
