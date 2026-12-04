@@ -22,6 +22,11 @@ services:
       CONSOLE_SHOT_URL: ${CONSOLE_SHOT_URL:-http://127.0.0.1:6285}
       CONSOLE_SHOT_TOKEN: ${CONSOLE_SHOT_TOKEN:-}
       OPENCLAW_GATEWAY_URL: ws://127.0.0.1:18789
+      # Voz do console (Phonon pt-br). Fallback do código é "Débora"; Kauã = jovem.
+      OPENCLAW_TTS_VOICE: ${OPENCLAW_TTS_VOICE:-Kauã}
+      # Backend TTS: padrão histórico Phonon (8880); desde 2026-12-04 Chatterbox v3 (8004, 4090).
+      OPENCLAW_TTS_URL: ${OPENCLAW_TTS_URL:-http://127.0.0.1:8880}
+      OPENCLAW_TTS_MODEL: ${OPENCLAW_TTS_MODEL:-models}
       OPENCLAW_OLLAMA_URL: ${OPENCLAW_OLLAMA_URL:-http://127.0.0.1:11434}
       OPENCLAW_GATEWAY_TOKEN: ${OPENCLAW_GATEWAY_TOKEN:?Defina OPENCLAW_GATEWAY_TOKEN no .env}
       OPENCLAW_CONSOLE_TOKEN: ${OPENCLAW_CONSOLE_TOKEN:?Defina OPENCLAW_CONSOLE_TOKEN no .env}
