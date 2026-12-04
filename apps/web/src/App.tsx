@@ -1595,6 +1595,47 @@ function ConsoleApp() {
       setMonitorError(message);
       setMonitorMode("off");
     };
+    // Fase 4 — webcam do PRÓPRIO dispositivo da aba dona do lease: o vigia vê o
+    // ambiente de quem está de guarda (notebook, desktop...). Sem permissão ou
+    // sem câmera, o ciclo cai para a webcam do ServerIA (fallback).
+    let media: MediaStream | null = null;
+    let videoEl: HTMLVideoElement | null = null;
+    let clientCamDead = false; // tentativa única por vigília: sem câmera, não insiste
+    const ensureClientCam = async (): Promise<boolean> => {
+      if (clientCamDead) return false;
+      if (media && videoEl && videoEl.readyState >= 2) return true;
+      try {
+        const pending = navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+        const timeout = new Promise<never>((_, rej) => window.setTimeout(() => rej(new Error("permissão não concedida")), 8_000));
+        media = await Promise.race([pending, timeout]);
+        videoEl = document.createElement("video");
+        videoEl.srcObject = media;
+        videoEl.muted = true;
+        await videoEl.play();
+        await new Promise<void>((res) => { const t = window.setTimeout(res, 2_000); videoEl!.addEventListener("loadeddata", () => { window.clearTimeout(t); res(); }); });
+        return true;
+      } catch {
+        clientCamDead = true;
+        return false;
+      }
+    };
+    const captureClientCam = async (): Promise<{ base64: string; name: string } | null> => {
+      if (!(await ensureClientCam()) || !videoEl) return null;
+      try {
+        const vw = videoEl.videoWidth || 1280;
+        const vh = videoEl.videoHeight || 720;
+        const scale = Math.min(1, 1280 / vw);
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.round(vw * scale);
+        canvas.height = Math.round(vh * scale);
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return null;
+        ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+        const base64 = (canvas.toDataURL("image/jpeg", 0.75).split(",")[1] ?? "");
+        if (!base64) return null;
+        return { base64, name: `webcam-cliente-${Date.now()}.jpg` };
+      } catch { return null; }
+    };
     const loop = async () => {
       // Uma vigília nova começa com memória zerada; pedidos já vistos não voltam.
       vigiaMemoryRef.current = [];
@@ -1616,7 +1657,8 @@ function ConsoleApp() {
           // Revalida a posse após janelas longas: ciclo em andamento NÃO pode
           // agir se outro tab assumiu o vigia no meio (deploy/blip no BFF).
           if (!(await renewLease())) continue;
-          const shot = await fetchCapture(monitorMode === "webcam" ? "webcam" : "screenshot");
+          let shot: { base64: string; name: string } | null = monitorMode === "webcam" ? await captureClientCam() : null;
+          if (!shot) shot = await fetchCapture(monitorMode === "webcam" ? "webcam" : "screenshot");
           if (cancelled) return;
           // Cena parada? Ciclo econômico: sem anexo, sem memória no prompt — a
           // IA só confirma que nada mudou (responde NO_REPLY → silêncio total).
@@ -1734,6 +1776,7 @@ function ConsoleApp() {
     return () => {
       cancelled = true;
       clearInterval(leaseTimer);
+      if (media) media.getTracks().forEach((t) => t.stop());
       void fetch(`${API_BASE_URL}/vigia/lease`, {
         method: "POST",
         keepalive: true,
