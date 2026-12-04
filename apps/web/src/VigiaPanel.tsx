@@ -18,7 +18,7 @@ export function VigiaPanel({ agents, config, monitorMode, onSave }: {
   const defaults = defaultVigiaConfig();
   const set = (patch: Partial<VigiaConfig>) => { setDraft((current) => ({ ...current, ...patch })); setJustSaved(false); };
   const valid = Boolean(draft.agentId.trim() && draft.briefScreen.trim() && draft.briefWebcam.trim());
-  return <Box sx={{ p: { xs: 2, md: 3 }, maxWidth: 960 }}>
+  return <Box className="vigia-panel" sx={{ maxWidth: { md: 1100 } }}>
     <Typography variant="h5" sx={{ fontWeight: 700, mb: .5 }}>Monitor — vigia</Typography>
     <Typography sx={{ color: "text.secondary", mb: 1.5 }}>
       O vigia conversa na sessão dedicada <Chip size="small" label={vigiaSessionKeyFor(draft.agentId.trim() || "…")} sx={{ verticalAlign: "middle" }} /> pela aba que estiver de guarda{" "}
