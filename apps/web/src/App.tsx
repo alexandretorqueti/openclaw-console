@@ -1694,9 +1694,7 @@ function ConsoleApp() {
           const alvo = monitorMode === "webcam" ? "frame da webcam" : "print da tela";
           const promptBase = unchanged
             ? `VIGÍLIA: o ${alvo} está IDÊNTICO ao do ciclo anterior (sem mudança perceptível). Não analise nada. Responda APENAS com a palavra NO_REPLY — sem nenhuma outra palavra, pontuação ou explicação.`
-            : memory.length > 0
-            ? `VIGÍLIA — memória do que já foi observado (ciclos anteriores, do mais antigo ao mais recente):\n${memory.slice(-30).join("\n")}\n\n${brief}`
-            : brief;
+            : `VIGÍLIA — ciclo ${cycle + 1} às ${new Date().toLocaleTimeString("pt-BR")}. O histórico desta conversa contém os ciclos anteriores (o compactador automático mantém a continuidade).\n\n${brief}`;
           // Regra fixa do executor: agentes gerais (main) têm instrução global
           // de mandar mensagens por tool  no vigia isso rouba a resposta do
           // loop (tool message + NO_REPLY final = ciclo mudo). Proibir no prompt.
@@ -1794,11 +1792,11 @@ function ConsoleApp() {
           // trava em true e o vigia congela aqui para sempre (visto em produção).
           const voiceCapUntil = Date.now() + 60_000;
           while (ttsSpeakingRef.current && Date.now() < voiceCapUntil) { if (cancelled) return; await sleep(500); }
-          // Ciclo completo: zera o contexto da sessão dedicada para o próximo
-          // frame não acumular — a memória sobrevive no prompt. Nunca reseta se
-          // perdeu a posse (o reset apagaria o ciclo de outra aba).
+          // Ciclo completo. (teste 2026-12-04) O histórico NÃO é mais zerado a
+          // cada ciclo: ele cresce na sessão dedicada e o Gateway compacta
+          // sozinho ao teto do contexto — continuidade real entre ciclos.
+          // Ainda revalida a posse antes de seguir (não bagunça aba alheia).
           if (!(await renewLease())) continue;
-          await resetSessionContext(vigiaSessionKey);
           if (cancelled) return;
           await sleep(1_200); // deixa o gateway consolidar antes do próximo ciclo
         }
