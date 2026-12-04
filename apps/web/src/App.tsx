@@ -1589,11 +1589,27 @@ function ConsoleApp() {
       }
     };
     const leaseTimer = setInterval(() => { void renewLease(); }, 20_000);
+    // Fonte de verdade do busy (fase 8): o flag vem só do SSE e gruda true
+    // quando a conexão cai e o evento terminal se perde (túnel instável —
+    // 11 reconexões em 30min observadas). O loop reconcilia pela API de
+    // sessões a cada ~10s em vez de esperar o deadline de 45/300s.
+    let lastTruthSync = 0;
+    const syncBusyTruth = async (force = false) => {
+      if (!force && Date.now() - lastTruthSync < 10_000) return;
+      lastTruthSync = Date.now();
+      if (!isBusy()) return;
+      try {
+        const page = await api.sessions(vigiaAgentId, 0, 200);
+        const fresh = page.sessions.find((sess) => sess.key === vigiaSessionKey);
+        if (fresh) setSessionProcessing(vigiaSessionKey, fresh.hasActiveRun);
+      } catch { /* próxima tentativa de sync reconcilia */ }
+    };
     const waitForIdle = async (maxMs: number): Promise<boolean> => {
       const until = Date.now() + maxMs;
       while (Date.now() < until) {
         if (cancelled || !isBusy()) return true;
         await sleep(500);
+        void syncBusyTruth();
       }
       return !isBusy();
     };
@@ -1718,6 +1734,7 @@ function ConsoleApp() {
             if (Date.now() - lastPollAt < 1_100) continue;
             lastPollAt = Date.now();
             if (!(await renewLease())) { abandoned = true; break; }
+            await syncBusyTruth();
             try {
               const history = await api.history(vigiaSessionKey, vigiaAgentId);
               list = history.messages;
