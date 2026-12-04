@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
+import { API_BASE_URL, getStoredToken } from "./auth";
 
 const STORAGE_KEY = "***";
 export type SpeechPhase = "preparing" | "playing";
@@ -104,15 +105,41 @@ function popSentence(buffer: string, minLen: number): string | null {
     if (head.length >= minLen || isParagraph) return head;
     // Sentença curta: espera o próximo fronteira (ou o teto abaixo).
   }
-  // Sem fronteira ainda: se o buffer já ficou grande o bastante, fala em bruto
-  // (a limpeza local ainda remove código/tabelas se houver).
-  if (buffer.trim().length >= 480) return buffer.trim();
+  // Sem fronteira ainda: aguarda o próximo ponto/parágrafo (decisão do
+  // Alexandre, 2026-12-04: nunca falar em bruto no meio da frase). O resto sem
+  // fronteira é falado apenas no flushStream (fim da resposta).
   return null;
 }
 
 const STREAM_MIN_SENTENCE = 24;
 const STREAM_FLUSH_MS = 3_000;
 const STREAM_MAX_BUFFER = 6_000;
+
+// Fillers pré-gravados (Alexandre, 2026-12-04): WAVs estáticos com a voz do
+// Kauã servidos em /fillers/ (BFF e Pages). Tocam quando a resposta demora a
+// chegar (ou trava no meio do stream) — zero latência de geração, e nunca
+// sobrepõem a leitura real (o tick verifica áudio principal/sentença pronta).
+const FILLER_FILES = ["espera.wav", "ja-te-respondo.wav", "deixa-eu-ver.wav", "um-instante.wav", "pensando.wav", "ja-ta-saindo.wav"];
+const FILLER_FIRST_MS = 3_500;   // 1º filler: silêncio após enviar a mensagem
+const FILLER_REPEAT_MS = 25_000; // seguintes: silêncio contínuo (ex.: tool call longa)
+const FILLER_TICK_MS = 1_000;
+
+// API_BASE_URL termina em /api (rotas do BFF) — os fillers são estáticos na raiz.
+const FILLER_BASE_URL = API_BASE_URL.replace(/\/api$/, "");
+let fillerBlobCache: (string | null)[] | null = null;
+let fillerPrefetch: Promise<void> | null = null;
+function prefetchFillers(): void {
+  if (fillerBlobCache || fillerPrefetch) return;
+  fillerPrefetch = (async () => {
+    const results = await Promise.all(FILLER_FILES.map(async (file) => {
+      try {
+        const response = await fetch(`${FILLER_BASE_URL}/fillers/${file}`, { cache: "force-cache" });
+        return response.ok ? URL.createObjectURL(await response.blob()) : null;
+      } catch { return null; }
+    }));
+    fillerBlobCache = results;
+  })();
+}
 
 export function useTextToSpeech() {
   const [enabled, setEnabled] = useState(loadEnabled);
@@ -141,6 +168,19 @@ export function useTextToSpeech() {
   const streamEndedRef = useRef(false);
   // Resolve pendente do playAndWait (stop() usa para destravar o loop).
   const playResolveRef = useRef<(() => void) | null>(null);
+  // Fillers: armados no envio da mensagem (armFiller); um tick de 1s decide se
+  // toca (silêncio > limiar, sem voz principal, sem sentença pronta no buffer).
+  const fillerArmedRef = useRef(false);
+  const fillerTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const fillerAudioRef = useRef<HTMLAudioElement | null>(null);
+  const fillerIdleSinceRef = useRef(0);
+  const fillerLastIndexRef = useRef(-1);
+  const fillerCountRef = useRef(0);
+  // Filler dinâmico (2º fluxo): áudio contextual gerado sob demanda pelo BFF
+  // (/api/filler) em paralelo à espera — entra no 1º slot disponível; os
+  // pré-gravados seguem como fallback imediato e para os slots seguintes.
+  const fillerDynamicRef = useRef<string | null>(null);
+  const fillerDynamicUsedRef = useRef(false);
 
   useEffect(() => {
     setSupported(typeof window !== "undefined" && typeof Audio !== "undefined");
@@ -167,6 +207,9 @@ export function useTextToSpeech() {
     streamPendingRef.current = "";
     streamInFenceRef.current = false;
     streamEndedRef.current = false;
+    fillerArmedRef.current = false;
+    if (fillerTimerRef.current) { clearInterval(fillerTimerRef.current); fillerTimerRef.current = null; }
+    if (fillerAudioRef.current) { fillerAudioRef.current.pause(); fillerAudioRef.current = null; }
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current = null;
@@ -235,6 +278,7 @@ export function useTextToSpeech() {
           audioRef.current = audio;
           setSpeaking(true);
           await playAndWait(audio);
+          fillerIdleSinceRef.current = Date.now();
         } catch (err) {
           console.error(err);
         }
@@ -256,6 +300,73 @@ export function useTextToSpeech() {
       }
     }
   }, [playAndWait]);
+
+  // Arma os fillers (chamado pelo App.tsx no envio da mensagem). Tick de 1s:
+  // toca um WAV aleatório (sem repetir o último) quando o silêncio passa do
+  // limiar — 3,5s para o primeiro, 25s para os seguintes. Nunca toca com a
+  // voz principal no ar ou com sentença pronta para falar.
+  const armFiller = useCallback((context?: string) => {
+    if (!enabledRef.current) return;
+    prefetchFillers();
+    fillerArmedRef.current = true;
+    fillerCountRef.current = 0;
+    fillerIdleSinceRef.current = Date.now();
+    if (fillerDynamicRef.current) { URL.revokeObjectURL(fillerDynamicRef.current); fillerDynamicRef.current = null; }
+    fillerDynamicUsedRef.current = false;
+    const trimmedContext = (context ?? "").trim().slice(0, 300);
+    if (trimmedContext) {
+      const token = getStoredToken();
+      void (async () => {
+        try {
+          const response = await fetch(`${API_BASE_URL}/filler`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+            body: JSON.stringify({ context: trimmedContext }),
+          });
+          if (!response.ok || !fillerArmedRef.current) return;
+          fillerDynamicRef.current = URL.createObjectURL(await response.blob());
+        } catch { /* melhor-esforço: pré-gravados cobrem a lacuna */ }
+      })();
+    }
+    if (fillerTimerRef.current) clearInterval(fillerTimerRef.current);
+    fillerTimerRef.current = setInterval(() => {
+      if (!fillerArmedRef.current || streamEndedRef.current) {
+        if (fillerTimerRef.current) { clearInterval(fillerTimerRef.current); fillerTimerRef.current = null; }
+        fillerArmedRef.current = false;
+        return;
+      }
+      const main = audioRef.current;
+      if (main && !main.paused) return;
+      const current = fillerAudioRef.current;
+      if (current && !current.paused) return;
+      if (streamPendingRef.current && popSentence(streamPendingRef.current, STREAM_MIN_SENTENCE) !== null) return;
+      const idleFor = Date.now() - fillerIdleSinceRef.current;
+      if (idleFor < (fillerCountRef.current === 0 ? FILLER_FIRST_MS : FILLER_REPEAT_MS)) return;
+      const dynamic = fillerDynamicRef.current;
+      if (dynamic && !fillerDynamicUsedRef.current) {
+        fillerDynamicUsedRef.current = true;
+        fillerCountRef.current += 1;
+        fillerIdleSinceRef.current = Date.now();
+        const dynamicAudio = new Audio(dynamic);
+        fillerAudioRef.current = dynamicAudio;
+        dynamicAudio.play().catch(() => { /* autoplay bloqueado pelo navegador: ignora */ });
+        return;
+      }
+      const cache = fillerBlobCache;
+      if (!cache) return;
+      const ready = cache.flatMap((url, index) => (url ? [{ url, index }] : []));
+      if (ready.length === 0) return;
+      const fresh = ready.filter((item) => item.index !== fillerLastIndexRef.current);
+      const choices = fresh.length > 0 ? fresh : ready;
+      const pick = choices[Math.floor(Math.random() * choices.length)];
+      fillerLastIndexRef.current = pick.index;
+      fillerCountRef.current += 1;
+      fillerIdleSinceRef.current = Date.now();
+      const audio = new Audio(pick.url);
+      fillerAudioRef.current = audio;
+      audio.play().catch(() => { /* autoplay bloqueado pelo navegador: ignora */ });
+    }, FILLER_TICK_MS);
+  }, []);
 
   // Stream do chat: appende texto novo (pular conteúdo de cerca de código) e
   // dispara o loop assim que houver uma sentença falável (ou via timer, se o
@@ -287,6 +398,7 @@ export function useTextToSpeech() {
     const hasSentence = popSentence(streamPendingRef.current, STREAM_MIN_SENTENCE) !== null;
     if (hasSentence) {
       if (streamFlushTimerRef.current) { clearTimeout(streamFlushTimerRef.current); streamFlushTimerRef.current = null; }
+      if (fillerAudioRef.current) { fillerAudioRef.current.pause(); fillerAudioRef.current = null; }
       void streamLoop(requestId);
     } else if (!streamFlushTimerRef.current) {
       streamFlushTimerRef.current = setTimeout(() => {
@@ -301,6 +413,9 @@ export function useTextToSpeech() {
   const flushStream = useCallback(() => {
     if (!enabledRef.current) return;
     streamEndedRef.current = true;
+    fillerArmedRef.current = false;
+    if (fillerTimerRef.current) { clearInterval(fillerTimerRef.current); fillerTimerRef.current = null; }
+    if (fillerAudioRef.current) { fillerAudioRef.current.pause(); fillerAudioRef.current = null; }
     if (streamFlushTimerRef.current) { clearTimeout(streamFlushTimerRef.current); streamFlushTimerRef.current = null; }
     if (!streamPendingRef.current.trim() && !streamLoopRunningRef.current) {
       setSpeaking(false);
@@ -315,6 +430,9 @@ export function useTextToSpeech() {
     streamPendingRef.current = "";
     streamInFenceRef.current = false;
     streamEndedRef.current = false;
+    fillerArmedRef.current = false;
+    if (fillerTimerRef.current) { clearInterval(fillerTimerRef.current); fillerTimerRef.current = null; }
+    if (fillerAudioRef.current) { fillerAudioRef.current.pause(); fillerAudioRef.current = null; }
   }, []);
 
   // Fala automática de uma vez (texto já completo — ex.: legado/fallback).
@@ -395,7 +513,7 @@ export function useTextToSpeech() {
 
   return {
     enabled, speaking, supported, activity,
-    speak, appendStream, flushStream, resetStream,
+    speak, appendStream, flushStream, resetStream, armFiller,
     speakMessage, stop, toggle,
   };
 }
