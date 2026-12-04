@@ -4,6 +4,8 @@
 // (tools/console-shot/), que usa o portal XDG e escuta em 127.0.0.1. O BFF
 // busca o PNG do helper, reduz para baixa resolução com `sharp` e devolve
 // base64 para o front anexar à conversa.
+// O mesmo helper também serve frames da webcam (rota /cam, ffmpeg/v4l2) —
+// o modo vigia "webcam" usa captureWebcam(), idêntico em fluxo.
 import sharp from "sharp";
 
 export type ScreenshotResult = { name: string; base64: string };
@@ -14,7 +16,9 @@ export type ScreenshotResult = { name: string; base64: string };
 const MAX_SIDE = 1280;
 const JPEG_QUALITY = 75;
 
-export async function captureScreenshot(): Promise<ScreenshotResult> {
+// Miolo comum de /api/screenshot e /api/webcam: busca o frame do helper
+// console-shot (rota `path`) e devolve JPEG em baixa resolução com base64.
+async function captureFromHelper(path: string, prefix: string, emptyError: string): Promise<ScreenshotResult> {
   const shotUrl = process.env.CONSOLE_SHOT_URL || "http://127.0.0.1:6285";
   const shotToken = process.env.CONSOLE_SHOT_TOKEN || "";
   if (!shotToken) {
@@ -22,7 +26,7 @@ export async function captureScreenshot(): Promise<ScreenshotResult> {
   }
   let upstream: Response;
   try {
-    upstream = await fetch(`${shotUrl}/shot`, {
+    upstream = await fetch(`${shotUrl}${path}`, {
       headers: { Authorization: `Bearer ${shotToken}` },
       signal: AbortSignal.timeout(25_000),
     });
@@ -34,7 +38,7 @@ export async function captureScreenshot(): Promise<ScreenshotResult> {
     throw Object.assign(new Error(`Serviço de captura respondeu HTTP ${upstream.status}${detail ? `: ${detail}` : ""}`), { code: "SHOT_ERROR" });
   }
   const raw = Buffer.from(await upstream.arrayBuffer());
-  if (raw.length < 1024) throw Object.assign(new Error("A captura da tela veio vazia."), { code: "SCREENSHOT_EMPTY" });
+  if (raw.length < 1024) throw Object.assign(new Error(emptyError), { code: "SCREENSHOT_EMPTY" });
 
   // Baixa resolução: limita o maior lado e comprime em JPEG — o anexo fica
   // leve para o chat e o modelo de visão enxerga sem esforço.
@@ -52,5 +56,14 @@ export async function captureScreenshot(): Promise<ScreenshotResult> {
     .toBuffer();
 
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
-  return { name: `print-tela-${stamp}.jpg`, base64: jpeg.toString("base64") };
+  return { name: `${prefix}-${stamp}.jpg`, base64: jpeg.toString("base64") };
+}
+
+export async function captureScreenshot(): Promise<ScreenshotResult> {
+  return captureFromHelper("/shot", "print-tela", "A captura da tela veio vazia.");
+}
+
+// Frame da webcam do host (/dev/video0) — mesmo fluxo da tela, rota /cam.
+export async function captureWebcam(): Promise<ScreenshotResult> {
+  return captureFromHelper("/cam", "webcam", "A captura da webcam veio vazia.");
 }

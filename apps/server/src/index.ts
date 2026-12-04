@@ -35,7 +35,7 @@ import { ensureProjectsLink } from "./workspace-project-link.js";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { completionsUrl, createVoiceQueue, createVoiceWarmer, isPhononModel, pickSummaryModel, summaryCandidates, type LocalModelInfo } from "./voice.js";
 import { createLocalModelManager } from "./local-model.js";
-import { captureScreenshot } from "./screenshot.js";
+import { captureScreenshot, captureWebcam } from "./screenshot.js";
 import { registerLmstudioProxy } from "./lmstudio-proxy.js";
 
 const port = Number.parseInt(process.env.PORT ?? "47831", 10);
@@ -697,6 +697,19 @@ app.post("/api/screenshot", async (_request, reply) => {
     const code = error instanceof Error && "code" in error ? String((error as { code?: string }).code) : "SCREENSHOT_FAILED";
     app.log.error({ err: error }, "Falha ao capturar a tela");
     return reply.code(500).send({ error: { code, message: error instanceof Error ? error.message : "Falha ao capturar a tela." } });
+  }
+});
+
+// Frame da webcam do host para o modo vigia "webcam": mesmo fluxo do
+// /api/screenshot, mas o helper devolve o frame do /dev/video0 (rota /cam).
+app.post("/api/webcam", async (_request, reply) => {
+  try {
+    const shot = await captureWebcam();
+    return reply.send(shot);
+  } catch (error: unknown) {
+    const code = error instanceof Error && "code" in error ? String((error as { code?: string }).code) : "WEBCAM_FAILED";
+    app.log.error({ err: error }, "Falha ao capturar a webcam");
+    return reply.code(500).send({ error: { code, message: error instanceof Error ? error.message : "Falha ao capturar a webcam." } });
   }
 });
 

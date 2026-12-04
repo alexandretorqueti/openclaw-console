@@ -11,8 +11,12 @@ Rodar como serviço de usuário do systemd (openclaw-console-shot.service).
 Variáveis:
   CONSOLE_SHOT_TOKEN  obrigatória — token Bearer aceito
   CONSOLE_SHOT_PORT   opcional (default 6285, escuta só em 127.0.0.1)
+  CONSOLE_SHOT_CAM_DEVICE  opcional (default /dev/video0) — webcam p/ /cam
+  CONSOLE_SHOT_CAM_SIZE    opcional (default 1280x720) — resolução do frame
 """
 import os
+import subprocess
+import tempfile
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,6 +32,8 @@ except ImportError as e:  # pragma: no cover
 
 TOKEN = os.environ.get("CONSOLE_SHOT_TOKEN", "")
 PORT = int(os.environ.get("CONSOLE_SHOT_PORT", "6285"))
+CAM_DEVICE = os.environ.get("CONSOLE_SHOT_CAM_DEVICE", "/dev/video0")
+CAM_SIZE = os.environ.get("CONSOLE_SHOT_CAM_SIZE", "1280x720")
 TIMEOUT_MS = 20_000
 capture_lock = threading.Lock()
 
@@ -90,6 +96,34 @@ def portal_screenshot() -> bytes:
     return data
 
 
+def webcam_capture() -> bytes:
+    """Captura 1 frame da webcam via ffmpeg/v4l2 e devolve bytes JPEG."""
+    with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
+        out = tmp.name
+    try:
+        subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error",
+             "-f", "v4l2", "-video_size", CAM_SIZE, "-i", CAM_DEVICE,
+             "-frames:v", "1", "-y", out],
+            timeout=15, check=True, capture_output=True,
+        )
+        with open(out, "rb") as fh:
+            data = fh.read()
+        if len(data) < 1024:
+            raise RuntimeError("frame da webcam veio vazio")
+        return data
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError("timeout capturando a webcam (dispositivo ocupado?)") from e
+    except subprocess.CalledProcessError as e:
+        detail = (e.stderr or b"").decode("utf-8", "replace").strip()[:300]
+        raise RuntimeError(f"ffmpeg falhou na webcam: {detail}") from e
+    finally:
+        try:
+            os.unlink(out)
+        except OSError:
+            pass
+
+
 class Handler(BaseHTTPRequestHandler):
     def _send(self, status: int, body: bytes, ctype: str) -> None:
         self.send_response(status)
@@ -102,6 +136,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         if self.path == "/healthz":
             self._send(200, b'{"ok":true}', "application/json")
+            return
+        if self.path == "/cam":
+            if not TOKEN or self.headers.get("Authorization") != f"Bearer {TOKEN}":
+                self._send(401, b"unauthorized", "text/plain")
+                return
+            try:
+                with capture_lock:
+                    jpeg = webcam_capture()
+            except Exception as e:  # noqa: BLE001
+                self._send(502, str(e).encode("utf-8"), "text/plain")
+                return
+            self._send(200, jpeg, "image/jpeg")
             return
         if self.path != "/shot":
             self._send(404, b"not found", "text/plain")

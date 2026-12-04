@@ -534,7 +534,8 @@ function speechRecognitionSupported(): boolean {
 // Persona do modo vigia: um assistente esperto por trás do ombro — generalista,
 // entende o que o usuário faz (qualquer atividade), comenta no momento oportuno,
 // sugere e aponta problemas; não é narrador de tela nem focado em programação.
-const VIGIL_BRIEF = "O print ANEXADO é a tela atual do usuário. Você é um assistente esperto observando por cima do ombro dele — não um narrador de tela, nem só de código: ele pode estar programando, escrevendo, pesquisando, numa planilha, e-mail, negociação, videochamada, qualquer coisa. Regras: (1) responda SEMPRE em português do Brasil; (2) seja RESUMIDO — no máximo ~4 linhas; (3) entenda a INTENÇÃO do que ele faz agora e comente como quem entende do assunto: riscos, erros, atalhos, próximo passo; (4) fale quando tiver algo ÚTIL a dizer — sem novidade relevante, responda exatamente NO_REPLY e nada mais (o console traduz isso em silêncio); (5) concentre-se no ponto de atenção (campo sendo preenchido, documento editado, gráfico se mexendo — num gráfico, diga se subiu/caiu e comente) e trate o resto como cenário; (6) compare com os ciclos anteriores da memória e aponte o que mudou; (7) quando algo pedir informação externa (erro, lib, cotação, notícia, conceito), PODE PESQUISAR na web e trazer a descoberta; (8) cumpra os avisos que o usuário pediu — avise só quando o evento aparecer de fato no print.";
+const VIGIL_BRIEF = "O print ANEXADO é a tela atual do usuário. Você é um assistente esperto observando por cima do ombro dele — não um narrador de tela, nem só de código: ele pode estar programando, escrevendo, pesquisando, numa planilha, e-mail, negociação, videochamada, qualquer coisa. Regras: (1) responda SEMPRE em português do Brasil; (2) seja RESUMIDO — no máximo ~4 linhas; (3) entenda a INTENÇÃO do que ele faz agora e comente como quem entende do assunto: riscos, erros, atalhos, próximo passo; (4) fale quando tiver algo ÚTIL a dizer — sem novidade relevante, responda exatamente NO_REPLY e nada mais (o console traduz isso em silêncio); (5) concentre-se no ponto de atenção (campo sendo preenchido, documento editado, gráfico se mexendo — num gráfico, diga se subiu/caiu e comente) e trate o resto como cenário; (6) compare com os ciclos anteriores da memória e aponte o que mudou; (7) quando algo pedir informação externa (erro, lib, cotação, notícia, conceito), PODE PESQUISAR na web e trazer a descoberta; (8) cumpra os avisos que o usuário pediu — avise só quando o evento aparecer de fato no print."
+const VIGIL_BRIEF_WEBCAM = "A imagem ANEXA é um frame atual da WEBCAM no ambiente do usuário (pode mostrar o próprio usuário, a mesa, o cômodo). Você é um assistente esperto presente no ambiente — discreto e útil, não um narrador. Regras: (1) responda SEMPRE em português do Brasil; (2) seja RESUMIDO — no máximo ~4 linhas; (3) comente apenas o que for ÚTIL ou relevante (algo acontecendo, mudança visível, situação que mereça atenção) — sem novidade relevante, responda exatamente NO_REPLY e nada mais; (4) respeite a privacidade: não descreva aparência do usuário nem detalhes do ambiente sem utilidade real; (5) compare com os ciclos anteriores da memória e aponte o que mudou; (6) quando algo pedir informação externa, PODE PESQUISAR na web; (7) cumpra os avisos que o usuário pediu — avise só quando o evento aparecer de fato no frame.";
 
 // Convenção de silêncio do OpenClaw: resposta exatamente "NO_REPLY" significa
 // "nada a dizer" — o console esconde a bolha, não fala, não notifica.
@@ -625,6 +626,18 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     if (!response.ok || !data?.base64) throw new Error(errText || `Falha ao capturar a tela (HTTP ${response.status}).`);
     return { name: data.name || `print-tela-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.jpg`, base64: data.base64 };
   }, []);
+  // Frame da webcam do host (rota /api/webcam → helper /cam) — mesmo contrato do
+  // fetchScreenshot; o nome fallback e a mensagem de erro distinguem a origem.
+  const fetchWebcam = useCallback(async (): Promise<{ name: string; base64: string }> => {
+    const response = await fetch(`${API_BASE_URL}/webcam`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${getStoredToken() ?? ""}` },
+    });
+    const data = (await response.json().catch(() => null)) as { name?: string; base64?: string; error?: string | { code?: string; message?: string } } | null;
+    const errText = typeof data?.error === "string" ? data.error : data?.error?.message;
+    if (!response.ok || !data?.base64) throw new Error(errText || `Falha ao capturar a webcam (HTTP ${response.status}).`);
+    return { name: data.name || `webcam-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.jpg`, base64: data.base64 };
+  }, []);
   const captureScreen = useCallback(async () => {
     if (screenshotBusy) return;
     setScreenshotBusy(true);
@@ -647,7 +660,9 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   // contexto da sessão (sessions.reset) e repete — a IA acompanha a tela com
   // continuidade sem estourar o contexto. Desliga ao clicar de novo, ao trocar
   // de sessão (o ChatPane remonta por key) ou quando uma captura falha.
-  const [monitorOn, setMonitorOn] = useState(false);
+  const [monitorMode, setMonitorMode] = useState<"off" | "screen" | "webcam">("off");
+  // Derivado: mantém as referências existentes (botões, tooltips, loop) intactas.
+  const monitorOn = monitorMode !== "off";
   const [monitorError, setMonitorError] = useState<string | null>(null);
   useEffect(() => {
     if (!monitorError) return;
@@ -690,12 +705,14 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     image.onerror = () => resolve(null);
     image.src = `data:image/jpeg;base64,${base64}`;
   }), []);
-  const screenUnchanged = useCallback((current: Uint8Array | null): boolean => {
+  const screenUnchanged = useCallback((current: Uint8Array | null, threshold = 0.015): boolean => {
     const previous = lastShotSigRef.current;
     if (!current || !previous || current.length !== previous.length) return false;
     let sum = 0;
     for (let i = 0; i < current.length; i += 1) { const d = current[i] - previous[i]; sum += d * d; }
-    return Math.sqrt(sum / current.length) / 255 < 0.015; // <1,5% de brilho médio — cursor relógio etc. não contam
+    // threshold: tela usa 1,5% (cursor/relógio não contam); webcam usa 4,5% —
+    // ruído de sensor e variação de luz fariam toda cena parecer "mudada".
+    return Math.sqrt(sum / current.length) / 255 < threshold;
   }, []);
   // Melhor esforço: se o reset falhar, o ciclo seguinte continua (só acumula contexto).
   const resetContext = useCallback(async () => {
@@ -710,13 +727,13 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     } catch { /* rede caiu? próximo ciclo tenta de novo */ }
   }, []);
   useEffect(() => {
-    if (!monitorOn) return;
+    if (monitorMode === "off") return;
     let cancelled = false;
     const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
     const fail = (message: string) => {
       cancelled = true;
       setMonitorError(message);
-      setMonitorOn(false);
+      setMonitorMode("off");
     };
     const loop = async () => {
       // Uma vigília nova começa com memória zerada; o que já estava na conversa
@@ -729,22 +746,24 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
         while (!cancelled) {
           // Só captura com o agente ocioso — nunca interrompe uma resposta em andamento.
           while (busyRef.current) { if (cancelled) return; await sleep(500); }
-          const shot = await fetchScreenshot();
+          const shot = monitorMode === "webcam" ? await fetchWebcam() : await fetchScreenshot();
           if (cancelled) return;
           // Tela parada? Ciclo econômico: sem print anexado, sem memória no
           // prompt — a IA só confirma que nada mudou (a voz lê a linha curta).
           const signature = await screenSignature(shot.base64);
           if (cancelled) return;
-          const unchanged = signature !== null && screenUnchanged(signature);
+          const unchanged = signature !== null && screenUnchanged(signature, monitorMode === "webcam" ? 0.045 : 0.015);
           if (signature) lastShotSigRef.current = signature;
           const memory = memoryRef.current;
           const bytes = Uint8Array.from(atob(shot.base64), (c) => c.charCodeAt(0));
           const item: AttachmentItem = { id: `monitor-${Date.now()}`, name: shot.name, mimeType: "image/jpeg", kind: "image", size: bytes.byteLength, previewUrl: null, base64: shot.base64 };
+          const brief = monitorMode === "webcam" ? VIGIL_BRIEF_WEBCAM : VIGIL_BRIEF;
+          const alvo = monitorMode === "webcam" ? "frame da webcam" : "print da tela";
           const prompt = unchanged
-            ? "VIGÍLIA: a tela está IDÊNTICA ao print do ciclo anterior (sem mudança perceptível). Não analise nada — responda exatamente NO_REPLY."
+            ? `VIGÍLIA: o ${alvo} está IDÊNTICO ao do ciclo anterior (sem mudança perceptível). Não analise nada — responda exatamente NO_REPLY.`
             : memory.length > 0
-            ? `VIGÍLIA — memória do que já foi observado (ciclos anteriores, do mais antigo ao mais recente):\n${memory.slice(-30).join("\n")}\n\n${VIGIL_BRIEF}`
-            : VIGIL_BRIEF;
+            ? `VIGÍLIA — memória do que já foi observado (ciclos anteriores, do mais antigo ao mais recente):\n${memory.slice(-30).join("\n")}\n\n${brief}`
+            : brief;
           cycle += 1;
           await onSendRef.current(prompt, unchanged ? undefined : [item]);
           if (cancelled) return;
@@ -760,7 +779,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
           for (let i = list.length - 1; i >= 0; i -= 1) { const m = list[i]; if (m.role === "user" && (m.content ?? "") === prompt) { anchor = i; break; } }
           const tail = list.slice(anchor + 1);
           const answer = tail.filter((m) => m.role === "assistant" && (m.content ?? "").trim()).pop()?.content.replace(/\s+/g, " ").trim().slice(0, 400) ?? "";
-          if (unchanged) memory.push(`[ciclo ${cycle}] tela inalterada`);
+          if (unchanged) memory.push(`[ciclo ${cycle}] ${monitorMode === "webcam" ? "webcam" : "tela"} inalterada`);
           else if (answer && isSilentReply(answer)) memory.push(`[ciclo ${cycle}] (silêncio — nada a acrescentar)`);
           else if (answer) memory.push(`[ciclo ${cycle}] ${answer}`);
           for (const m of tail) {
@@ -789,7 +808,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     };
     void loop();
     return () => { cancelled = true; };
-  }, [monitorOn, fetchScreenshot, resetContext]);
+  }, [monitorMode, fetchScreenshot, fetchWebcam, resetContext]);
   const [listening, setListening] = useState(false);
   const [silenceRemainingMs, setSilenceRemainingMs] = useState<number | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
@@ -1185,9 +1204,14 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
               {screenshotBusy ? <CircularProgress size={18} thickness={5} /> : <PhotoCameraRounded fontSize="small" />}
             </IconButton>
           </Tooltip>
-          <Tooltip title={monitorError ? `Modo vigia falhou: ${monitorError}` : monitorOn ? "Modo vigia LIGADO: um assistente esperto comenta o que você faz, no momento oportuno (curto, em PT-BR, com análise e sugestões); contexto limpo a cada ciclo — clique para desligar" : "Modo vigia: acompanha a tela em loop e comenta o que você está fazendo quando há algo útil a dizer (analisa, sugere, avisa) até desligar"}>
-            <IconButton size="small" className={`monitor-button${monitorOn ? " monitor-on" : ""}`} onClick={() => setMonitorOn((value) => !value)} aria-label="Modo vigia (prints automáticos)" aria-pressed={monitorOn}>
-              {monitorOn ? <VideocamRounded fontSize="small" /> : <VideocamOffOutlined fontSize="small" />}
+          <Tooltip title={monitorError ? `Modo vigia falhou: ${monitorError}` : monitorMode === "screen" ? "Vigia de tela LIGADO: um assistente esperto comenta o que você faz, no momento oportuno (curto, em PT-BR, com análise e sugestões); contexto limpo a cada ciclo — clique para desligar" : "Vigia de tela: acompanha a tela em loop e comenta o que você está fazendo quando há algo útil a dizer (analisa, sugere, avisa) até desligar"}>
+            <IconButton size="small" className={`monitor-button${monitorMode === "screen" ? " monitor-on" : ""}`} onClick={() => setMonitorMode((m) => (m === "screen" ? "off" : "screen"))} aria-label="Modo vigia tela (prints automáticos)" aria-pressed={monitorMode === "screen"}>
+              {monitorMode === "screen" ? <VideocamRounded fontSize="small" /> : <VideocamOffOutlined fontSize="small" />}
+            </IconButton>
+          </Tooltip>
+          <Tooltip title={monitorError && monitorMode === "webcam" ? `Modo vigia falhou: ${monitorError}` : monitorMode === "webcam" ? "Vigia de webcam LIGADO: acompanha o ambiente pela webcam do servidor e comenta quando há algo útil (curto, em PT-BR); nada é gravado — clique para desligar" : "Modo vigia webcam: acompanha o ambiente pela webcam do servidor e comenta quando há algo útil (frame a frame, nada é gravado)"}>
+            <IconButton size="small" className={`monitor-button${monitorMode === "webcam" ? " monitor-on" : ""}`} onClick={() => setMonitorMode((m) => (m === "webcam" ? "off" : "webcam"))} aria-label="Modo vigia webcam" aria-pressed={monitorMode === "webcam"}>
+              {monitorMode === "webcam" ? <VideocamRounded fontSize="small" /> : <VideocamOffOutlined fontSize="small" />}
             </IconButton>
           </Tooltip>
           {micEnabled && <Tooltip title={!speechRecognitionSupported() ? "Ditado por voz não suportado neste navegador (use Chrome/Edge/Safari)" : listening ? (silenceRemainingMs !== null && silenceRemainingMs > 0 ? `Envia em ${Math.ceil(silenceRemainingMs / 1000)}s — clique para cancelar` : "Parar ditado") : "Ditar por voz (6s de silêncio envia; o mic religa após a resposta)"}><span><Box className="mic-wrap">
