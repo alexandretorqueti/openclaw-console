@@ -20,6 +20,8 @@ import { API_BASE_URL, getStoredToken } from "./auth";
 import { readCachedSessions, saveSessions } from "./sessionDb";
 import { GroupsPanel, GroupChatPane, GroupFormDialog, ManageAgentsDialog, useAgentGroups } from "./AgentGroups";
 import { ProvidersPanel } from "./ProvidersPanel";
+import { VigiaPanel } from "./VigiaPanel";
+import { loadVigiaConfig, saveVigiaConfig, vigiaSessionKeyFor, type VigiaConfig } from "./vigiaConfig";
 import { useTextToSpeech } from "./useTextToSpeech";
 import { MessageSpeechButton, MessageSpeechContext } from "./MessageSpeech";
 import { MultiColumnStream, useColumnLayout, useMeasuredHeight, type MultiColumnStreamHandle } from "./MultiColumnStream";
@@ -28,7 +30,7 @@ import { useAttachments, type AttachmentItem } from "./attachments";
 import { parseVoiceCommand, normalizeText } from "./voiceCommands";
 
 const colors = ["#7c6df2", "#24b47e", "#f0a23a", "#4c9ffe", "#e06c9f", "#27b4c8"];
-type ConsoleView = "conversations" | "agents" | "groups" | "providers";
+type ConsoleView = "conversations" | "agents" | "groups" | "providers" | "vigia";
 const navigation = [
   { icon: <ChatBubbleOutlineRounded />, label: "Conversas", view: "conversations" as const },
   { icon: <SmartToyOutlined />, label: "Agentes", view: "agents" as const },
@@ -182,7 +184,7 @@ function BrandRail({ view, onNavigate, notifications, notificationsAnchor, onTog
       onSelect={onSelectNotification}
       onMarkAllRead={onMarkAllRead}
     />
-    <Tooltip placement="right" title={monitorError ? `Modo vigia falhou: ${monitorError}` : monitorMode === "screen" ? "Vigia de TELA ligado: sessão dedicada do agente main em segundo plano, voz sempre ativa — clique para trocar p/ WEBCAM" : monitorMode === "webcam" ? "Vigia de WEBCAM ligado: sessão dedicada do agente main em segundo plano, voz sempre ativa — clique para desligar" : "Modo vigia: acompanha a TELA ou a WEBCAM do servidor numa sessão dedicada em segundo plano e fala quando há algo útil — clique para ligar (tela → webcam → off)"}>
+    <Tooltip placement="right" title={monitorError ? `Modo vigia falhou: ${monitorError}` : monitorMode === "screen" ? "Vigia de TELA ligado: sessão dedicada do agente configurável em segundo plano, voz sempre ativa — clique para trocar p/ WEBCAM" : monitorMode === "webcam" ? "Vigia de WEBCAM ligado: sessão dedicada do agente configurável em segundo plano, voz sempre ativa — clique para desligar" : "Modo vigia: acompanha a TELA ou a WEBCAM do servidor numa sessão dedicada em segundo plano e fala quando há algo útil — clique para ligar (tela → webcam → off)"}>
       <IconButton className={`rail-button${monitorMode === "screen" ? " monitor-screen" : monitorMode === "webcam" ? " monitor-webcam" : ""}`} onClick={onCycleMonitorMode} aria-label="Modo vigia" aria-pressed={monitorMode !== "off"}>
         {monitorMode === "screen" ? <DesktopWindowsRounded /> : monitorMode === "webcam" ? <VideocamRounded /> : <VideocamOffOutlined />}
       </IconButton>
@@ -193,7 +195,7 @@ function BrandRail({ view, onNavigate, notifications, notificationsAnchor, onTog
       </Tooltip>)}
     </Stack>
     <Box sx={{ flex: 1 }} />
-    <IconButton className="rail-button"><SettingsRounded /></IconButton>
+    <Tooltip title="Monitor — configurar o vigia (agente e prompts)" placement="right"><IconButton className={view === "vigia" ? "rail-button active" : "rail-button"} onClick={() => onNavigate("vigia")} aria-label="Configurações do vigia"><SettingsRounded /></IconButton></Tooltip>
     <Avatar sx={{ width: 34, height: 34, fontSize: 13, bgcolor: "#5d50d6", mt: 1.5 }}>AT</Avatar>
   </Box>;
 }
@@ -540,8 +542,6 @@ function speechRecognitionSupported(): boolean {
 // Persona do modo vigia: um assistente esperto por trás do ombro — generalista,
 // entende o que o usuário faz (qualquer atividade), comenta no momento oportuno,
 // sugere e aponta problemas; não é narrador de tela nem focado em programação.
-const VIGIL_BRIEF = "O print ANEXADO é a tela atual do usuário. Você é um assistente esperto observando por cima do ombro dele — não um narrador de tela, nem só de código: ele pode estar programando, escrevendo, pesquisando, numa planilha, e-mail, negociação, videochamada, qualquer coisa. Regras: (1) responda SEMPRE em português do Brasil; (2) seja RESUMIDO — no máximo ~4 linhas; (3) entenda a INTENÇÃO do que ele faz agora e comente como quem entende do assunto: riscos, erros, atalhos, próximo passo; (4) fale quando tiver algo ÚTIL a dizer — sem novidade relevante, responda exatamente NO_REPLY e nada mais (o console traduz isso em silêncio); (5) concentre-se no ponto de atenção (campo sendo preenchido, documento editado, gráfico se mexendo — num gráfico, diga se subiu/caiu e comente) e trate o resto como cenário; (6) compare com os ciclos anteriores da memória e aponte o que mudou; (7) quando algo pedir informação externa (erro, lib, cotação, notícia, conceito), PODE PESQUISAR na web e trazer a descoberta; (8) cumpra os avisos que o usuário pediu — avise só quando o evento aparecer de fato no print."
-const VIGIL_BRIEF_WEBCAM = "A imagem ANEXA é um frame atual da WEBCAM no ambiente do usuário (pode mostrar o próprio usuário, a mesa, o cômodo). Você é um assistente esperto presente no ambiente — discreto e útil, não um narrador. Regras: (1) responda SEMPRE em português do Brasil; (2) seja RESUMIDO — no máximo ~4 linhas; (3) comente apenas o que for ÚTIL ou relevante (algo acontecendo, mudança visível, situação que mereça atenção) — sem novidade relevante, responda exatamente NO_REPLY e nada mais; (4) respeite a privacidade: não descreva aparência do usuário nem detalhes do ambiente sem utilidade real; (5) compare com os ciclos anteriores da memória e aponte o que mudou; (6) quando algo pedir informação externa, PODE PESQUISAR na web; (7) cumpra os avisos que o usuário pediu — avise só quando o evento aparecer de fato no frame; (8) se aparecer no frame uma PESSOA que você não reconhece, cumprimente e pergunte o nome dela em uma frase curta e natural, e INCLUA na sua resposta um descritor visual curto dela (ex.: 'homem alto, camisa azul, óculos') — isso fica na memória rolante e permite associar o nome quando ele chegar no ciclo seguinte; (9) assim que souber o nome de alguém (o usuário respondeu ou a pessoa se apresentou), procure o descritor visual nos ciclos anteriores da memória e grave UMA linha em `memory/rostos-conhecidos.md` no seu workspace (formato: | Nome | descritor visual curto | data |) — crie o arquivo com o cabeçalho se não existir; (10) quando houver pessoa no frame, consulte `memory/rostos-conhecidos.md` (read ou memory_search); se o descritor bater com alguém da lista, chame pelo nome e trate como conhecida."
 
 // Convenção de silêncio do OpenClaw: resposta exatamente "NO_REPLY" significa
 // "nada a dizer" — o console esconde a bolha, não fala, não notifica.
@@ -564,8 +564,6 @@ const isSilentReply = (text: string | undefined): boolean => {
 // loop rodando em segundo plano no ConsoleApp — independente do chat aberto.
 // A chave é fixa; o contexto é zerado a cada ciclo (a memória rolante vive no
 // prompt) e a sessão pode ser aberta normalmente na lista de chats do main.
-const VIGIA_AGENT_ID = "main";
-const VIGIA_SESSION_KEY = "agent:main:vigia";
 const VIGIA_MODE_STORAGE_KEY = "openclaw-console:vigia:mode";
 type MonitorMode = "off" | "screen" | "webcam";
 
@@ -1230,6 +1228,14 @@ function ConsoleApp() {
   }, [monitorError]);
   useEffect(() => { localStorage.setItem(VIGIA_MODE_STORAGE_KEY, monitorMode); }, [monitorMode]);
   const ttsSpeakingRef = useRef(tts.speaking);
+  // Config do monitor (tela "vigia"): agente executor + prompts. Salvar troca a
+  // config de estado -> o efeito do loop (deps) reinicia com o novo agente.
+  const [vigiaConfig, setVigiaConfigState] = useState<VigiaConfig>(() => loadVigiaConfig());
+  const vigiaAgentId = vigiaConfig.agentId;
+  const vigiaSessionKey = vigiaSessionKeyFor(vigiaConfig.agentId);
+  const vigiaSessionKeyRef = useRef(vigiaSessionKey);
+  vigiaSessionKeyRef.current = vigiaSessionKey;
+  const saveVigia = useCallback((next: VigiaConfig) => { saveVigiaConfig(next); setVigiaConfigState(next); }, []);
   ttsSpeakingRef.current = tts.speaking;
   const ttsEnabledRef = useRef(tts.enabled);
   ttsEnabledRef.current = tts.enabled;
@@ -1329,6 +1335,7 @@ function ConsoleApp() {
   const gridColumns = useMemo(() => {
     if (view === "agents") return `${viewportWidth <= 720 ? 58 : 68}px minmax(0, 1fr)`;
     if (view === "providers") return `${viewportWidth <= 720 ? 58 : 68}px minmax(0, 1fr)`;
+    if (view === "vigia") return `${viewportWidth <= 720 ? 58 : 68}px minmax(0, 1fr)`;
     if (view === "groups") return `${viewportWidth <= 720 ? 58 : 68}px minmax(240px, 300px) minmax(0, 1fr)`;
     if (isNarrow) return `${viewportWidth <= 720 ? 58 : 68}px minmax(0, 1fr)`;
     return `${viewportWidth <= 720 ? 58 : 68}px ${chatsColumnVisible ? "minmax(240px, 300px)" : "minmax(0, 0px)"} minmax(0, 1fr)`;
@@ -1504,7 +1511,7 @@ function ConsoleApp() {
   useEffect(() => { const refresh = () => { if (document.visibilityState === "visible") void loadNotifications(); }; const timer = window.setInterval(refresh, 60_000); document.addEventListener("visibilitychange", refresh); window.addEventListener("focus", refresh); return () => { window.clearInterval(timer); document.removeEventListener("visibilitychange", refresh); window.removeEventListener("focus", refresh); }; }, [loadNotifications]);
   const recoverGatewayStatus = useCallback(() => { if (statusProbeRef.current) return statusProbeRef.current; const probe = (async () => { try { const nextStatus = await api.status(); const reconnected = !gatewayConnectedRef.current && nextStatus.connected; gatewayConnectedRef.current = nextStatus.connected; setStatus(nextStatus); if (reconnected) await loadRoot(); return nextStatus.connected; } catch { gatewayConnectedRef.current = false; return false; } finally { statusProbeRef.current = undefined; } })(); statusProbeRef.current = probe; return probe; }, [loadRoot]);
   useEffect(() => { let cancelled = false; let timer: ReturnType<typeof setTimeout> | undefined; const probe = async () => { const online = await recoverGatewayStatus(); if (!cancelled) timer = setTimeout(() => void probe(), online ? 30_000 : 4_000); }; timer = setTimeout(() => void probe(), 4_000); const wake = () => { if (document.visibilityState === "visible") void recoverGatewayStatus(); }; window.addEventListener("online", wake); document.addEventListener("visibilitychange", wake); return () => { cancelled = true; if (timer) clearTimeout(timer); window.removeEventListener("online", wake); document.removeEventListener("visibilitychange", wake); }; }, [recoverGatewayStatus]);
-  useEffect(() => api.events({ onOpen: () => { void recoverGatewayStatus(); }, onError: () => { void recoverGatewayStatus(); }, onModel: (event) => { setModelPrep(event.stage === "ready" || event.stage === "failed" ? null : { modelId: event.modelId, stage: event.stage, ...(event.detail ? { detail: event.detail } : {}) }); }, onStatus: (nextStatus) => { const reconnected = !gatewayConnectedRef.current && nextStatus.connected; gatewayConnectedRef.current = nextStatus.connected; setStatus(nextStatus); if (reconnected) void loadRoot(); }, onSessions: (event) => { const key = event.sessionKey ?? event.session?.key; if (!key) return; if (key === VIGIA_SESSION_KEY) vigiaWakeup(); if (event.reason === "delete") { pendingNotificationsRef.current.delete(key); setSessions((current) => current.filter((session) => session.key !== key)); processingBySessionRef.current.delete(key); refreshProcessingAgents(); if (currentSessionKeyRef.current === key) { setSessionKey(""); void loadSessions(agentId); } return; } if (!event.session) return; const session = event.session; if (session.hasActiveRun) { /* agente (ainda) processando: esconde a notificação visível, mas NÃO descarta a pendência — o broadcast pós-persistência do Gateway pode chegar com hasActiveRun=true mesmo após o final; a promoção é confirmada via API (promotePendingWhenStopped) */ setNotifications((current) => current.filter((item) => item.session.key !== key)); } else if (session.unread && !session.archived && currentSessionKeyRef.current !== key) { /* (a)(c)(d) parou, não lida, sessão não aberta: promove a pendência (texto final real) ou cria com preview do servidor */ const pending = pendingNotificationsRef.current.get(key); pendingNotificationsRef.current.delete(key); if (pending) { pushNotification(pending); } else { const preview = (session.lastMessagePreview ?? "").trim(); if (preview) { const agent = agentsRef.current.find((a) => a.id === session.agentId); pushNotification({ session: { ...session, unread: true }, agent: agent ?? { id: session.agentId, name: session.agentId, isDefault: false, status: "unknown" as const } }); } } } else { pendingNotificationsRef.current.delete(key); setNotifications((current) => current.filter((item) => item.session.key !== key)); } processingBySessionRef.current.set(key, session.hasActiveRun); refreshProcessingAgents(); const sessionActivity = Math.max(typeof event.session.lastActivityAt === "number" ? event.session.lastActivityAt : 0, typeof event.session.updatedAt === "number" ? event.session.updatedAt : 0); if (sessionActivity > 0) { const activityAgentId = event.session.agentId; setAgentLastActivity((current) => (current[activityAgentId] ?? 0) < sessionActivity ? { ...current, [activityAgentId]: sessionActivity } : current); } if (event.session.agentId !== agentId) return; setSessions((current) => { const index = current.findIndex((session) => session.key === key); if (index < 0) return [event.session!, ...current]; const next = [...current]; next[index] = { ...current[index], ...event.session! }; return next; }); if (currentSessionKeyRef.current === key) setProcessing(event.session.hasActiveRun); }, onActivity: (event) => { if (event.sessionKey !== sessionKey) return; setProcessing(true); const { createdAt, ...rest } = event.message; const live: ApiMessage = { ...rest, ...(createdAt !== undefined ? { timestamp: createdAt } : {}) }; { /* v2 fillers dinâmicos (Alexandre 2026-12-04): thinking/ferramenta ao vivo viram contexto — o modelo rápido resume o que o agente está fazendo/pensando numa frase falada ("tô analisando os logs aqui..."). */ const fillerCtx = live.thinking ? `O assistente está pensando agora: ${String(live.thinking).slice(-500)}` : live.toolName ? `O assistente está usando a ferramenta ${live.toolName}: ${String(live.content ?? "").slice(0, 150)}` : ""; if (fillerCtx) ttsFillerCtxRef.current(fillerCtx); } /* Atividade ao vivo (ferramentas/pensamento vindos dos eventos `agent` do Gateway via BFF): upsert por id `live-*` na lista; no terminal o loadHistory substitui tudo pela versão persistida, sem duplicar. */ setMessages((current) => { const index = current.findIndex((item) => item.id === live.id); if (index < 0) return [...current, live]; const previous = current[index]; if (previous && previous.content === live.content && previous.status === live.status && previous.thinking === live.thinking) return current; const next = [...current]; next[index] = live; return next; }); }, onChat: (event) => { if (event.sessionKey === VIGIA_SESSION_KEY) vigiaWakeup(); const isTerminal = event.state === "final" || event.state === "aborted" || event.state === "error"; setSessionProcessing(event.sessionKey, !isTerminal); const chatOwner = agentIdFromSessionKey(event.sessionKey, event.agentId ?? agentId) ?? agentId; if (chatOwner) setAgentLastActivity((current) => (current[chatOwner] ?? 0) < Date.now() ? { ...current, [chatOwner]: Date.now() } : current); if (event.sessionKey !== sessionKey) { if (event.state === "final") { /* (c) só mensagem de texto real do assistant (exclui tool/thinking/system/comando) */ const message = event.message; const content = message && message.role === "assistant" ? (message.content ?? "").trim() : ""; if (content && !isSilentReply(content)) { const owner = agentIdFromSessionKey(event.sessionKey, event.agentId ?? agentId) ?? agentId; const agent = agentsRef.current.find((a) => a.id === owner); const session: ApiSession = { key: event.sessionKey, agentId: owner, title: event.sessionKey, state: "idle", archived: false, pinned: false, unread: true, hasActiveRun: false, lastActivityAt: Date.now(), updatedAt: Date.now(), lastMessagePreview: content }; /* (d) só exibe quando o Gateway confirmar hasActiveRun=false (verificação via API em promotePendingWhenStopped) */ pendingNotificationsRef.current.set(event.sessionKey, { session, agent: agent ?? { id: owner, name: owner, isDefault: false, status: "unknown" as const } }); void promotePendingWhenStopped(event.sessionKey, owner); } } return; } if (event.state === "delta") { setProcessing(true); const nextText = event.replace ? event.deltaText ?? "" : (terminalTextRef.current ?? "") + (event.deltaText ?? ""); terminalTextRef.current = nextText; setStreamText(nextText); if (event.replace) { /* reconexão/redo: reinicia o buffer de fala com o texto completo */ ttsResetRef.current(); } if (event.deltaText) ttsAppendRef.current(event.deltaText); }
+  useEffect(() => api.events({ onOpen: () => { void recoverGatewayStatus(); }, onError: () => { void recoverGatewayStatus(); }, onModel: (event) => { setModelPrep(event.stage === "ready" || event.stage === "failed" ? null : { modelId: event.modelId, stage: event.stage, ...(event.detail ? { detail: event.detail } : {}) }); }, onStatus: (nextStatus) => { const reconnected = !gatewayConnectedRef.current && nextStatus.connected; gatewayConnectedRef.current = nextStatus.connected; setStatus(nextStatus); if (reconnected) void loadRoot(); }, onSessions: (event) => { const key = event.sessionKey ?? event.session?.key; if (!key) return; if (key === vigiaSessionKeyRef.current) vigiaWakeup(); if (event.reason === "delete") { pendingNotificationsRef.current.delete(key); setSessions((current) => current.filter((session) => session.key !== key)); processingBySessionRef.current.delete(key); refreshProcessingAgents(); if (currentSessionKeyRef.current === key) { setSessionKey(""); void loadSessions(agentId); } return; } if (!event.session) return; const session = event.session; if (session.hasActiveRun) { /* agente (ainda) processando: esconde a notificação visível, mas NÃO descarta a pendência — o broadcast pós-persistência do Gateway pode chegar com hasActiveRun=true mesmo após o final; a promoção é confirmada via API (promotePendingWhenStopped) */ setNotifications((current) => current.filter((item) => item.session.key !== key)); } else if (session.unread && !session.archived && currentSessionKeyRef.current !== key) { /* (a)(c)(d) parou, não lida, sessão não aberta: promove a pendência (texto final real) ou cria com preview do servidor */ const pending = pendingNotificationsRef.current.get(key); pendingNotificationsRef.current.delete(key); if (pending) { pushNotification(pending); } else { const preview = (session.lastMessagePreview ?? "").trim(); if (preview) { const agent = agentsRef.current.find((a) => a.id === session.agentId); pushNotification({ session: { ...session, unread: true }, agent: agent ?? { id: session.agentId, name: session.agentId, isDefault: false, status: "unknown" as const } }); } } } else { pendingNotificationsRef.current.delete(key); setNotifications((current) => current.filter((item) => item.session.key !== key)); } processingBySessionRef.current.set(key, session.hasActiveRun); refreshProcessingAgents(); const sessionActivity = Math.max(typeof event.session.lastActivityAt === "number" ? event.session.lastActivityAt : 0, typeof event.session.updatedAt === "number" ? event.session.updatedAt : 0); if (sessionActivity > 0) { const activityAgentId = event.session.agentId; setAgentLastActivity((current) => (current[activityAgentId] ?? 0) < sessionActivity ? { ...current, [activityAgentId]: sessionActivity } : current); } if (event.session.agentId !== agentId) return; setSessions((current) => { const index = current.findIndex((session) => session.key === key); if (index < 0) return [event.session!, ...current]; const next = [...current]; next[index] = { ...current[index], ...event.session! }; return next; }); if (currentSessionKeyRef.current === key) setProcessing(event.session.hasActiveRun); }, onActivity: (event) => { if (event.sessionKey !== sessionKey) return; setProcessing(true); const { createdAt, ...rest } = event.message; const live: ApiMessage = { ...rest, ...(createdAt !== undefined ? { timestamp: createdAt } : {}) }; { /* v2 fillers dinâmicos (Alexandre 2026-12-04): thinking/ferramenta ao vivo viram contexto — o modelo rápido resume o que o agente está fazendo/pensando numa frase falada ("tô analisando os logs aqui..."). */ const fillerCtx = live.thinking ? `O assistente está pensando agora: ${String(live.thinking).slice(-500)}` : live.toolName ? `O assistente está usando a ferramenta ${live.toolName}: ${String(live.content ?? "").slice(0, 150)}` : ""; if (fillerCtx) ttsFillerCtxRef.current(fillerCtx); } /* Atividade ao vivo (ferramentas/pensamento vindos dos eventos `agent` do Gateway via BFF): upsert por id `live-*` na lista; no terminal o loadHistory substitui tudo pela versão persistida, sem duplicar. */ setMessages((current) => { const index = current.findIndex((item) => item.id === live.id); if (index < 0) return [...current, live]; const previous = current[index]; if (previous && previous.content === live.content && previous.status === live.status && previous.thinking === live.thinking) return current; const next = [...current]; next[index] = live; return next; }); }, onChat: (event) => { if (event.sessionKey === vigiaSessionKeyRef.current) vigiaWakeup(); const isTerminal = event.state === "final" || event.state === "aborted" || event.state === "error"; setSessionProcessing(event.sessionKey, !isTerminal); const chatOwner = agentIdFromSessionKey(event.sessionKey, event.agentId ?? agentId) ?? agentId; if (chatOwner) setAgentLastActivity((current) => (current[chatOwner] ?? 0) < Date.now() ? { ...current, [chatOwner]: Date.now() } : current); if (event.sessionKey !== sessionKey) { if (event.state === "final") { /* (c) só mensagem de texto real do assistant (exclui tool/thinking/system/comando) */ const message = event.message; const content = message && message.role === "assistant" ? (message.content ?? "").trim() : ""; if (content && !isSilentReply(content)) { const owner = agentIdFromSessionKey(event.sessionKey, event.agentId ?? agentId) ?? agentId; const agent = agentsRef.current.find((a) => a.id === owner); const session: ApiSession = { key: event.sessionKey, agentId: owner, title: event.sessionKey, state: "idle", archived: false, pinned: false, unread: true, hasActiveRun: false, lastActivityAt: Date.now(), updatedAt: Date.now(), lastMessagePreview: content }; /* (d) só exibe quando o Gateway confirmar hasActiveRun=false (verificação via API em promotePendingWhenStopped) */ pendingNotificationsRef.current.set(event.sessionKey, { session, agent: agent ?? { id: owner, name: owner, isDefault: false, status: "unknown" as const } }); void promotePendingWhenStopped(event.sessionKey, owner); } } return; } if (event.state === "delta") { setProcessing(true); const nextText = event.replace ? event.deltaText ?? "" : (terminalTextRef.current ?? "") + (event.deltaText ?? ""); terminalTextRef.current = nextText; setStreamText(nextText); if (event.replace) { /* reconexão/redo: reinicia o buffer de fala com o texto completo */ ttsResetRef.current(); } if (event.deltaText) ttsAppendRef.current(event.deltaText); }
     if (isTerminal) { const owner = agentIdFromSessionKey(sessionKey, event.agentId ?? agentId) ?? agentId; setProcessing(false); setRunId(undefined); if (event.state === "final" && terminalTextRef.current) { if (isSilentReply(terminalTextRef.current)) ttsResetRef.current(); else void ttsFlushRef.current(); } void markNotificationsRead([{ key: sessionKey, agentId: owner }]); void Promise.all([loadHistory(sessionKey, owner, { silent: true }), refreshSessionMetadata(sessionKey, owner)]).catch(() => { setStreamText(""); terminalTextRef.current = undefined; }); window.setTimeout(() => void refreshSessionMetadata(sessionKey, owner), 800); if ("errorMessage" in event && event.errorMessage) console.warn("O Gateway encerrou o processamento com aviso:", event.errorMessage); if (event.state === "error" && (event.errorKind === "context_length" || event.errorKind === "rate_limit")) { const errorText = event.errorKind === "context_length" ? "⚠️ A conversa atingiu o limite de tokens do modelo. Crie um novo chat ou troque o modelo para continuar." : "⚠️ Limite de requisições do modelo atingido. Aguarde alguns instantes e tente novamente."; setMessages((current) => [...current, { id: `error-${Date.now()}`, role: "system", content: errorText, timestamp: Date.now() }]); } }
   } }), [sessionKey, agentId, loadHistory, loadRoot, loadSessions, recoverGatewayStatus, refreshProcessingAgents, refreshSessionMetadata, setSessionProcessing, markNotificationsRead, pushNotification, promotePendingWhenStopped, vigiaWakeup]);
   useEffect(() => { if (!processing || !sessionKey || !selectedSessionAgentId) return; let cancelled = false; let inactiveChecks = 0; let timer: ReturnType<typeof setTimeout> | undefined; const reconcile = async () => { try { const page = await api.sessions(selectedSessionAgentId, 0, 200); const current = page.sessions.find((session) => session.key === sessionKey); if (current?.hasActiveRun) inactiveChecks = 0; else if (current && ++inactiveChecks >= 2) { cancelled = true; setSessionProcessing(sessionKey, false); if (currentSessionKeyRef.current === sessionKey) { setProcessing(false); setRunId(undefined); await Promise.all([loadHistory(sessionKey, selectedSessionAgentId), refreshSessionMetadata(sessionKey, selectedSessionAgentId)]); } } } catch { /* SSE remains authoritative while reconciliation is unavailable. */ } finally { if (!cancelled) timer = setTimeout(() => void reconcile(), 5_000); } }; timer = setTimeout(() => void reconcile(), 4_000); return () => { cancelled = true; if (timer) clearTimeout(timer); }; }, [processing, sessionKey, selectedSessionAgentId, loadHistory, refreshSessionMetadata, setSessionProcessing]);
@@ -1557,7 +1564,7 @@ function ConsoleApp() {
       vigiaWakeRef.current.resolve = finish;
       timer = setTimeout(finish, ms);
     });
-    const isBusy = () => Boolean(processingBySessionRef.current.get(VIGIA_SESSION_KEY));
+    const isBusy = () => Boolean(processingBySessionRef.current.get(vigiaSessionKey));
     // Lease no BFF: só um loop por vez entre TODAS as abas/navegadores (localhost
     // e túnel são origens diferentes — Web Locks não cobriria). Dono renova a
     // cada 20s; TTL de 120s tolera o throttling de timers em abas ocultas sem
@@ -1650,7 +1657,7 @@ function ConsoleApp() {
           // Só captura com a sessão vigia ociosa — nunca interrompe um run. Se o
           // busy grudou (evento terminal perdido no SSE), força reset e segue.
           if (!(await waitForIdle(120_000))) {
-            await resetSessionContext(VIGIA_SESSION_KEY);
+            await resetSessionContext(vigiaSessionKey);
             await sleep(1_000);
           }
           if (cancelled) return;
@@ -1667,7 +1674,7 @@ function ConsoleApp() {
           const unchanged = signature !== null && signatureUnchanged(signature, vigiaLastSigRef.current, monitorMode === "webcam" ? 0.045 : 0.015);
           if (signature) vigiaLastSigRef.current = signature;
           const memory = vigiaMemoryRef.current;
-          const brief = monitorMode === "webcam" ? VIGIL_BRIEF_WEBCAM : VIGIL_BRIEF;
+          const brief = monitorMode === "webcam" ? vigiaConfig.briefWebcam : vigiaConfig.briefScreen;
           const alvo = monitorMode === "webcam" ? "frame da webcam" : "print da tela";
           const prompt = unchanged
             ? `VIGÍLIA: o ${alvo} está IDÊNTICO ao do ciclo anterior (sem mudança perceptível). Não analise nada. Responda APENAS com a palavra NO_REPLY — sem nenhuma outra palavra, pontuação ou explicação.`
@@ -1677,8 +1684,8 @@ function ConsoleApp() {
           if (!(await renewLease())) continue;
           cycle += 1;
           await api.send({
-            sessionKey: VIGIA_SESSION_KEY,
-            agentId: VIGIA_AGENT_ID,
+            sessionKey: vigiaSessionKey,
+            agentId: vigiaAgentId,
             message: prompt,
             ...(unchanged ? {} : { attachments: [{ name: shot.name, mimeType: "image/jpeg", content: shot.base64 }] }),
           });
@@ -1708,7 +1715,7 @@ function ConsoleApp() {
             lastPollAt = Date.now();
             if (!(await renewLease())) { abandoned = true; break; }
             try {
-              const history = await api.history(VIGIA_SESSION_KEY, VIGIA_AGENT_ID);
+              const history = await api.history(vigiaSessionKey, vigiaAgentId);
               list = history.messages;
               anchor = -1;
               for (let k = list.length - 1; k >= 0; k -= 1) { const m = list[k]; if (m.role === "user" && (m.content ?? "") === prompt) { anchor = k; break; } }
@@ -1748,7 +1755,7 @@ function ConsoleApp() {
           if (memory.length > 60) memory.splice(0, memory.length - 60);
           // Voz SEMPRE ativa para o vigia (force) — exceto quando a sessão vigia
           // está aberta E o TTS do console ligado (aí o streaming já lê a resposta).
-          const streamingCovers = currentSessionKeyRef.current === VIGIA_SESSION_KEY && ttsEnabledRef.current;
+          const streamingCovers = currentSessionKeyRef.current === vigiaSessionKey && ttsEnabledRef.current;
           const chip = answer && !isSilentReply(answer) ? answer.slice(0, 120) : null;
           setVigiaSpeech(chip);
           if (chip && !streamingCovers) {
@@ -1768,7 +1775,7 @@ function ConsoleApp() {
           // frame não acumular — a memória sobrevive no prompt. Nunca reseta se
           // perdeu a posse (o reset apagaria o ciclo de outra aba).
           if (!(await renewLease())) continue;
-          await resetSessionContext(VIGIA_SESSION_KEY);
+          await resetSessionContext(vigiaSessionKey);
           if (cancelled) return;
           await sleep(1_200); // deixa o gateway consolidar antes do próximo ciclo
         }
@@ -1788,7 +1795,7 @@ function ConsoleApp() {
         body: leaseBody(true),
       }).catch(() => {});
     };
-  }, [monitorMode]);
+  }, [monitorMode, vigiaConfig]);
 
   const deleteSession = async (session: ApiSession) => { if (session.hasActiveRun) return; if (!window.confirm(`Excluir definitivamente a sessão “${session.label ?? session.title}”? O histórico será arquivado pelo Gateway.`)) return; const key = session.key; try { const result = await api.deleteSession({ key, agentId: sessionAgentId(session) }); if (!result.deleted) throw new Error("O Gateway não excluiu a sessão"); setSessions((current) => current.filter((item) => item.key !== key)); processingBySessionRef.current.delete(key); if (currentSessionKeyRef.current === key) setSessionKey(""); } catch (e) { setError(e instanceof Error ? e.message : String(e)); } };
   // Ocultar/mostrar usa o campo archived do Gateway: a sessão continua existindo com
@@ -1824,6 +1831,7 @@ function ConsoleApp() {
     onMarkAllRead={() => void markNotificationsRead(notifications.map((item) => item.session))} />
     {view === "agents" ? <AgentManagement agents={agents} models={models} status={status} loading={loading} onRefresh={loadRoot} onError={setError} />
     : view === "providers" ? <ProvidersPanel onError={setError} onOpenSession={(key) => { const targetAgent = agentIdFromSessionKey(key); if (targetAgent) setAgentId(targetAgent); setSessionKey(key); setView("conversations"); }} />
+    : view === "vigia" ? <VigiaPanel agents={agents} config={vigiaConfig} monitorMode={monitorMode} onSave={saveVigia} />
     : view === "groups" ? <>
       <GroupsPanel
         groups={groupState.groups}
