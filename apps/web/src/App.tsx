@@ -1645,9 +1645,13 @@ function ConsoleApp() {
           // aparecer mensagem do assistente após o prompt-âncora COM o run
           // encerrado (evita ler resposta parcial). Timeout generoso: o modelo é
           // compartilhado e o run pode enfileirar atrás de outras chamadas.
-          const deadline = Date.now() + 300_000;
+          // Ciclo "sem mudança" espera pouco: a resposta certa é NADA (o Gateway
+          // suprime NO_REPLY cru — nunca aparece no histórico). Análise real tem
+          // deadline longo (modelo compartilhado pode enfileirar).
+          const deadline = Date.now() + (unchanged ? 45_000 : 300_000);
           let answer = "";
           let abandoned = false;
+          let idleSince = 0;
           let list: ApiMessage[] = [];
           let anchor = -1;
           let sawAnswer = false;
@@ -1671,6 +1675,13 @@ function ConsoleApp() {
                 : "";
               if (candidate) { sawAnswer = true; lastCandidate = candidate; }
               if (sawAnswer && !isBusy()) { answer = candidate.slice(0, 400); break; }
+              // Run encerrado e nenhuma resposta persistida por +8s = o agente
+              // ficou calado (NO_REPLY suprimido pelo Gateway) — silêncio real,
+              // não timeout. Encerra o ciclo na hora em vez de esperar o deadline.
+              if (!isBusy() && !sawAnswer) {
+                if (!idleSince) idleSince = Date.now();
+                else if (Date.now() - idleSince >= 8_000) break;
+              } else if (isBusy()) idleSince = 0;
             } catch { /* histórico indisponível? próximo poll */ }
           }
           if (cancelled) return;
@@ -1680,7 +1691,7 @@ function ConsoleApp() {
           if (!answer && sawAnswer && lastCandidate) answer = lastCandidate.slice(0, 400);
           // Registra o ciclo na memória rolante (ela vive fora do contexto).
           if (unchanged) memory.push(`[ciclo ${cycle}] ${monitorMode === "webcam" ? "webcam" : "tela"} inalterada`);
-          else if (!sawAnswer) memory.push(`[ciclo ${cycle}] (sem resposta — run demorou demais)`);
+          else if (!sawAnswer) memory.push(unchanged ? `[ciclo ${cycle}] (silêncio — cena inalterada)` : `[ciclo ${cycle}] (sem resposta — run demorou demais)`);
           else if (answer && isSilentReply(answer)) memory.push(`[ciclo ${cycle}] (silêncio — nada a acrescentar)`);
           else if (answer) memory.push(`[ciclo ${cycle}] ${answer}`);
           // Pedidos digitados direto na sessão vigia também entram na memória.
