@@ -1564,6 +1564,7 @@ function ConsoleApp() {
     // deixar o lease expirar (e libera para a próxima aba se a dona fechar).
     const clientId = vigiaClientIdRef.current;
     const leaseBody = (release = false) => JSON.stringify(release ? { clientId, release: true } : { clientId });
+    let leaseOwner = false;
     const renewLease = async (): Promise<boolean> => {
       try {
         const r = await fetch(`${API_BASE_URL}/vigia/lease`, {
@@ -1572,8 +1573,13 @@ function ConsoleApp() {
           body: leaseBody(),
         });
         const d = (await r.json()) as { owner?: boolean };
-        return Boolean(d.owner);
-      } catch { return true; } // BFF fora? a captura falharia em seguida — não bloqueia aqui.
+        leaseOwner = Boolean(d.owner);
+        return leaseOwner;
+      } catch {
+        // Blip de rede/túnel: mantém a crença atual — quem era dono continua
+        // (não travar sozinho), quem NÃO era nunca assume no escuro (não roubar).
+        return leaseOwner;
+      }
     };
     const leaseTimer = setInterval(() => { void renewLease(); }, 20_000);
     const waitForIdle = async (maxMs: number): Promise<boolean> => {
@@ -1598,8 +1604,8 @@ function ConsoleApp() {
       try {
         while (!cancelled) {
           // Outra aba é a dona do vigia? Este loop fica dormente (tenta de novo
-          // em 5s; assume automaticamente se a aba dona fechar — TTL de 30s).
-          if (!(await renewLease())) { await sleep(5_000); continue; }
+          // em 10s; assume automaticamente se a aba dona fechar — TTL de 120s).
+          if (!(await renewLease())) { await sleep(10_000); continue; }
           // Só captura com a sessão vigia ociosa — nunca interrompe um run. Se o
           // busy grudou (evento terminal perdido no SSE), força reset e segue.
           if (!(await waitForIdle(120_000))) {
@@ -1607,6 +1613,9 @@ function ConsoleApp() {
             await sleep(1_000);
           }
           if (cancelled) return;
+          // Revalida a posse após janelas longas: ciclo em andamento NÃO pode
+          // agir se outro tab assumiu o vigia no meio (deploy/blip no BFF).
+          if (!(await renewLease())) continue;
           const shot = await fetchCapture(monitorMode === "webcam" ? "webcam" : "screenshot");
           if (cancelled) return;
           // Cena parada? Ciclo econômico: sem anexo, sem memória no prompt — a
@@ -1623,6 +1632,7 @@ function ConsoleApp() {
             : memory.length > 0
             ? `VIGÍLIA — memória do que já foi observado (ciclos anteriores, do mais antigo ao mais recente):\n${memory.slice(-30).join("\n")}\n\n${brief}`
             : brief;
+          if (!(await renewLease())) continue;
           cycle += 1;
           await api.send({
             sessionKey: VIGIA_SESSION_KEY,
@@ -1637,6 +1647,7 @@ function ConsoleApp() {
           // compartilhado e o run pode enfileirar atrás de outras chamadas.
           const deadline = Date.now() + 300_000;
           let answer = "";
+          let abandoned = false;
           let list: ApiMessage[] = [];
           let anchor = -1;
           let sawAnswer = false;
@@ -1649,6 +1660,7 @@ function ConsoleApp() {
             // (o sleep continua acordável — só não consulta histórico demais).
             if (Date.now() - lastPollAt < 1_100) continue;
             lastPollAt = Date.now();
+            if (!(await renewLease())) { abandoned = true; break; }
             try {
               const history = await api.history(VIGIA_SESSION_KEY, VIGIA_AGENT_ID);
               list = history.messages;
@@ -1662,6 +1674,7 @@ function ConsoleApp() {
             } catch { /* histórico indisponível? próximo poll */ }
           }
           if (cancelled) return;
+          if (abandoned) continue; // outra aba assumiu: não falar nem resetar a sessão dela
           // Resposta atrasada (run passou do timeout mas chegou a persistir no
           // histórico): usa assim mesmo — melhor falar tarde do que perder.
           if (!answer && sawAnswer && lastCandidate) answer = lastCandidate.slice(0, 400);
@@ -1695,7 +1708,9 @@ function ConsoleApp() {
           while (!ttsSpeakingRef.current && Date.now() < voiceGraceUntil) { if (cancelled) return; await sleep(250); }
           while (ttsSpeakingRef.current) { if (cancelled) return; await sleep(500); }
           // Ciclo completo: zera o contexto da sessão dedicada para o próximo
-          // frame não acumular — a memória sobrevive no prompt.
+          // frame não acumular — a memória sobrevive no prompt. Nunca reseta se
+          // perdeu a posse (o reset apagaria o ciclo de outra aba).
+          if (!(await renewLease())) continue;
           await resetSessionContext(VIGIA_SESSION_KEY);
           if (cancelled) return;
           await sleep(1_200); // deixa o gateway consolidar antes do próximo ciclo
