@@ -14,3 +14,6 @@ state/
 
 # diagnóstico temporário
 tmp-val/
+
+# backups locais de patches
+*.bak-*
