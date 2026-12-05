@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { completionsUrl, createVoiceQueue, createVoiceWarmer, isPhononModel, pickSummaryModel, rewriteDockerHost, summaryCandidates } from "./voice.js";
+import { completionsUrl, createVoiceQueue, createVoiceWarmer, isPhononModel, pickSummaryModel, rewriteDockerHost, sanitizeSpeechText, summaryCandidates } from "./voice.js";
+
+test("sanitizeSpeechText remove token de silencio em variantes sem derrubar texto util", () => {
+  assert.equal(sanitizeSpeechText("NO_REPLY"), "");
+  assert.equal(sanitizeSpeechText("no_reply"), "");
+  assert.equal(sanitizeSpeechText("<no_reply>"), "");
+  assert.equal(sanitizeSpeechText("**NO_REPLY**"), "");
+  assert.equal(sanitizeSpeechText("(no_reply)."), "");
+  assert.equal(sanitizeSpeechText("Fala util aqui.\n\nNO_REPLY"), "Fala util aqui.");
+  assert.equal(sanitizeSpeechText("Vou falar com o NO_REPLY no meio"), "Vou falar com o no meio");
+  assert.equal(sanitizeSpeechText(""), "");
+  assert.equal(sanitizeSpeechText("   \n\n  \n"), "");
+});
 
 test("completionsUrl completa baseUrl com e sem /v1", () => {
   assert.equal(completionsUrl("http://127.0.0.1:12360"), "http://127.0.0.1:12360/v1/chat/completions");

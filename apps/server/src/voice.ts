@@ -131,6 +131,21 @@ export function pickSummaryModel(loaded: LocalModelInfo[], fallback: string): st
 
 // Fila serial: um trabalho de voz por vez (resumo/fala/aquecimento), evitando que
 // cliques simultâneos disputem o server local entre si.
+// Higiene de fala: modelos locais (qwen3.8-27b) às vezes emendam o token de
+// silêncio (NO_REPLY / <no_reply> / **NO_REPLY**) numa resposta que tem texto
+// útil — o TTS nunca deve ler esse token em voz alta. Remove o token; linhas que
+// ficam sem letras/dígitos (só pontuação/sobra) caem. Vazio = ciclo silencioso.
+export function sanitizeSpeechText(text: string): string {
+  return text
+    .replace(/<?\bno[\s_-]?reply\b>?/gi, "")
+    .split("\n")
+    .filter((line) => /[\p{L}\p{N}]/u.test(line))
+    .join("\n")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 export function createVoiceQueue(): { enqueue: <T>(task: () => Promise<T>) => Promise<T> } {
   let tail: Promise<unknown> = Promise.resolve();
   return {

@@ -33,7 +33,7 @@ import {
 import { loadOrCreateDeviceIdentity } from "./device-identity.js";
 import { ensureProjectsLink } from "./workspace-project-link.js";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { completionsUrl, createVoiceQueue, createVoiceWarmer, isPhononModel, pickSummaryModel, summaryCandidates, type LocalModelInfo } from "./voice.js";
+import { completionsUrl, createVoiceQueue, createVoiceWarmer, isPhononModel, pickSummaryModel, sanitizeSpeechText, summaryCandidates, type LocalModelInfo } from "./voice.js";
 import { createLocalModelManager } from "./local-model.js";
 import { captureScreenshot, captureWebcam } from "./screenshot.js";
 import { registerLmstudioProxy } from "./lmstudio-proxy.js";
@@ -653,8 +653,16 @@ app.post("/api/vigia/lease", async (request) => {
 
 app.post("/api/tts", async (request, reply) => {
   const body = parse(TtsRequestSchema, request.body);
+  // Token de silêncio misturado na fala (vício de modelo local): sanear antes;
+  // se sobrou só silêncio, devolver WAV mudo (~100ms) sem ocupar a fila/Phonon.
+  const speakable = sanitizeSpeechText(body.text);
+  if (!speakable) {
+    reply.header("Content-Type", "audio/wav");
+    reply.header("Cache-Control", "no-store");
+    return reply.send(buildWav(Buffer.alloc(TTS_SAMPLE_RATE / 5 * 2, 0)));
+  }
   return ttsQueue.enqueue(async () => {
-  const chunks = splitForSpeech(body.text);
+  const chunks = splitForSpeech(speakable);
   const pcmParts: Buffer[] = [];
   for (const chunk of chunks) {
     let upstream: Response;
