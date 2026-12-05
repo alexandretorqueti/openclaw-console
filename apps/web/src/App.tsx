@@ -1665,6 +1665,12 @@ function ConsoleApp() {
       vigiaMemorySeenRef.current = new Set();
       vigiaLastSigRef.current = null;
       let cycle = 0;
+      // Janela de imagens: o vllm (qwen3.8-27b) aceita no máximo 4 imagens por
+      // prompt (400 "At most 4 image(s)") — histórico contínuo puro trava do
+      // 5º ciclo em diante e o erro gruda (cada prompt replaya as imagens).
+      // Reset a cada 3 imagens: prompt carrega no máx. 4 (3 velhas + 1 nova).
+      let imagesInContext = 0;
+      await resetSessionContext(vigiaSessionKey); // limpa restos de janela estourada
       try {
         while (!cancelled) {
           // Outra aba é a dona do vigia? Este loop fica dormente (tenta de novo
@@ -1674,6 +1680,7 @@ function ConsoleApp() {
           // busy grudou (evento terminal perdido no SSE), força reset e segue.
           if (!(await waitForIdle(120_000))) {
             await resetSessionContext(vigiaSessionKey);
+            imagesInContext = 0;
             await sleep(1_000);
           }
           if (cancelled) return;
@@ -1692,9 +1699,19 @@ function ConsoleApp() {
           const memory = vigiaMemoryRef.current;
           const brief = monitorMode === "webcam" ? vigiaConfig.briefWebcam : vigiaConfig.briefScreen;
           const alvo = monitorMode === "webcam" ? "frame da webcam" : "print da tela";
+          if (!unchanged && imagesInContext >= 3) {
+            await resetSessionContext(vigiaSessionKey);
+            imagesInContext = 0;
+          }
+          // Contexto recém-reiniciado → a continuidade viaja no prompt (memória
+          // rolante vive FORA da sessão; sem isto o agente esqueceria avisos).
+          const carry = (!unchanged && imagesInContext === 0 && memory.length > 0)
+            ? `\n\nMEMÓRIA DOS CICLOS ANTERIORES (o contexto acabou de ser reiniciado — use isto como histórico):\n${memory.slice(-10).map((s) => s.slice(0, 200)).join("\n").slice(-1500)}\n`
+            : "";
+          const janela = imagesInContext === 0 && memory.length > 0;
           const promptBase = unchanged
             ? `VIGÍLIA: o ${alvo} está IDÊNTICO ao do ciclo anterior (sem mudança perceptível). Não analise nada. Responda APENAS com a palavra NO_REPLY — sem nenhuma outra palavra, pontuação ou explicação.`
-            : `VIGÍLIA — ciclo ${cycle + 1} às ${new Date().toLocaleTimeString("pt-BR")}. O histórico desta conversa contém os ciclos anteriores (o compactador automático mantém a continuidade).\n\n${brief}`;
+            : `VIGÍLIA — ciclo ${cycle + 1} às ${new Date().toLocaleTimeString("pt-BR")}. ${janela ? "Este ciclo abre uma nova janela de contexto — a MEMÓRIA abaixo é o histórico recente." : "O histórico desta conversa contém os ciclos anteriores (o compactador automático mantém a continuidade)."}\n\n${brief}${carry}`;
           // Regra fixa do executor: agentes gerais (main) têm instrução global
           // de mandar mensagens por tool  no vigia isso rouba a resposta do
           // loop (tool message + NO_REPLY final = ciclo mudo). Proibir no prompt.
@@ -1707,6 +1724,7 @@ function ConsoleApp() {
             message: prompt,
             ...(unchanged ? {} : { attachments: [{ name: shot.name, mimeType: "image/jpeg", content: shot.base64 }] }),
           });
+          if (!unchanged) imagesInContext += 1;
           if (cancelled) return;
           // Espera a resposta pelo HISTÓRICO (não só pelo busy do SSE): poll até
           // aparecer mensagem do assistente após o prompt-âncora COM o run
@@ -1757,6 +1775,14 @@ function ConsoleApp() {
           // Resposta atrasada (run passou do timeout mas chegou a persistir no
           // histórico): usa assim mesmo — melhor falar tarde do que perder.
           if (!answer && sawAnswer && lastCandidate) answer = lastCandidate.slice(0, 400);
+          // Run morto deixa placeholder no histórico: NUNCA vira voz; limpa a
+          // janela de imagens (pode ter sido exatamente o estouro do provedor).
+          if (answer && /failed before producing a reply/i.test(answer)) {
+            answer = "";
+            await resetSessionContext(vigiaSessionKey);
+            imagesInContext = 0;
+            memory.push(`[ciclo ${cycle}] (run falhou no provedor — contexto reiniciado)`);
+          }
           // Registra o ciclo na memória rolante (ela vive fora do contexto).
           if (unchanged) memory.push(`[ciclo ${cycle}] ${monitorMode === "webcam" ? "webcam" : "tela"} inalterada`);
           else if (!sawAnswer) memory.push(unchanged ? `[ciclo ${cycle}] (silêncio — cena inalterada)` : `[ciclo ${cycle}] (sem resposta — run demorou demais)`);
@@ -1792,9 +1818,9 @@ function ConsoleApp() {
           // trava em true e o vigia congela aqui para sempre (visto em produção).
           const voiceCapUntil = Date.now() + 60_000;
           while (ttsSpeakingRef.current && Date.now() < voiceCapUntil) { if (cancelled) return; await sleep(500); }
-          // Ciclo completo. (teste 2026-12-04) O histórico NÃO é mais zerado a
-          // cada ciclo: ele cresce na sessão dedicada e o Gateway compacta
-          // sozinho ao teto do contexto — continuidade real entre ciclos.
+          // Ciclo completo. O histórico cresce até o teto de imagens do
+          // provedor (janela de 3 + reset suave com memória no prompt); entre
+          // resets o Gateway compacta sozinho — continuidade real entre ciclos.
           // Ainda revalida a posse antes de seguir (não bagunça aba alheia).
           if (!(await renewLease())) continue;
           if (cancelled) return;
