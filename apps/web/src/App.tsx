@@ -1690,28 +1690,49 @@ function ConsoleApp() {
           let shot: { base64: string; name: string } | null = monitorMode === "webcam" ? await captureClientCam() : null;
           if (!shot) shot = await fetchCapture(monitorMode === "webcam" ? "webcam" : "screenshot");
           if (cancelled) return;
-          // Cena parada? Ciclo econômico: sem anexo, sem memória no prompt — a
-          // IA só confirma que nada mudou (responde NO_REPLY → silêncio total).
+          // Cena parada → ciclo ECONÔMICO DE VERDADE: não envia nada. Antes,
+          // o loop mandava "sem mudança, responda NO_REPLY" — uma inferência
+          // inteira do modelo local (3–5s de vllm compartilhado) para receber
+          // silêncio, dando a ele chances de errar. Agora o ciclo apenas
+          // registra na memória rolante e segue: zero run, zero token.
           const signature = await shotSignature(shot.base64);
           if (cancelled) return;
           const unchanged = signature !== null && signatureUnchanged(signature, vigiaLastSigRef.current, monitorMode === "webcam" ? 0.045 : 0.015);
           if (signature) vigiaLastSigRef.current = signature;
           const memory = vigiaMemoryRef.current;
+          if (unchanged) {
+            cycle += 1;
+            memory.push(`[ciclo ${cycle}] ${monitorMode === "webcam" ? "webcam" : "tela"} inalterada`);
+            // Pedidos digitados na sessão do vigia continuam entrando na
+            // memória mesmo em ciclos quietos (uma consulta barata ao histórico).
+            try {
+              const history = await api.history(vigiaSessionKey, vigiaAgentId);
+              for (const m of history.messages.slice(-6)) {
+                const text = (m.content ?? "").trim();
+                if (m.role === "user" && text && !vigiaMemorySeenRef.current.has(text)) {
+                  vigiaMemorySeenRef.current.add(text);
+                  memory.push(`[pedido do usuário] ${text.replace(/\s+/g, " ").slice(0, 300)}`);
+                }
+              }
+            } catch { /* melhor-esforço */ }
+            if (memory.length > 60) memory.splice(0, memory.length - 60);
+            if (cancelled) return;
+            if (!(await renewLease())) continue;
+            await sleep(1_200);
+            continue;
+          }
           const brief = monitorMode === "webcam" ? vigiaConfig.briefWebcam : vigiaConfig.briefScreen;
-          const alvo = monitorMode === "webcam" ? "frame da webcam" : "print da tela";
-          if (!unchanged && imagesInContext >= 3) {
+          if (imagesInContext >= 3) {
             await resetSessionContext(vigiaSessionKey);
             imagesInContext = 0;
           }
           // Contexto recém-reiniciado → a continuidade viaja no prompt (memória
           // rolante vive FORA da sessão; sem isto o agente esqueceria avisos).
-          const carry = (!unchanged && imagesInContext === 0 && memory.length > 0)
+          const carry = (imagesInContext === 0 && memory.length > 0)
             ? `\n\nMEMÓRIA DOS CICLOS ANTERIORES (o contexto acabou de ser reiniciado — use isto como histórico):\n${memory.slice(-10).map((s) => s.slice(0, 200)).join("\n").slice(-1500)}\n`
             : "";
           const janela = imagesInContext === 0 && memory.length > 0;
-          const promptBase = unchanged
-            ? `VIGÍLIA: o ${alvo} está IDÊNTICO ao do ciclo anterior (sem mudança perceptível). Não analise nada. Responda APENAS com a palavra NO_REPLY — sem nenhuma outra palavra, pontuação ou explicação.`
-            : `VIGÍLIA — ciclo ${cycle + 1} às ${new Date().toLocaleTimeString("pt-BR")}. ${janela ? "Este ciclo abre uma nova janela de contexto — a MEMÓRIA abaixo é o histórico recente." : "O histórico desta conversa contém os ciclos anteriores (o compactador automático mantém a continuidade)."}\n\n${brief}${carry}`;
+          const promptBase = `VIGÍLIA — ciclo ${cycle + 1} às ${new Date().toLocaleTimeString("pt-BR")}. ${janela ? "Este ciclo abre uma nova janela de contexto — a MEMÓRIA abaixo é o histórico recente." : "O histórico desta conversa contém os ciclos anteriores (o compactador automático mantém a continuidade)."}\n\n${brief}${carry}`;
           // Regra fixa do executor: agentes gerais (main) têm instrução global
           // de mandar mensagens por tool  no vigia isso rouba a resposta do
           // loop (tool message + NO_REPLY final = ciclo mudo). Proibir no prompt.
@@ -1722,18 +1743,17 @@ function ConsoleApp() {
             sessionKey: vigiaSessionKey,
             agentId: vigiaAgentId,
             message: prompt,
-            ...(unchanged ? {} : { attachments: [{ name: shot.name, mimeType: "image/jpeg", content: shot.base64 }] }),
+            attachments: [{ name: shot.name, mimeType: "image/jpeg", content: shot.base64 }],
           });
-          if (!unchanged) imagesInContext += 1;
+          imagesInContext += 1;
           if (cancelled) return;
           // Espera a resposta pelo HISTÓRICO (não só pelo busy do SSE): poll até
           // aparecer mensagem do assistente após o prompt-âncora COM o run
           // encerrado (evita ler resposta parcial). Timeout generoso: o modelo é
           // compartilhado e o run pode enfileirar atrás de outras chamadas.
-          // Ciclo "sem mudança" espera pouco: a resposta certa é NADA (o Gateway
-          // suprime NO_REPLY cru — nunca aparece no histórico). Análise real tem
-          // deadline longo (modelo compartilhado pode enfileirar).
-          const deadline = Date.now() + (unchanged ? 45_000 : 300_000);
+          // Resposta só existe em ciclo com imagem: deadline longo (modelo
+          // compartilhado pode enfileirar atrás de outros runs).
+          const deadline = Date.now() + 300_000;
           let answer = "";
           let abandoned = false;
           let idleSince = 0;
@@ -1784,8 +1804,7 @@ function ConsoleApp() {
             memory.push(`[ciclo ${cycle}] (run falhou no provedor — contexto reiniciado)`);
           }
           // Registra o ciclo na memória rolante (ela vive fora do contexto).
-          if (unchanged) memory.push(`[ciclo ${cycle}] ${monitorMode === "webcam" ? "webcam" : "tela"} inalterada`);
-          else if (!sawAnswer) memory.push(unchanged ? `[ciclo ${cycle}] (silêncio — cena inalterada)` : `[ciclo ${cycle}] (sem resposta — run demorou demais)`);
+          if (!sawAnswer) memory.push(`[ciclo ${cycle}] (sem resposta — run demorou demais)`);
           else if (answer && isSilentReply(answer)) memory.push(`[ciclo ${cycle}] (silêncio — nada a acrescentar)`);
           else if (answer) memory.push(`[ciclo ${cycle}] ${answer}`);
           // Pedidos digitados direto na sessão vigia também entram na memória.
