@@ -1,0 +1,21 @@
+{
+  "name": "openclaw-plugin-globalshot",
+  "version": "0.1.0",
+  "description": "Tools screen_snap/webcam_snap para o OpenClaw via Console BFF",
+  "type": "module",
+  "private": true,
+  "files": [
+    "dist",
+    "src",
+    "openclaw.plugin.json",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "openclaw": ">=2026.5.17"
+  },
+  "openclaw": {
+    "extensions": [
+      "./dist/index.js"
+    ]
+  }
+}

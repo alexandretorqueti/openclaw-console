@@ -1,0 +1,37 @@
+{
+  "id": "globalshot",
+  "name": "GlobalShot",
+  "description": "Print da tela e da webcam do servidor (ServerIA) via Console BFF, direto para o contexto do modelo.",
+  "version": "0.1.0",
+  "contracts": {
+    "tools": ["screen_snap", "webcam_snap"]
+  },
+  "toolMetadata": {
+    "screen_snap": { "optional": true },
+    "webcam_snap": { "optional": true }
+  },
+  "activation": {
+    "onStartup": true
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "baseUrl": {
+        "type": "string",
+        "description": "URL base do BFF do console vista do container do Gateway (ex.: http://172.19.0.1:6280)."
+      },
+      "token": {
+        "type": "string",
+        "description": "Token de acesso do console (OPENCLAW_CONSOLE_TOKEN do .env do repositório)."
+      },
+      "timeoutMs": {
+        "type": "integer",
+        "minimum": 1000,
+        "maximum": 120000,
+        "description": "Tempo máximo por captura (padrão 60000)."
+      }
+    },
+    "required": ["baseUrl", "token"]
+  }
+}
