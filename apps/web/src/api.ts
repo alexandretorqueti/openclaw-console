@@ -89,7 +89,7 @@ export const api = {
     return await response.blob();
   },
   // Catálogo de vozes do motor (proxy BFF → /v1/audio/voices do backend).
-  ttsVoices: async (engine: string): Promise<{ engine: string; voices: string[] }> =>
+  ttsVoices: async (engine: string): Promise<{ engine: string; voices: { id: string; label: string }[] }> =>
     apiJson(`/tts/voices?engine=${encodeURIComponent(engine)}`),
   // Mantém o Phonon residente no Ollama enquanto a voz está ligada (o BFF
   // reaquece sozinho a cada 4 min durante 30 min por chamada).

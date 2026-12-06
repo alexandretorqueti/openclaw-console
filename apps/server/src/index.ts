@@ -58,10 +58,16 @@ const ttsApiKey = process.env.OPENCLAW_TTS_API_KEY?.trim() || "";
 const speechSummaryModel = process.env.OPENCLAW_SPEECH_SUMMARY_MODEL?.trim() || "qwen3.5-4b";
 const ttsModel = process.env.OPENCLAW_TTS_MODEL?.trim() || process.env.OPENCLAW_PHONON_MODEL?.trim() || "models";
 const ttsVoice = process.env.OPENCLAW_TTS_VOICE?.trim() || "Débora";
-// Segundo backend de voz (Chatterbox, porta 8004): mesmas rotas OpenAI-compatível,
-// catálogo maior (vozes .wav + referências) e parâmetros extra (seed/language).
-// Usado quando o pedido vem com engine="chatterbox" (tela de configurações).
-const ttsChatterboxUrl = (process.env.OPENCLAW_TTS_CHATTERBOX_URL?.trim() || "http://127.0.0.1:8004").replace(/\/$/, "");
+// Dois backends de voz coexistem no host: Phonon (8880, catálogo pt-BR, model
+// "models") e Chatterbox (8004, vozes ".wav" + seed/language). O env OPENCLAW_TTS_URL
+// continua sendo o backend padrão para os caminhos internos (reaquecimento etc.);
+// a engine escolhida na tela de configurações roteia por porta, com override explícito.
+const ttsChatterboxUrl = (process.env.OPENCLAW_TTS_CHATTERBOX_URL?.trim()
+  || (ttsUrl.includes(":8004") ? ttsUrl : "http://127.0.0.1:8004")).replace(/\/$/, "");
+const ttsPhononUrl = (process.env.OPENCLAW_TTS_PHONON_URL?.trim()
+  || (ttsUrl.includes(":8880") ? ttsUrl : "http://127.0.0.1:8880")).replace(/\/$/, "");
+const ttsPhononModel = process.env.OPENCLAW_TTS_PHONON_MODEL?.trim() || "models";
+const ttsBaseFor = (engine?: "phonon" | "chatterbox") => (engine === "phonon" ? ttsPhononUrl : ttsChatterboxUrl);
 
 // Fila única de voz (resumo + aquecimento) e fila própria de TTS: nunca dois
 // pedidos de voz disputam o Ollama ao mesmo tempo.
@@ -692,7 +698,7 @@ app.post("/api/stt", { bodyLimit: 8 * 1024 * 1024 }, async (request, reply) => {
 app.get("/api/tts/voices", async (request, reply) => {
   const query = request.query as { engine?: string };
   const engine = query.engine === "chatterbox" ? "chatterbox" : "phonon";
-  const base = engine === "chatterbox" ? ttsChatterboxUrl : ttsUrl;
+  const base = ttsBaseFor(engine);
   try {
     const upstream = await fetch(`${base}/v1/audio/voices`, {
       headers: { Accept: "application/json", ...(ttsApiKey ? { Authorization: `Bearer ${ttsApiKey}` } : {}) },
@@ -700,11 +706,13 @@ app.get("/api/tts/voices", async (request, reply) => {
     });
     if (!upstream.ok) return reply.code(502).send({ error: { code: "UPSTREAM_ERROR", message: `Vozes indisponíveis (HTTP ${upstream.status})` } });
     const payload = (await upstream.json()) as { voices?: unknown };
+    // id = exatamente o que o backend aceita (Chatterbox rejeita "kaua": quer
+    // "kaua.wav"); label = nome bonito sem extensão.
     const voices = Array.isArray(payload.voices)
       ? payload.voices
           .filter((name): name is string => typeof name === "string")
-          .map((name) => name.replace(/\.wav$/i, ""))
           .filter((name) => name && name.toLowerCase() !== "default")
+          .map((name) => ({ id: name, label: name.replace(/\.wav$/i, "") }))
       : [];
     return { engine, voices };
   } catch (error: unknown) {
@@ -729,12 +737,15 @@ app.post("/api/tts", async (request, reply) => {
   for (const chunk of chunks) {
     let upstream: Response;
     try {
-      const base = body.engine === "chatterbox" ? ttsChatterboxUrl : ttsUrl;
+      const base = ttsBaseFor(body.engine);
+      // model do pedido vale para Chatterbox; Phonon usa o seu ("models") quando
+      // o default do env é de outro engine (ex.: produção = chatterbox-multilingual).
+      const model = body.engine === "phonon" || !body.model ? ttsPhononModel : body.model;
       upstream = await fetch(`${base}/v1/audio/speech`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "audio/wav", ...(ttsApiKey ? { Authorization: `Bearer ${ttsApiKey}` } : {}) },
         body: JSON.stringify({
-          model: body.model,
+          model,
           input: chunk,
           voice: body.voice,
           response_format: "wav",

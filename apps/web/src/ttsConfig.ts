@@ -15,7 +15,7 @@ export interface TtsConfig {
 
 const STORAGE_KEY = "openclaw-console.tts-config-v1";
 
-export const defaultTtsConfig = (): TtsConfig => ({ engine: "phonon", voice: "Débora", speed: 1 });
+export const defaultTtsConfig = (): TtsConfig => ({ engine: "chatterbox", voice: "kaua.wav", speed: 1 });
 
 export const clampSpeed = (value: number): number =>
   Number.isFinite(value) ? Math.min(2, Math.max(0.5, value)) : 1;
@@ -32,7 +32,7 @@ function normalize(raw: unknown): TtsConfig {
 }
 
 // Voz padrão por motor quando a config não define (Débora só existe no Phonon).
-export const engineDefaultVoice = (engine: TtsEngine): string => (engine === "chatterbox" ? "kaua" : "Débora");
+export const engineDefaultVoice = (engine: TtsEngine): string => (engine === "chatterbox" ? "kaua.wav" : "Débora");
 
 function read(): TtsConfig {
   try {

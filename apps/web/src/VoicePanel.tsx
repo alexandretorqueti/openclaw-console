@@ -14,7 +14,7 @@ const SAMPLE_TEXT = "Oi! Aqui fala a voz que você escolheu. Se ficou boa, é s�
 
 export function VoicePanel() {
   const [draft, setDraft] = useState<TtsConfig>(getTtsConfig);
-  const [voices, setVoices] = useState<string[]>([]);
+  const [voices, setVoices] = useState<{ id: string; label: string }[]>([]);
   const [voicesLoading, setVoicesLoading] = useState(false);
   const [voicesError, setVoicesError] = useState("");
   const [justSaved, setJustSaved] = useState(false);
@@ -106,8 +106,8 @@ export function VoicePanel() {
         </Stack>
         {voices.length > 0 ? (
           <TextField select size="small" label="Voz" value={draft.voice} onChange={(event) => set({ voice: event.target.value })} sx={{ maxWidth: 380 }}>
-            {!voices.includes(draft.voice) && <MenuItem value={draft.voice}>{draft.voice} (atual)</MenuItem>}
-            {voices.map((name) => <MenuItem key={name} value={name}>{name}</MenuItem>)}
+            {!voices.some((v) => v.id === draft.voice) && <MenuItem value={draft.voice}>{draft.voice} (atual)</MenuItem>}
+            {voices.map((v) => <MenuItem key={v.id} value={v.id}>{v.label}</MenuItem>)}
           </TextField>
         ) : (
           <TextField size="small" label="Nome da voz" value={draft.voice} onChange={(event) => set({ voice: event.target.value })} sx={{ maxWidth: 380 }}
