@@ -1,0 +1,264 @@
+// ------------------------- Ditado por voz (Whisper) -------------------------
+// Substitui a Web Speech API (Chrome-only, nuvem do Google) por captura local
+// com MediaRecorder + VAD por RMS: o blob de cada segmento vai ao BFF
+// (POST /api/stt), que o repassa ao sentinel-whisper (faster-whisper) no host.
+// UX preservada: fala rearma o timer de silêncio do composer, tempo máximo de
+// ciclo não deixa perder fala longa, e transformações de pontuação/comandos
+// continuam as mesmas.
+
+export type DictationOutcome = "command" | "appended" | "empty";
+
+export interface DictationEvents {
+  /** Todo frame de polling com fala detectada (o composer rearma o countdown). */
+  onSpeechActivity?: () => void;
+  /** Ciclo de gravação atingiu o tempo máximo tendo fala: hora de finalizar. */
+  onSegmentEnd?: (blob: Blob, reason: "max") => void;
+  /** Permissão negada, microfone desconectado ou gravador indisponível. */
+  onError?: (message: string) => void;
+}
+
+export interface WhisperDictation {
+  start(): Promise<void>;
+  /** Encerra o ciclo atual e resolve com o áudio capturado (null se vazio). */
+  finalizeSegment(): Promise<Blob | null>;
+  /** Desliga tudo (microfone, VAD, gravador), descartando o ciclo pendente. */
+  stop(): void;
+  isActive(): boolean;
+  isRecording(): boolean;
+}
+
+export function dictationSupported(): boolean {
+  return typeof window !== "undefined"
+    && Boolean(navigator.mediaDevices?.getUserMedia)
+    && typeof MediaRecorder !== "undefined";
+}
+
+function pickRecorderMimeType(): string | undefined {
+  if (typeof MediaRecorder === "undefined") return undefined;
+  const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"];
+  for (const candidate of candidates) {
+    try {
+      if (MediaRecorder.isTypeSupported?.(candidate)) return candidate;
+    } catch {
+      /* alguns navegadores lançam em vez de devolver false */
+    }
+  }
+  return undefined;
+}
+
+// Comandos de pontuação falados (pt-BR) + capitalização — os mesmos que a
+// Web Speech API aplicava no onresult, agora sobre o texto final do Whisper.
+export function applyDictationTextTransforms(transcript: string): string {
+  let out = transcript
+    // Primeiro, remove espaços antes das palavras de pontuação
+    .replace(/\s+\bpar[áa]grafo\b/gi, "\n\n")
+    .replace(/\s+\bdois pontos\b/gi, ":")
+    .replace(/\s+\bponto e v[íi]rgula\b/gi, ";")
+    .replace(/\s+\binterroga[çc][ãa]o\b/gi, "?")
+    .replace(/\s+\bexclama[çc][ãa]o\b/gi, "!")
+    .replace(/\s+\bv[íi]rgula\b/gi, ",")
+    .replace(/\s+\bponto\b/gi, ".")
+    // Depois, substitui as palavras que estão no início
+    .replace(/^par[áa]grafo\b/gi, "\n\n")
+    .replace(/^dois pontos\b/gi, ":")
+    .replace(/^ponto e v[íi]rgula\b/gi, ";")
+    .replace(/^interroga[çc][ãa]o\b/gi, "?")
+    .replace(/^exclama[çc][ãa]o\b/gi, "!")
+    .replace(/^v[íi]rgula\b/gi, ",")
+    .replace(/^ponto\b/gi, ".");
+  // Capitaliza letra após pontuação final (. ? !) e após parágrafo
+  out = out
+    .replace(/([.?!])\s+([a-zà-ÿ])/g, (_match, punct: string, letter: string) => `${punct} ${letter.toUpperCase()}`)
+    .replace(/\n\n\s*([a-zà-ÿ])/g, (_match, letter: string) => `\n\n${letter.toUpperCase()}`);
+  return out;
+}
+
+const SPEECH_START_RMS = 0.03; // acima disso: fala começou
+const SPEECH_STOP_RMS = 0.015; // histerese: abaixo disso: silêncio
+const POLL_INTERVAL_MS = 100;
+const MIN_SEGMENT_BYTES = 1_000; // header + nada útil ≈ descarta
+const DEFAULT_MAX_SEGMENT_MS = 120_000; // 2 min: Whisper ficaria lento além disso
+
+export function createWhisperDictation(
+  events: DictationEvents = {},
+  options: { maxSegmentMs?: number } = {},
+): WhisperDictation {
+  const maxSegmentMs = options.maxSegmentMs ?? DEFAULT_MAX_SEGMENT_MS;
+  const mimeType = pickRecorderMimeType();
+  let stream: MediaStream | null = null;
+  let context: AudioContext | null = null;
+  let analyser: AnalyserNode | null = null;
+  let samples: Float32Array<ArrayBuffer> | null = null;
+  let pollTimer: number | undefined;
+  let cycleTimer: number | undefined;
+  let recorder: MediaRecorder | null = null;
+  let cycle: { chunks: Blob[]; spoke: boolean } | null = null;
+  let pendingBlob: Blob | null = null; // segmento "max" aguardando o chamador
+  let finalizeResolve: ((blob: Blob | null) => void) | null = null;
+  let active = false;
+  let speaking = false;
+
+  const clearCycleTimer = () => {
+    if (cycleTimer !== undefined) { window.clearTimeout(cycleTimer); cycleTimer = undefined; }
+  };
+
+  const startCycle = () => {
+    if (!active || !stream || recorder) return;
+    const current: { chunks: Blob[]; spoke: boolean } = { chunks: [], spoke: false };
+    cycle = current;
+    let instance: MediaRecorder;
+    try {
+      instance = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+    } catch {
+      events.onError?.("Não foi possível gravar o áudio neste navegador.");
+      stop();
+      return;
+    }
+    recorder = instance;
+    instance.ondataavailable = (event) => {
+      if (event.data && event.data.size > 0) current.chunks.push(event.data);
+    };
+    instance.onstop = () => {
+      if (recorder === instance) recorder = null;
+      clearCycleTimer();
+      const blob = new Blob(current.chunks, { type: instance.mimeType || mimeType || "audio/webm" });
+      if (!active) return; // stop() pediu descarte
+      const resolve = finalizeResolve;
+      finalizeResolve = null;
+      if (resolve) {
+        resolve(blob.size >= MIN_SEGMENT_BYTES ? blob : null);
+        startCycle(); // escuta continua para o próximo segmento
+        return;
+      }
+      if (current.spoke && blob.size >= MIN_SEGMENT_BYTES) {
+        // tempo máximo com fala: guarda o segmento e avisa; a escuta continua
+        pendingBlob = blob;
+        startCycle();
+        events.onSegmentEnd?.(blob, "max");
+      } else {
+        startCycle(); // ciclo só com ruído: recomeça em silêncio
+      }
+    };
+    try {
+      instance.start();
+    } catch {
+      recorder = null;
+      events.onError?.("Não foi possível iniciar a gravação.");
+      stop();
+      return;
+    }
+    clearCycleTimer();
+    cycleTimer = window.setTimeout(() => {
+      const currentRecorder = recorder;
+      recorder = null; // onstop não deve resolver finalize pendente deste ciclo
+      try { currentRecorder?.stop(); } catch { /* já parado */ }
+    }, maxSegmentMs);
+  };
+
+  const poll = () => {
+    if (!active) return;
+    if (context?.state === "suspended") { void context.resume().catch(() => undefined); }
+    if (!analyser || !samples || !cycle) return;
+    analyser.getFloatTimeDomainData(samples);
+    let sum = 0;
+    for (let index = 0; index < samples.length; index += 1) sum += samples[index] * samples[index];
+    const rms = Math.sqrt(sum / samples.length);
+    if (!speaking && rms >= SPEECH_START_RMS) speaking = true;
+    else if (speaking && rms < SPEECH_STOP_RMS) speaking = false;
+    if (speaking) {
+      cycle.spoke = true;
+      events.onSpeechActivity?.();
+    }
+  };
+
+  const stop = () => {
+    active = false;
+    speaking = false;
+    if (pollTimer !== undefined) { window.clearInterval(pollTimer); pollTimer = undefined; }
+    clearCycleTimer();
+    const resolve = finalizeResolve;
+    finalizeResolve = null;
+    const currentRecorder = recorder;
+    recorder = null;
+    if (currentRecorder) { try { currentRecorder.stop(); } catch { /* já parado */ } }
+    pendingBlob = null;
+    cycle = null;
+    stream?.getTracks().forEach((track) => track.stop());
+    stream = null;
+    if (context && context.state !== "closed") { void context.close().catch(() => undefined); }
+    context = null;
+    analyser = null;
+    samples = null;
+    resolve?.(null);
+  };
+
+  return {
+    start: async () => {
+      if (active) return;
+      if (!dictationSupported()) {
+        events.onError?.("Ditado por voz não suportado neste navegador.");
+        return;
+      }
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        });
+      } catch (error) {
+        const name = error instanceof DOMException ? error.name : "";
+        events.onError?.(
+          name === "NotAllowedError" ? "Permissão do microfone negada no navegador."
+            : name === "NotFoundError" ? "Nenhum microfone encontrado."
+              : "Não foi possível acessar o microfone.",
+        );
+        stream = null;
+        return;
+      }
+      active = true;
+      speaking = false;
+      pendingBlob = null;
+      try {
+        context = new AudioContext();
+        analyser = context.createAnalyser();
+        analyser.fftSize = 1024;
+        context.createMediaStreamSource(stream).connect(analyser);
+        samples = new Float32Array(analyser.fftSize);
+      } catch {
+        // Sem AudioContext: grava sem detecção de fala — só o tempo máximo finaliza.
+        analyser = null;
+        samples = null;
+      }
+      stream.getAudioTracks()[0]?.addEventListener("ended", () => {
+        if (!active) return;
+        events.onError?.("O microfone foi desconectado.");
+        stop();
+      });
+      startCycle();
+      if (pollTimer !== undefined) window.clearInterval(pollTimer);
+      pollTimer = window.setInterval(poll, POLL_INTERVAL_MS);
+    },
+    finalizeSegment: async () => {
+      if (!active) return null;
+      if (pendingBlob) {
+        const blob = pendingBlob;
+        pendingBlob = null;
+        return blob.size >= MIN_SEGMENT_BYTES ? blob : null;
+      }
+      const currentRecorder = recorder;
+      if (!currentRecorder) return null;
+      return new Promise<Blob | null>((resolve) => {
+        finalizeResolve = resolve;
+        clearCycleTimer();
+        try {
+          currentRecorder.stop();
+        } catch {
+          finalizeResolve = null;
+          resolve(null);
+          if (active) startCycle();
+        }
+      });
+    },
+    stop,
+    isActive: () => active,
+    isRecording: () => recorder !== null,
+  };
+}

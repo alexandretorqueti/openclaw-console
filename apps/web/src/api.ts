@@ -57,6 +57,23 @@ export const api = {
     if (typeof payload.summary !== "string" || !payload.summary.trim()) throw new Error("Resumo por voz vazio");
     return payload.summary.trim();
   },
+  // Ditado por voz: o blob cru do MediaRecorder vai ao BFF, que repassa ao
+  // Whisper (sentinel-whisper). O Content-Type vem do próprio blob (audio/webm…).
+  stt: async (audio: Blob): Promise<string> => {
+    const token = getStoredToken();
+    const response = await fetch(`${API_BASE_URL}/stt`, {
+      method: "POST",
+      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      body: audio,
+    });
+    if (!response.ok) {
+      let detail = "";
+      try { detail = ((await response.json()) as { error?: { message?: string } })?.error?.message ?? ""; } catch { /* resposta não-JSON */ }
+      throw new Error(detail || "Transcrição de voz indisponível (verifique o sentinel-whisper)");
+    }
+    const payload = await response.json() as { text?: unknown };
+    return typeof payload.text === "string" ? payload.text.trim() : "";
+  },
   speechAudio: async (text: string): Promise<Blob> => {
     const token = getStoredToken();
     const response = await fetch(`${API_BASE_URL}/tts`, {

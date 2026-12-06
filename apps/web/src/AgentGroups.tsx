@@ -14,38 +14,15 @@ import type { ApiAgent, ApiMessage } from "./api";
 import { api } from "./api";
 import { MessageSpeechButton } from "./MessageSpeech";
 import { MultiColumnStream, useColumnLayout, useMeasuredHeight } from "./MultiColumnStream";
+import { applyDictationTextTransforms, createWhisperDictation, dictationSupported, type WhisperDictation } from "./dictation";
+import { parseVoiceCommand } from "./voiceCommands";
 
 type SendShortcut = "enter" | "ctrl-enter";
 
-// ------------------------- Ditado por voz (Web Speech API) -------------------------
-type SpeechRecognitionResultLike = { isFinal: boolean; 0: { transcript: string } };
-type SpeechRecognitionEventLike = {
-  resultIndex: number;
-  results: { length: number; [index: number]: SpeechRecognitionResultLike };
-};
-type SpeechRecognitionLike = {
-  lang: string;
-  continuous: boolean;
-  interimResults: boolean;
-  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
-  onerror: ((event: { error?: string }) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-};
+// ------------------------- Ditado por voz (Whisper) -------------------------
+// Captura local com MediaRecorder + VAD → POST /api/stt → sentinel-whisper
+// (mesmo motor do composer; ver ./dictation.ts).
 
-function speechRecognitionCtor(): (new () => SpeechRecognitionLike) | undefined {
-  if (typeof window === "undefined") return undefined;
-  const holder = window as Window & {
-    SpeechRecognition?: new () => SpeechRecognitionLike;
-    webkitSpeechRecognition?: new () => SpeechRecognitionLike;
-  };
-  return holder.SpeechRecognition ?? holder.webkitSpeechRecognition;
-}
-
-function speechRecognitionSupported(): boolean {
-  return Boolean(speechRecognitionCtor());
-}
 
 const colors = ["#7c6df2", "#24b47e", "#f0a23a", "#4c9ffe", "#e06c9f", "#27b4c8"];
 
@@ -460,99 +437,108 @@ export function GroupChatPane({
     [messages, groupAgents],
   );
 
-  // ---- Ditado por voz ----
+  // ---- Ditado por voz (Whisper) ----
   const [listening, setListening] = useState(false);
-  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
-  useEffect(() => () => { recognitionRef.current?.stop(); }, []);
+  const [transcribing, setTranscribing] = useState(false);
+  const [sttError, setSttError] = useState<string | null>(null);
+  const dictationRef = useRef<WhisperDictation | null>(null);
+  const silenceTimerRef = useRef<number | undefined>(undefined);
+  const GROUP_DICTATION_SILENCE_MS = 6_000;
+  const GROUP_MAX_SEGMENT_MS = 120_000;
+  const clearSilenceTimer = () => {
+    if (silenceTimerRef.current !== undefined) { window.clearTimeout(silenceTimerRef.current); silenceTimerRef.current = undefined; }
+  };
+  useEffect(() => () => { clearSilenceTimer(); dictationRef.current?.stop(); }, []);
+  // Erros do ditado somem sozinhos em 6s (mesma regra do composer).
+  useEffect(() => {
+    if (!sttError) return;
+    const timer = window.setTimeout(() => setSttError(null), 6_000);
+    return () => window.clearTimeout(timer);
+  }, [sttError]);
   // Mic desativado no topo da página: interrompe o ditado em andamento imediatamente.
   useEffect(() => {
-    if (!micEnabled && recognitionRef.current) recognitionRef.current.stop();
+    if (!micEnabled && dictationRef.current?.isActive()) stopDictation();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [micEnabled]);
 
-  const toggleListening = () => {
-    if (recognitionRef.current) {
-      recognitionRef.current.stop();
+  // Fala + 6s de silêncio → finaliza o segmento e acrescenta ao campo (aqui
+  // não há auto-envio; "remeter"/"enviar" manda). Tempo máximo de ciclo o
+  // próprio engine avisa (onSegmentEnd) para não perder fala longa.
+  const finalizeGroupSegment = async () => {
+    const dictation = dictationRef.current;
+    if (!dictation || !dictation.isActive()) return;
+    clearSilenceTimer();
+    let blob: Blob | null = null;
+    try {
+      blob = await dictation.finalizeSegment();
+    } catch {
+      blob = null;
+    }
+    if (!blob) return;
+    setTranscribing(true);
+    setSttError(null);
+    let raw = "";
+    try {
+      raw = await api.stt(blob);
+    } catch (error) {
+      setSttError(error instanceof Error ? error.message : "Falha ao transcrever o ditado.");
+    } finally {
+      setTranscribing(false);
+    }
+    const transcript = applyDictationTextTransforms(raw).trim();
+    if (!transcript) return;
+    if (parseVoiceCommand(transcript)?.type === "send") {
+      if (draftRef.current.trim()) submitMessage();
       return;
     }
-    if (!micEnabled) return;
-    const Ctor = speechRecognitionCtor();
-    if (!Ctor) return;
-    const recognition = new Ctor();
-    recognition.lang = "pt-BR";
-    recognition.continuous = true;
-    recognition.interimResults = false;
-    recognition.onresult = (event) => {
-      let text = "";
-      for (let index = event.resultIndex; index < event.results.length; index += 1) {
-        const result = event.results[index];
-        if (result.isFinal) {
-          let transcript = result[0].transcript;
-          
-          // Comandos customizados de pontuação (português)
-          // Primeiro, remove espaços antes das palavras de pontuação
-          transcript = transcript
-            .replace(/\s+\bpar[áa]grafo\b/gi, "\n\n")
-            .replace(/\s+\bdois pontos\b/gi, ":")
-            .replace(/\s+\bponto e v[íi]rgula\b/gi, ";")
-            .replace(/\s+\binterroga[çc][ãa]o\b/gi, "?")
-            .replace(/\s+\bexclama[çc][ãa]o\b/gi, "!")
-            .replace(/\s+\bv[íi]rgula\b/gi, ",")
-            .replace(/\s+\bponto\b/gi, ".");
-          
-          // Depois, substitui as palavras que estão no início
-          transcript = transcript
-            .replace(/^par[áa]grafo\b/gi, "\n\n")
-            .replace(/^dois pontos\b/gi, ":")
-            .replace(/^ponto e v[íi]rgula\b/gi, ";")
-            .replace(/^interroga[çc][ãa]o\b/gi, "?")
-            .replace(/^exclama[çc][ãa]o\b/gi, "!")
-            .replace(/^v[íi]rgula\b/gi, ",")
-            .replace(/^ponto\b/gi, ".");
-          
-          // Capitaliza letra após pontuação final (. ? !) e após parágrafo
-          transcript = transcript
-            .replace(/([.?!])\s+([a-zà-ÿ])/g, (_m, punct, letter) => `${punct} ${letter.toUpperCase()}`)
-            .replace(/\n\n\s*([a-zà-ÿ])/g, (_m, letter) => `\n\n${letter.toUpperCase()}`);
-          
-          // Comando para enviar mensagem
-          if (/^\s*remeter\s*$/i.test(transcript)) {
-            const currentText = draftRef.current.trim();
-            if (currentText) {
-              submitMessage();
-            }
-            return;
-          }
-          
-          text += transcript;
-        }
-      }
-      text = text.trim();
-      if (!text) return;
-      const current = draftRef.current;
-      
-      // Não adicionar espaço antes de pontuação ou quebras de linha
-      const startsWithPunctuation = /^[\.,;:!?\n]/.test(text);
-      const separator = startsWithPunctuation ? '' : ' ';
-      
-      setDraft(current.trim() ? `${current.trimEnd()}${separator}${text}` : text);
-    };
-    recognition.onerror = () => { recognitionRef.current = null; setListening(false); };
-    recognition.onend = () => { recognitionRef.current = null; setListening(false); };
-    recognitionRef.current = recognition;
-    try {
-      recognition.start();
-      setListening(true);
-    } catch {
-      recognitionRef.current = null;
-      setListening(false);
+    const current = draftRef.current;
+    const separator = /^[\.,;:!?\n]/.test(transcript) ? "" : " ";
+    draftRef.current = current.trim() ? `${current.trimEnd()}${separator}${transcript}` : transcript;
+    setDraft(draftRef.current);
+  };
+  const stopDictation = () => {
+    clearSilenceTimer();
+    dictationRef.current?.stop();
+    dictationRef.current = null;
+    setListening(false);
+  };
+  const toggleListening = async () => {
+    if (dictationRef.current?.isActive()) {
+      stopDictation();
+      return;
     }
+    if (!micEnabled || !dictationSupported()) return;
+    const dictation = createWhisperDictation(
+      {
+        onSpeechActivity: () => {
+          clearSilenceTimer();
+          silenceTimerRef.current = window.setTimeout(() => { void finalizeGroupSegment(); }, GROUP_DICTATION_SILENCE_MS);
+        },
+        onSegmentEnd: () => { void finalizeGroupSegment(); },
+        onError: (message) => {
+          setSttError(message);
+          if (dictationRef.current === dictation) {
+            dictationRef.current = null;
+            setListening(false);
+          }
+        },
+      },
+      { maxSegmentMs: GROUP_MAX_SEGMENT_MS },
+    );
+    dictationRef.current = dictation;
+    await dictation.start();
+    if (!dictation.isActive()) {
+      if (dictationRef.current === dictation) dictationRef.current = null;
+      setListening(false);
+      return;
+    }
+    setListening(true);
   };
 
   const submitMessage = useCallback(() => {
     clearEnterDebounce();
     // Enviar interrompe o ditado por voz, se ativo.
-    if (recognitionRef.current) recognitionRef.current.stop();
+    if (dictationRef.current?.isActive()) stopDictation();
     const content = draftRef.current.trim();
     if (!content || sending) return;
     setSending(true);
@@ -756,16 +742,16 @@ export function GroupChatPane({
               </Select>
             </Box>
             <Box className="composer-toolbar-right">
-              {micEnabled && <Tooltip title={!speechRecognitionSupported() ? "Ditado por voz não suportado neste navegador (use Chrome/Edge/Safari)" : listening ? "Parar ditado" : "Ditar por voz (a fala vira texto no campo)"}>
+              {micEnabled && <Tooltip title={sttError ?? (transcribing ? "Transcrevendo no Whisper…" : !dictationSupported() ? "Ditado por voz não suportado neste navegador" : listening ? "Parar ditado (6s de silêncio acrescenta o texto)" : "Ditar por voz (Whisper; a fala vira texto no campo)")}>
                 <span>
                   <IconButton
                     type="button"
                     className={listening ? "mic-button listening" : "mic-button"}
                     onClick={toggleListening}
-                    disabled={!speechRecognitionSupported() || groupAgents.length === 0}
+                    disabled={!dictationSupported() || groupAgents.length === 0 || transcribing}
                     aria-label={listening ? "Parar ditado" : "Ditar por voz"}
                   >
-                    {listening ? <StopCircleRounded /> : <MicRounded />}
+                    {transcribing ? <CircularProgress size={20} /> : listening ? <StopCircleRounded /> : <MicRounded />}
                   </IconButton>
                 </span>
               </Tooltip>}

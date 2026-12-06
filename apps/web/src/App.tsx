@@ -28,6 +28,7 @@ import { MultiColumnStream, useColumnLayout, useMeasuredHeight, type MultiColumn
 import { AttachmentPreviews } from "./AttachmentPreviews";
 import { useAttachments, type AttachmentItem } from "./attachments";
 import { parseVoiceCommand, normalizeText } from "./voiceCommands";
+import { applyDictationTextTransforms, createWhisperDictation, dictationSupported, type DictationOutcome, type WhisperDictation } from "./dictation";
 
 const colors = ["#7c6df2", "#24b47e", "#f0a23a", "#4c9ffe", "#e06c9f", "#27b4c8"];
 type ConsoleView = "conversations" | "agents" | "groups" | "providers" | "vigia";
@@ -505,39 +506,10 @@ function toolActivityPreview(message: ApiMessage) {
 }
 
 type SendShortcut = "enter" | "ctrl-enter";
-// ------------------------- Ditado por voz (Web Speech API) -------------------------
-// Usa o reconhecimento de fala nativo do navegador (Chrome/Edge/Safari) para
-// transcrever o microfone direto no rascunho do composer — sem backend extra.
-type SpeechRecognitionResultLike = { isFinal: boolean; 0: { transcript: string } };
-type SpeechRecognitionEventLike = {
-  resultIndex: number;
-  results: { length: number; [index: number]: SpeechRecognitionResultLike };
-};
-type SpeechRecognitionLike = {
-  lang: string;
-  continuous: boolean;
-  interimResults: boolean;
-  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
-  onerror: ((event: { error?: string }) => void) | null;
-  onend: (() => void) | null;
-  onstart?: (() => void) | null;
-  onspeechstart?: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-};
+// ------------------------- Ditado por voz (Whisper) -------------------------
+// Captura local com MediaRecorder + VAD por RMS → POST /api/stt → Whisper
+// (sentinel-whisper no host). O motor do ditado está em ./dictation.ts.
 
-function speechRecognitionCtor(): (new () => SpeechRecognitionLike) | undefined {
-  if (typeof window === "undefined") return undefined;
-  const holder = window as Window & {
-    SpeechRecognition?: new () => SpeechRecognitionLike;
-    webkitSpeechRecognition?: new () => SpeechRecognitionLike;
-  };
-  return holder.SpeechRecognition ?? holder.webkitSpeechRecognition;
-}
-
-function speechRecognitionSupported(): boolean {
-  return Boolean(speechRecognitionCtor());
-}
 
 // Persona do modo vigia: um assistente esperto por trás do ombro — generalista,
 // entende o que o usuário faz (qualquer atividade), comenta no momento oportuno,
@@ -721,7 +693,9 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
 
   const [listening, setListening] = useState(false);
   const [silenceRemainingMs, setSilenceRemainingMs] = useState<number | null>(null);
-  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const [transcribing, setTranscribing] = useState(false);
+  const [sttError, setSttError] = useState<string | null>(null);
+  const dictationRef = useRef<WhisperDictation | null>(null);
   const silenceTimerRef = useRef<number | undefined>(undefined);
   const countdownIntervalRef = useRef<number | undefined>(undefined);
   const silenceDeadlineRef = useRef<number | undefined>(undefined);
@@ -730,9 +704,6 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   const pausedForTtsRef = useRef(false);
   // Parada intencional (botão, clique/digitação, envio) → não religa sozinho.
   const intentionalStopRef = useRef(false);
-  // Timer de religada após o navegador encerrar a escuta por silêncio (no-speech).
-  const restartTimerRef = useRef<number | undefined>(undefined);
-  const silentEndCountRef = useRef(0);
   const clearSilenceTimer = () => {
     if (silenceTimerRef.current !== undefined) { window.clearTimeout(silenceTimerRef.current); silenceTimerRef.current = undefined; }
     if (countdownIntervalRef.current !== undefined) { window.clearInterval(countdownIntervalRef.current); countdownIntervalRef.current = undefined; }
@@ -746,18 +717,10 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     setSilenceRemainingMs(DICTATION_SILENCE_MS);
     silenceTimerRef.current = window.setTimeout(() => {
       clearSilenceTimer();
-      // Se o usuário desligou o microfone, recognitionRef já é null → não envia
-      if (!recognitionRef.current) return;
-      const text = (draftRef.current || "").trim();
-      if (!text) { recognitionRef.current.stop(); return; }
+      // Se o usuário desligou o microfone, a escuta já caiu → não finaliza
+      if (!dictationRef.current?.isActive()) return;
       if (busyRef.current || loading) { armSilenceTimer(); return; } // ocupado: segue ouvindo
-      autoResumeRef.current = true; // após a resposta, religa o mic
-      intentionalStopRef.current = true; // fim do segmento de ditado (não religa já)
-      recognitionRef.current.stop(); // onend limpa refs e estado
-      // Zera a ref antes do submit: o envio automático não deve passar pelo guard
-      // de "envio manual interrompe o ditado" (que apagaria o autoResumeRef).
-      recognitionRef.current = null;
-      void submitDraftRef.current();
+      void finalizeDictatedSegment();
     }, DICTATION_SILENCE_MS);
     countdownIntervalRef.current = window.setInterval(() => {
       const remaining = (silenceDeadlineRef.current ?? 0) - Date.now();
@@ -769,123 +732,104 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
       setSilenceRemainingMs(remaining);
     }, 100);
   };
-  const clearRestartTimer = () => {
-    if (restartTimerRef.current !== undefined) { window.clearTimeout(restartTimerRef.current); restartTimerRef.current = undefined; }
-  };
-  // O navegador encerra a escuta sozinho após alguns segundos de silêncio
-  // (no-speech), mesmo com continuous:true. Nesse caso religa com backoff
-  // curto (0,25s→1,5s) para o mic ficar pronto até a primeira fala. Paradas
-  // intencionais (botão, clique/digitação, envio) não religam; durante a
-  // resposta do agente (busy) a religada fica por conta do efeito de processing.
-  const handleRecognitionEnd = () => {
-    const wasActive = recognitionRef.current !== null;
-    clearSilenceTimer();
-    recognitionRef.current = null;
-    setListening(false);
-    if (!wasActive || busyRef.current || intentionalStopRef.current) return;
-    silentEndCountRef.current += 1;
-    const delay = Math.min(250 * silentEndCountRef.current, 1500);
-    clearRestartTimer();
-    restartTimerRef.current = window.setTimeout(() => {
-      restartTimerRef.current = undefined;
-      if (!busyRef.current && !intentionalStopRef.current && !recognitionRef.current) startListening();
-    }, delay);
-  };
-  const startListening = () => {
-    if (!micEnabled) return;
-    if (recognitionRef.current) return;
-    const Ctor = speechRecognitionCtor();
-    if (!Ctor) return;
-    const recognition = new Ctor();
-    recognition.lang = "pt-BR";
-    recognition.continuous = true;
-    recognition.interimResults = true;
-    // Qualquer atividade de fala rearma o timer de silêncio
-    recognition.onspeechstart = () => { armSilenceTimer(); };
-    recognition.onstart = () => { intentionalStopRef.current = false; silentEndCountRef.current = 0; };
-    recognition.onresult = (event) => {
-      armSilenceTimer();
-      let text = "";
-      for (let index = event.resultIndex; index < event.results.length; index += 1) {
-        const result = event.results[index];
-        if (result.isFinal) {
-          let transcript = result[0].transcript;
-          
-          // Comandos customizados de pontuação (português)
-          // Primeiro, remove espaços antes das palavras de pontuação
-          transcript = transcript
-            .replace(/\s+\bpar[áa]grafo\b/gi, "\n\n")
-            .replace(/\s+\bdois pontos\b/gi, ":")
-            .replace(/\s+\bponto e v[íi]rgula\b/gi, ";")
-            .replace(/\s+\binterroga[çc][ãa]o\b/gi, "?")
-            .replace(/\s+\bexclama[çc][ãa]o\b/gi, "!")
-            .replace(/\s+\bv[íi]rgula\b/gi, ",")
-            .replace(/\s+\bponto\b/gi, ".");
-          
-          // Depois, substitui as palavras que estão no início
-          transcript = transcript
-            .replace(/^par[áa]grafo\b/gi, "\n\n")
-            .replace(/^dois pontos\b/gi, ":")
-            .replace(/^ponto e v[íi]rgula\b/gi, ";")
-            .replace(/^interroga[çc][ãa]o\b/gi, "?")
-            .replace(/^exclama[çc][ãa]o\b/gi, "!")
-            .replace(/^v[íi]rgula\b/gi, ",")
-            .replace(/^ponto\b/gi, ".");
-          
-          // Capitaliza letra após pontuação final (. ? !) e após parágrafo
-          transcript = transcript
-            .replace(/([.?!])\s+([a-zà-ÿ])/g, (_m, punct, letter) => `${punct} ${letter.toUpperCase()}`)
-            .replace(/\n\n\s*([a-zà-ÿ])/g, (_m, letter) => `\n\n${letter.toUpperCase()}`);
-          
-          // Comandos de voz: enviar, navegar entre chats, abrir agente
-          const voiceCommand = parseVoiceCommand(transcript);
-          if (voiceCommand) {
-            if (voiceCommand.type === "send") {
-              const currentText = draftRef.current.trim();
-              if (currentText) void submitDraft();
-            } else if (voiceCommand.type === "nextChat") {
-              onVoiceNavigateRef.current?.("next");
-            } else if (voiceCommand.type === "previousChat") {
-              onVoiceNavigateRef.current?.("previous");
-            } else if (voiceCommand.type === "openAgent") {
-              onVoiceOpenAgentRef.current?.(voiceCommand.name);
-            }
-            return; // Não adiciona o comando ao texto
-          }
-          
-          text += transcript;
-        }
-      }
-      text = text.trim();
-      if (!text) return;
-      const current = draftRef.current;
-      
-      // Não adicionar espaço antes de pontuação ou quebras de linha
-      const startsWithPunctuation = /^[\.,;:!?\n]/.test(text);
-      const separator = startsWithPunctuation ? '' : ' ';
-      
-      updateDraft(current.trim() ? `${current.trimEnd()}${separator}${text}` : text);
-    };
-    recognition.onerror = (event) => {
-      if (event.error === "no-speech") { handleRecognitionEnd(); return; }
-      clearSilenceTimer(); recognitionRef.current = null; setListening(false);
-    };
-    recognition.onend = handleRecognitionEnd;
-    recognitionRef.current = recognition;
+  // ---- Finalização de segmento ditado (Whisper) ----
+  // Transcreve o blob no BFF (POST /api/stt → sentinel-whisper). Erro aparece
+  // no tooltip do mic e some sozinho em 6s.
+  const transcribeSegment = async (blob: Blob): Promise<string> => {
+    setTranscribing(true);
+    setSttError(null);
     try {
-      recognition.start();
-      setListening(true);
-    } catch {
-      clearSilenceTimer();
-      recognitionRef.current = null;
-      setListening(false);
+      return await api.stt(blob);
+    } catch (error) {
+      setSttError(error instanceof Error ? error.message : "Falha ao transcrever o ditado.");
+      return "";
+    } finally {
+      setTranscribing(false);
     }
   };
-  const stopListening = () => { intentionalStopRef.current = true; clearRestartTimer(); clearSilenceTimer(); autoResumeRef.current = false; recognitionRef.current?.stop(); };
-  const toggleListening = () => { if (recognitionRef.current) stopListening(); else startListening(); };
+  // Aplica pontuação falada + comandos de voz (enviar/navegar/abrir agente) e
+  // devolve o que aconteceu — "appended" autoriza o auto-envio pelo chamador.
+  const processDictatedText = (raw: string): DictationOutcome => {
+    const transcript = applyDictationTextTransforms(raw).trim();
+    if (!transcript) return "empty";
+    const voiceCommand = parseVoiceCommand(transcript);
+    if (voiceCommand) {
+      if (voiceCommand.type === "send") {
+        const currentText = (draftRef.current || "").trim();
+        if (currentText) void submitDraft();
+      } else if (voiceCommand.type === "nextChat") {
+        onVoiceNavigateRef.current?.("next");
+      } else if (voiceCommand.type === "previousChat") {
+        onVoiceNavigateRef.current?.("previous");
+      } else if (voiceCommand.type === "openAgent") {
+        onVoiceOpenAgentRef.current?.(voiceCommand.name);
+      }
+      return "command";
+    }
+    const current = draftRef.current;
+    const startsWithPunctuation = /^[\.,;:!?\n]/.test(transcript);
+    const separator = startsWithPunctuation ? "" : " ";
+    const next = current.trim() ? `${current.trimEnd()}${separator}${transcript}` : transcript;
+    draftRef.current = next; // submit no mesmo tick precisa ver o texto novo
+    updateDraft(next);
+    return "appended";
+  };
+  // Encerra o segmento ditado: pega o áudio do gravador, desliga o mic,
+  // transcreve, aplica comandos/pontuação e envia (autoResume religa depois).
+  const finalizeDictatedSegment = async (): Promise<void> => {
+    const dictation = dictationRef.current;
+    if (!dictation || !dictation.isActive()) return;
+    clearSilenceTimer();
+    autoResumeRef.current = true;
+    intentionalStopRef.current = true; // onend não religa por conta própria
+    let blob: Blob | null = null;
+    try {
+      blob = await dictation.finalizeSegment();
+    } catch {
+      blob = null;
+    }
+    dictation.stop();
+    if (dictationRef.current === dictation) dictationRef.current = null;
+    setListening(false);
+    if (!blob) return;
+    const text = await transcribeSegment(blob);
+    if (!text) return;
+    const outcome = processDictatedText(text);
+    if (outcome === "appended") void submitDraftRef.current();
+  };
+  const startListening = async () => {
+    if (!micEnabled) return;
+    if (dictationRef.current?.isActive()) return;
+    if (!dictationSupported()) return;
+    const dictation = createWhisperDictation({
+      // Toda fala rearma o countdown de envio (mesma regra do onspeechstart antigo).
+      onSpeechActivity: () => { armSilenceTimer(); },
+      onSegmentEnd: () => { void finalizeDictatedSegment(); },
+      onError: (message) => {
+        setSttError(message);
+        if (dictationRef.current === dictation) {
+          dictationRef.current = null;
+          setListening(false);
+        }
+      },
+    });
+    dictationRef.current = dictation;
+    intentionalStopRef.current = false;
+    await dictation.start();
+    if (!dictation.isActive()) {
+      if (dictationRef.current === dictation) {
+        dictationRef.current = null;
+        setListening(false);
+      }
+      return;
+    }
+    setListening(true);
+  };
+  const stopListening = () => { intentionalStopRef.current = true; clearSilenceTimer(); autoResumeRef.current = false; dictationRef.current?.stop(); dictationRef.current = null; setListening(false); };
+  const toggleListening = () => { if (dictationRef.current?.isActive()) stopListening(); else void startListening(); };
   // Mic desativado no topo da página: interrompe o ditado em andamento imediatamente.
   useEffect(() => {
-    if (!micEnabled && recognitionRef.current) stopListening();
+    if (!micEnabled && dictationRef.current?.isActive()) stopListening();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [micEnabled]);
   // Evita que o reconhecimento capte a própria voz do agente. Se o usuário
@@ -893,7 +837,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   // se o microfone já estava parado, não inicia nada por conta própria.
   useEffect(() => {
     if (ttsSpeaking) {
-      if (recognitionRef.current) {
+      if (dictationRef.current?.isActive()) {
         pausedForTtsRef.current = true;
         stopListening();
       }
@@ -903,7 +847,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     pausedForTtsRef.current = false;
     if (micEnabled && !busyRef.current && !loading) {
       window.setTimeout(() => {
-        if (micEnabled && !busyRef.current && !loading && !recognitionRef.current) startListening();
+        if (micEnabled && !busyRef.current && !loading && !dictationRef.current?.isActive()) void startListening();
       }, 0);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -913,31 +857,31 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   useEffect(() => {
     const finished = wasProcessingRef.current && !processing;
     wasProcessingRef.current = processing;
-    if (finished && autoResumeRef.current && micEnabled && !recognitionRef.current) {
+    if (finished && autoResumeRef.current && micEnabled && !dictationRef.current?.isActive()) {
       autoResumeRef.current = false;
-      startListening();
+      void startListening();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [processing]);
-  useEffect(() => () => { intentionalStopRef.current = true; clearRestartTimer(); recognitionRef.current?.stop(); clearSilenceTimer(); }, []);
+  useEffect(() => () => { intentionalStopRef.current = true; dictationRef.current?.stop(); dictationRef.current = null; clearSilenceTimer(); }, []);
   // Auto-liga o ditado ao abrir o chat (quando ocioso): o timer de silêncio só
   // arma após a primeira fala (onspeechstart), então não há envio acidental.
   // Com autoResumeRef=true, o mic também religa sozinho após a resposta do
   // agente; clicar/digitar no campo (ou o botão) desliga sem religar.
   useEffect(() => {
-    if (!speechRecognitionSupported()) return;
+    if (!dictationSupported()) return;
     if (!micEnabled) return;
     if (!session || busyRef.current || loading) return;
     autoResumeRef.current = true;
-    startListening();
+    void startListening();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const submitDraft = async () => {
     clearEnterDebounce();
     // Enviar manualmente interrompe o ditado (o auto-envio por silêncio já
-    // parou o mic antes de chegar aqui — recognitionRef fica null lá).
-    if (recognitionRef.current) stopListening();
+    // parou o mic antes de chegar aqui — dictationRef já foi nullado lá).
+    if (dictationRef.current?.isActive()) stopListening();
     // Lê sempre o valor vivo via refs — seguro para o debounce (setTimeout) chamar
     // sem depender de closure de render.
     const text = (draftRef.current || "").trim();
@@ -1042,9 +986,9 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
           {attachments.error && <Typography variant="caption" color="error" role="alert" className="attachment-error">{attachments.error}</Typography>}
         </Box>
       )}
-      <TextField inputRef={textareaInputRef} multiline maxRows={5} fullWidth onPaste={handleComposerPaste} placeholder={loading ? "Carregando histórico…" : busy ? `Escreva aqui (o envio só habilita quando ${agent.name} terminar)…` : `Conversar com ${agent.name} nesta sessão…`} disabled={false} value={draft} onChange={(e) => updateDraft(e.target.value)} minRows={1} variant="standard" InputProps={{ disableUnderline: true }} onFocus={() => { if (recognitionRef.current) stopListening(); }} onKeyDown={(event) => {
+      <TextField inputRef={textareaInputRef} multiline maxRows={5} fullWidth onPaste={handleComposerPaste} placeholder={loading ? "Carregando histórico…" : busy ? `Escreva aqui (o envio só habilita quando ${agent.name} terminar)…` : `Conversar com ${agent.name} nesta sessão…`} disabled={false} value={draft} onChange={(e) => updateDraft(e.target.value)} minRows={1} variant="standard" InputProps={{ disableUnderline: true }} onFocus={() => { if (dictationRef.current?.isActive()) stopListening(); }} onKeyDown={(event) => {
       // Digitar com o teclado encerra o ditado por voz.
-      if (recognitionRef.current) stopListening();
+      if (dictationRef.current?.isActive()) stopListening();
       // Regra única de envio, fiel ao atalho configurado:
       //  - "enter": Enter envia; Shift+Enter quebra linha.
       //  - "ctrl-enter": Ctrl/Cmd+Enter envia; Enter quebra linha.
@@ -1114,9 +1058,9 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
               {screenshotBusy ? <CircularProgress size={18} thickness={5} /> : <PhotoCameraRounded fontSize="small" />}
             </IconButton>
           </Tooltip>
-          {micEnabled && <Tooltip title={!speechRecognitionSupported() ? "Ditado por voz não suportado neste navegador (use Chrome/Edge/Safari)" : listening ? (silenceRemainingMs !== null && silenceRemainingMs > 0 ? `Envia em ${Math.ceil(silenceRemainingMs / 1000)}s — clique para cancelar` : "Parar ditado") : "Ditar por voz (6s de silêncio envia; o mic religa após a resposta)"}><span><Box className="mic-wrap">
+          {micEnabled && <Tooltip title={sttError ?? (transcribing ? "Transcrevendo no Whisper…" : !dictationSupported() ? "Ditado por voz não suportado neste navegador" : listening ? (silenceRemainingMs !== null && silenceRemainingMs > 0 ? `Envia em ${Math.ceil(silenceRemainingMs / 1000)}s — clique para cancelar` : "Parar ditado") : "Ditar por voz (Whisper; 6s de silêncio envia; o mic religa após a resposta)")}><span><Box className="mic-wrap">
           {listening && silenceRemainingMs !== null && silenceRemainingMs > 0 && <CircularProgress className={silenceRemainingMs <= 3000 ? "mic-countdown urgent" : "mic-countdown"} variant="determinate" size={46} thickness={3} value={(silenceRemainingMs / DICTATION_SILENCE_MS) * 100} />}
-          <IconButton type="button" className={listening ? "mic-button listening" : "mic-button"} onClick={toggleListening} disabled={!speechRecognitionSupported()} aria-label={listening ? "Parar ditado" : "Ditar por voz"}>{listening ? <StopCircleRounded /> : <MicRounded />}</IconButton>
+          <IconButton type="button" className={listening ? "mic-button listening" : "mic-button"} onClick={toggleListening} disabled={!dictationSupported() || transcribing} aria-label={listening ? "Parar ditado" : "Ditar por voz"}>{transcribing ? <CircularProgress size={20} /> : listening ? <StopCircleRounded /> : <MicRounded />}</IconButton>
           </Box></span></Tooltip>}
           <IconButton type="submit" className="send-button" disabled={(!draft.trim() && attachments.items.length === 0) || attachments.processing || busy || loading}><SendRounded /></IconButton>
         </Box>

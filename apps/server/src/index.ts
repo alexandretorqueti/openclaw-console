@@ -37,6 +37,7 @@ import { lookup as dnsLookup } from "node:dns/promises";
 import { completionsUrl, createVoiceQueue, createVoiceWarmer, isPhononModel, pickSummaryModel, sanitizeSpeechText, summaryCandidates, type LocalModelInfo } from "./voice.js";
 import { createLocalModelManager } from "./local-model.js";
 import { captureScreenshot, captureWebcam } from "./screenshot.js";
+import { createSttTranscriber } from "./stt.js";
 import { registerLmstudioProxy } from "./lmstudio-proxy.js";
 
 const port = Number.parseInt(process.env.PORT ?? "47831", 10);
@@ -130,6 +131,13 @@ const app = Fastify({
     },
   },
 });
+// Ditado por voz: o front POSTa o blob cru do MediaRecorder (audio/webm opus,
+// audio/mp4...). Sem parser próprio o Fastify rejeitaria esses content-types.
+app.addContentTypeParser(
+  ["audio/webm", "audio/ogg", "audio/wav", "audio/x-wav", "audio/mpeg", "audio/mp4", "audio/x-m4a", "audio/aac", "audio/flac", "application/octet-stream"],
+  { parseAs: "buffer" },
+  (_request, body, done) => done(null, body),
+);
 const allowedCorsOrigin = (origin: string | undefined): boolean => {
   if (!origin) return false;
   if (origin === "https://ia.globaltecnologia.net") return true;
@@ -650,6 +658,25 @@ app.post("/api/vigia/lease", async (request) => {
     return { owner: true };
   }
   return { owner: false };
+});
+
+// STT — ditado por voz: buffer do navegador → Whisper (sentinel-whisper no host).
+const transcribeDictation = createSttTranscriber();
+app.post("/api/stt", { bodyLimit: 8 * 1024 * 1024 }, async (request, reply) => {
+  const audio = request.body;
+  if (!Buffer.isBuffer(audio) || audio.byteLength === 0) {
+    return reply.code(400).send({ error: { code: "BAD_BODY", message: "Envie o áudio como corpo binário (audio/webm etc.)" } });
+  }
+  try {
+    const result = await transcribeDictation(audio, request.headers["content-type"]);
+    return { text: result.text, ...(result.language ? { language: result.language } : {}), ...(typeof result.duration === "number" ? { duration: result.duration } : {}) };
+  } catch (error) {
+    const status = (error as { status?: number }).status;
+    request.log.warn({ err: error }, "stt: transcrição falhou");
+    return reply.code(status && status >= 400 && status < 600 ? status : 502).send({
+      error: { code: status === 503 ? "STT_UNAVAILABLE" : "STT_ERROR", message: error instanceof Error ? error.message : "Whisper indisponível" },
+    });
+  }
 });
 
 app.post("/api/tts", async (request, reply) => {
