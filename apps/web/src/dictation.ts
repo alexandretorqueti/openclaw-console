@@ -75,8 +75,12 @@ export function applyDictationTextTransforms(transcript: string): string {
   return out;
 }
 
-const SPEECH_START_RMS = 0.03; // acima disso: fala começou
+const SPEECH_START_RMS = 0.03; // teto do limiar (microfones mais altos)
 const SPEECH_STOP_RMS = 0.015; // histerese: abaixo disso: silêncio
+// Os limiares reais são calibrados nos primeiros ~2s de captura (ruído de
+// fundo do mic): start = média + 3·desvio, clampada em [0,008 .. 0,03].
+// Sem isso, microfone baixo nunca "fala" e o ditado não começa nunca.
+const CALIB_FRAMES = 20;
 const POLL_INTERVAL_MS = 100;
 const MIN_SEGMENT_BYTES = 1_000; // header + nada útil ≈ descarta
 const DEFAULT_MAX_SEGMENT_MS = 120_000; // 2 min: Whisper ficaria lento além disso
@@ -103,6 +107,11 @@ export function createWhisperDictation(
   let finalizeResolve: ((blob: Blob | null) => void) | null = null;
   let active = false;
   let speaking = false;
+  let startThr = SPEECH_START_RMS;
+  let stopThr = SPEECH_STOP_RMS;
+  let calibN = 0;
+  let calibSum = 0;
+  let calibSq = 0;
   let quietFrames = 0; // frames consecutivos de silêncio desde a última fala
   let pendingReason: SegmentReason = "max";
   let hasVad = false; // Analyser ativo; sem ele, todo "max" é entregue
@@ -182,8 +191,21 @@ export function createWhisperDictation(
     let sum = 0;
     for (let index = 0; index < samples.length; index += 1) sum += samples[index] * samples[index];
     const rms = Math.sqrt(sum / samples.length);
-    if (!speaking && rms >= SPEECH_START_RMS) speaking = true;
-    else if (speaking && rms < SPEECH_STOP_RMS) speaking = false;
+    if (calibN < CALIB_FRAMES) {
+      // calibrando o limiar com o ruído de fundo; ainda não detecta fala
+      calibN += 1;
+      calibSum += rms;
+      calibSq += rms * rms;
+      if (calibN === CALIB_FRAMES) {
+        const mean = calibSum / CALIB_FRAMES;
+        const sd = Math.sqrt(Math.max(0, calibSq / CALIB_FRAMES - mean * mean));
+        startThr = Math.min(SPEECH_START_RMS, Math.max(0.008, mean + 3 * sd + 0.004));
+        stopThr = Math.max(0.004, startThr * 0.5);
+      }
+      return;
+    }
+    if (!speaking && rms >= startThr) speaking = true;
+    else if (speaking && rms < stopThr) speaking = false;
     if (speaking) {
       cycle.spoke = true;
       quietFrames = 0;
@@ -243,6 +265,11 @@ export function createWhisperDictation(
       active = true;
       speaking = false;
       pendingBlob = null;
+      calibN = 0;
+      calibSum = 0;
+      calibSq = 0;
+      startThr = SPEECH_START_RMS;
+      stopThr = SPEECH_STOP_RMS;
       try {
         context = new AudioContext();
         analyser = context.createAnalyser();

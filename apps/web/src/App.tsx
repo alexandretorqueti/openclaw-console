@@ -693,6 +693,8 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
 
   const [listening, setListening] = useState(false);
   const [wakeRemainingMs, setWakeRemainingMs] = useState<number | null>(null);
+  const [speakingPulse, setSpeakingPulse] = useState(false);
+  const pulseTimerRef = useRef<number | undefined>(undefined);
   const [transcribing, setTranscribing] = useState(false);
   const [sttError, setSttError] = useState<string | null>(null);
   const dictationRef = useRef<WhisperDictation | null>(null);
@@ -777,6 +779,14 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     if (dictationRef.current?.isActive()) return;
     if (!dictationSupported()) return;
     const dictation = createWhisperDictation({
+      // Feedback visual de "o microfone te ouviu": o botão pisca verde a cada
+      // fala detectada pelo VAD (sem isso, o usuário não tem como distinguir
+      // limiar alto de microfone mudo).
+      onSpeechActivity: () => {
+        setSpeakingPulse(true);
+        if (pulseTimerRef.current !== undefined) window.clearTimeout(pulseTimerRef.current);
+        pulseTimerRef.current = window.setTimeout(() => setSpeakingPulse(false), 700);
+      },
       onSegmentEnd: (blob) => { void handleDictationSegment(blob); },
       onError: (message) => {
         setSttError(message);
@@ -837,18 +847,31 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [processing]);
-  useEffect(() => () => { intentionalStopRef.current = true; dictationRef.current?.stop(); dictationRef.current = null; stopWakeCountdown(); }, []);
+  useEffect(() => () => { intentionalStopRef.current = true; dictationRef.current?.stop(); dictationRef.current = null; stopWakeCountdown(); if (pulseTimerRef.current !== undefined) window.clearTimeout(pulseTimerRef.current); }, []);
   // Auto-liga a escuta ao abrir o chat (quando ocioso): com o gate de wake,
   // nada vai para a caixa sem "ei, console" — ligar o mic não gera envio
   // acidental. autoResumeRef=true mantém o mic de pé após a resposta do agente.
+  const autoStartPendingRef = useRef(false);
   useEffect(() => {
     if (!dictationSupported()) return;
     if (!micEnabled) return;
-    if (!session || busyRef.current || loading) return;
+    if (!session) return;
+    if (busyRef.current || loading) { autoStartPendingRef.current = true; return; }
     autoResumeRef.current = true;
     void startListening();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  // Se a auto-escuta foi adiada (chat ocupado/carregando na montagem), liga na
+  // primeira vez que o composer ficar ocioso.
+  useEffect(() => {
+    if (!autoStartPendingRef.current || !micEnabled) return;
+    if (busy || loading || !session) return;
+    if (dictationRef.current?.isActive()) { autoStartPendingRef.current = false; return; }
+    autoStartPendingRef.current = false;
+    autoResumeRef.current = true;
+    void startListening();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [busy, loading, session, micEnabled]);
 
   const submitDraft = async () => {
     clearEnterDebounce();
@@ -1028,9 +1051,9 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
               {screenshotBusy ? <CircularProgress size={18} thickness={5} /> : <PhotoCameraRounded fontSize="small" />}
             </IconButton>
           </Tooltip>
-          {micEnabled && <Tooltip title={sttError ?? (transcribing ? "Transcrevendo no Whisper…" : !dictationSupported() ? "Ditado por voz não suportado neste navegador" : !listening ? 'Ditar por voz — diga "ei, console" para começar e "enviar" para mandar' : wakeRemainingMs !== null ? `Ouvindo — diz "enviar" para mandar (janela fecha em ${Math.ceil(wakeRemainingMs / 1000)}s)` : 'Ouvindo o gatilho: diga "ei, console"')}><span><Box className="mic-wrap">
+          {micEnabled && <Tooltip title={sttError ?? (transcribing ? "Transcrevendo no Whisper…" : !dictationSupported() ? "Ditado por voz não suportado neste navegador" : !listening ? 'Ditar por voz — diga "ei, console" para começar e "enviar" para mandar' : speakingPulse ? (wakeRemainingMs !== null ? "Entendi… (transcrevendo a pausa)" : "Ouvindo o gatilho…") : wakeRemainingMs !== null ? `Ouvindo — diz "enviar" para mandar (janela fecha em ${Math.ceil(wakeRemainingMs / 1000)}s)` : 'Ouvindo o gatilho: diga "ei, console"')}><span><Box className="mic-wrap">
           {listening && wakeRemainingMs !== null && <CircularProgress className={wakeRemainingMs <= 10_000 ? "mic-countdown urgent" : "mic-countdown"} variant="determinate" size={46} thickness={3} value={(wakeRemainingMs / WAKE_WINDOW_MS) * 100} />}
-          <IconButton type="button" className={listening ? "mic-button listening" : "mic-button"} onClick={toggleListening} disabled={!dictationSupported() || transcribing} aria-label={listening ? "Parar ditado" : "Ditar por voz (ei, console)"}>{transcribing ? <CircularProgress size={20} /> : listening ? <StopCircleRounded /> : <MicRounded />}</IconButton>
+          <IconButton type="button" className={listening ? (speakingPulse ? "mic-button listening speaking" : "mic-button listening") : "mic-button"} onClick={toggleListening} disabled={!dictationSupported() || transcribing} aria-label={listening ? "Parar ditado" : "Ditar por voz (ei, console)"}>{transcribing ? <CircularProgress size={20} /> : listening ? <StopCircleRounded /> : <MicRounded />}</IconButton>
           </Box></span></Tooltip>}
           <IconButton type="submit" className="send-button" disabled={(!draft.trim() && attachments.items.length === 0) || attachments.processing || busy || loading}><SendRounded /></IconButton>
         </Box>
