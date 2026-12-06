@@ -21,6 +21,7 @@ import { readCachedSessions, saveSessions } from "./sessionDb";
 import { GroupsPanel, GroupChatPane, GroupFormDialog, ManageAgentsDialog, useAgentGroups } from "./AgentGroups";
 import { ProvidersPanel } from "./ProvidersPanel";
 import { VigiaPanel } from "./VigiaPanel";
+import { VoicePanel } from "./VoicePanel";
 import { loadVigiaConfig, saveVigiaConfig, vigiaSessionKeyFor, type VigiaConfig } from "./vigiaConfig";
 import { useTextToSpeech } from "./useTextToSpeech";
 import { MessageSpeechButton, MessageSpeechContext } from "./MessageSpeech";
@@ -196,7 +197,7 @@ function BrandRail({ view, onNavigate, notifications, notificationsAnchor, onTog
       </Tooltip>)}
     </Stack>
     <Box sx={{ flex: 1 }} />
-    <Tooltip title="Monitor — configurar o vigia (agente e prompts)" placement="right"><IconButton className={view === "vigia" ? "rail-button active" : "rail-button"} onClick={() => onNavigate("vigia")} aria-label="Configurações do vigia"><SettingsRounded /></IconButton></Tooltip>
+    <Tooltip title="Configurações — vigia (agente e prompts) e voz (motor, vozes, velocidade)" placement="right"><IconButton className={view === "vigia" ? "rail-button active" : "rail-button"} onClick={() => onNavigate("vigia")} aria-label="Configurações do vigia"><SettingsRounded /></IconButton></Tooltip>
     <Avatar sx={{ width: 34, height: 34, fontSize: 13, bgcolor: "#5d50d6", mt: 1.5 }}>AT</Avatar>
   </Box>;
 }
@@ -1843,7 +1844,10 @@ function ConsoleApp() {
     onMarkAllRead={() => void markNotificationsRead(notifications.map((item) => item.session))} />
     {view === "agents" ? <AgentManagement agents={agents} models={models} status={status} loading={loading} onRefresh={loadRoot} onError={setError} />
     : view === "providers" ? <ProvidersPanel onError={setError} onOpenSession={(key) => { const targetAgent = agentIdFromSessionKey(key); if (targetAgent) setAgentId(targetAgent); setSessionKey(key); setView("conversations"); }} />
-    : view === "vigia" ? <VigiaPanel agents={agents} config={vigiaConfig} monitorMode={monitorMode} onSave={saveVigia} />
+    : view === "vigia" ? <Stack spacing={4} divider={<Divider sx={{ opacity: .4 }} />}>
+      <VigiaPanel agents={agents} config={vigiaConfig} monitorMode={monitorMode} onSave={saveVigia} />
+      <VoicePanel />
+    </Stack>
     : view === "groups" ? <>
       <GroupsPanel
         groups={groupState.groups}

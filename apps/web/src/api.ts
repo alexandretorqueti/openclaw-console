@@ -74,12 +74,12 @@ export const api = {
     const payload = await response.json() as { text?: unknown };
     return typeof payload.text === "string" ? payload.text.trim() : "";
   },
-  speechAudio: async (text: string): Promise<Blob> => {
+  speechAudio: async (text: string, opts?: { engine?: string; voice?: string; seed?: number; language?: string }): Promise<Blob> => {
     const token = getStoredToken();
     const response = await fetch(`${API_BASE_URL}/tts`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-      body: JSON.stringify({ text }),
+      body: JSON.stringify({ text, ...opts }),
     });
     if (!response.ok) {
       let detail = "";
@@ -88,6 +88,9 @@ export const api = {
     }
     return await response.blob();
   },
+  // Catálogo de vozes do motor (proxy BFF → /v1/audio/voices do backend).
+  ttsVoices: async (engine: string): Promise<{ engine: string; voices: string[] }> =>
+    apiJson(`/tts/voices?engine=${encodeURIComponent(engine)}`),
   // Mantém o Phonon residente no Ollama enquanto a voz está ligada (o BFF
   // reaquece sozinho a cada 4 min durante 30 min por chamada).
   warmVoice: async (): Promise<void> => {

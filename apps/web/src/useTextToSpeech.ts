@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
+import { getTtsConfig, ttsSpeechOpts } from "./ttsConfig";
 import { API_BASE_URL, getStoredToken } from "./auth";
 
 const STORAGE_KEY = "***";
@@ -272,11 +273,12 @@ export function useTextToSpeech() {
         const clean = cleanForFullSpeech(sentence);
         if (!clean) continue;
         try {
-          const blob = await api.speechAudio(clean);
+          const blob = await api.speechAudio(clean, ttsSpeechOpts());
           if (requestId !== requestIdRef.current) return;
           const url = URL.createObjectURL(blob);
           objectUrlRef.current = url;
           const audio = new Audio(url);
+          audio.playbackRate = getTtsConfig().speed;
           audioRef.current = audio;
           setSpeaking(true);
           await playAndWait(audio);
@@ -474,11 +476,12 @@ export function useTextToSpeech() {
       if (requestId === requestIdRef.current) stop();
       return;
     }    try {
-      const blob = await api.speechAudio(clean);
+      const blob = await api.speechAudio(clean, ttsSpeechOpts());
       if (requestId !== requestIdRef.current) return;
       const url = URL.createObjectURL(blob);
       objectUrlRef.current = url;
       const audio = new Audio(url);
+      audio.playbackRate = getTtsConfig().speed;
       audioRef.current = audio;
       const finish = () => { if (requestId === requestIdRef.current) stop(); };
       audio.onended = finish;
@@ -508,11 +511,12 @@ export function useTextToSpeech() {
         return;
       }
       try {
-        const blob = await api.speechAudio(clean);
+        const blob = await api.speechAudio(clean, ttsSpeechOpts());
         if (requestId !== requestIdRef.current) return;
         const url = URL.createObjectURL(blob);
         objectUrlRef.current = url;
         const audio = new Audio(url);
+        audio.playbackRate = getTtsConfig().speed;
         audioRef.current = audio;
         const finish = () => { if (requestId === requestIdRef.current) stop(); };
         audio.onended = finish;
