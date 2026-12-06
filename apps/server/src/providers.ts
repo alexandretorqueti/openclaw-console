@@ -273,7 +273,11 @@ export function probeBaseUrl(baseUrl: string | undefined, container: DockerConta
   // do baseUrl é a publicada, não a interna). Nome de container da rede do
   // openclaw não resolve no host → IP real do container na porta interna.
   if (HOST_LOOPBACK.has(hostname) || HOST_GATEWAY_IPS.has(hostname)) url.hostname = "127.0.0.1";
-  else if (container && hostname === container.name && container.ips.length > 0) url.hostname = container.ips[0];
+  else if (container) {
+    const port = portFromBaseUrl(baseUrl);
+    if (port && container.ports.includes(port)) url.hostname = "127.0.0.1";
+    else if (hostname === container.name && container.ips.length > 0) url.hostname = container.ips[0];
+  }
   return url.toString().replace(/\/$/, "");
 }
 
