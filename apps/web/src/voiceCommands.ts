@@ -8,6 +8,11 @@ export function normalizeText(value: string): string {
     .trim();
 }
 
+// Envio por voz na frase natural do dia a dia: "envia", "pode enviar",
+// "manda agora", "remetido"... (tudo normalizado: sem acentos/pontuação).
+// "enviando" NÃO dispara (é conteúdo de ditado).
+const SEND_RE = /^(?:(?:pode|ja|agora|entao)\s+)*(?:envi(?:ar|a|e|ado)?|remet(?:er|e|a|ido)?|mand(?:ar|a|e|ado)?)(?:\s+(?:agora|ja|tudo|a mensagem|o texto|por favor))*$/;
+
 export type VoiceCommand =
   | { type: "send" }
   | { type: "nextChat" }
@@ -22,7 +27,7 @@ export type VoiceCommand =
 export function parseVoiceCommand(utterance: string): VoiceCommand {
   const t = normalizeText(utterance);
   if (!t) return null;
-  if (/^(remeter|enviar)$/.test(t)) return { type: "send" };
+  if (SEND_RE.test(t)) return { type: "send" };
   if (/^(proximo|proxima|avancar|seguinte)\s+(chat|conversa)$/.test(t)) return { type: "nextChat" };
   if (/^(chat|conversa)\s+(anterior|voltar)$/.test(t)) return { type: "previousChat" };
   const open = t.match(/^(abrir|abra|ir para|vai para|conversar com|trocar para|mudar para)\s+(.+)$/);
