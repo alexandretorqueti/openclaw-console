@@ -478,7 +478,10 @@ export function GroupChatPane({
       setTranscribing(false);
     }
     const kept = gate.filter(raw.trim());
-    if (kept === null) return; // ainda sem "ei, console"
+    if (kept === null) {
+      if (raw.trim()) setSttError('Gatilho não reconhecido. Ouví: "' + raw.trim().slice(0, 60) + '"');
+      return;
+    }
     const transcript = applyDictationTextTransforms(kept).trim();
     if (!transcript) return;
     if (parseVoiceCommand(transcript)?.type === "send") {

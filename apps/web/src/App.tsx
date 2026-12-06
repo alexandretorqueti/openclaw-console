@@ -769,9 +769,18 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     const gate = wakeGateRef.current;
     if (!gate) return;
     const raw = await transcribeSegment(blob);
-    if (!raw.trim()) return;
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      setSttError("O microfone gravou, mas nenhuma fala foi detectada — verifique o volume/dispositivo de entrada do microfone.");
+      return;
+    }
     const kept = gate.filter(raw);
-    if (kept === null) return; // ainda sem gatilho: descarta o trecho
+    if (kept === null) {
+      // Mostra o que o Whisper ouviu: sem isso, um gatilho mal transcrito
+      // ("O concel" etc.) é invisível para quem usa.
+      setSttError('Gatilho não reconhecido. Ouví: "' + trimmed.slice(0, 60) + '"');
+      return;
+    }
     processDictatedText(kept);
   };
   const startListening = async () => {
