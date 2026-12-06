@@ -1844,7 +1844,7 @@ function ConsoleApp() {
     onMarkAllRead={() => void markNotificationsRead(notifications.map((item) => item.session))} />
     {view === "agents" ? <AgentManagement agents={agents} models={models} status={status} loading={loading} onRefresh={loadRoot} onError={setError} />
     : view === "providers" ? <ProvidersPanel onError={setError} onOpenSession={(key) => { const targetAgent = agentIdFromSessionKey(key); if (targetAgent) setAgentId(targetAgent); setSessionKey(key); setView("conversations"); }} />
-    : view === "vigia" ? <Stack spacing={4} divider={<Divider sx={{ opacity: .4 }} />}>
+    : view === "vigia" ? <Stack className="settings-scroll" spacing={4} divider={<Divider sx={{ opacity: .4 }} />}>
       <VigiaPanel agents={agents} config={vigiaConfig} monitorMode={monitorMode} onSave={saveVigia} />
       <VoicePanel />
     </Stack>
