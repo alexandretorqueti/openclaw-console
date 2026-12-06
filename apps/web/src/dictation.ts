@@ -8,11 +8,13 @@
 
 export type DictationOutcome = "command" | "appended" | "empty";
 
+export type SegmentReason = "max" | "pause";
+
 export interface DictationEvents {
   /** Todo frame de polling com fala detectada (o composer rearma o countdown). */
   onSpeechActivity?: () => void;
   /** Ciclo de gravação atingiu o tempo máximo tendo fala: hora de finalizar. */
-  onSegmentEnd?: (blob: Blob, reason: "max") => void;
+  onSegmentEnd?: (blob: Blob, reason: SegmentReason) => void;
   /** Permissão negada, microfone desconectado ou gravador indisponível. */
   onError?: (message: string) => void;
 }
@@ -81,9 +83,13 @@ const DEFAULT_MAX_SEGMENT_MS = 120_000; // 2 min: Whisper ficaria lento além di
 
 export function createWhisperDictation(
   events: DictationEvents = {},
-  options: { maxSegmentMs?: number } = {},
+  options: { maxSegmentMs?: number; pauseGapMs?: number } = {},
 ): WhisperDictation {
   const maxSegmentMs = options.maxSegmentMs ?? DEFAULT_MAX_SEGMENT_MS;
+  // Pausa (ms) que fecha o segmento em ditado contínuo ("fala, para, o texto
+  // aparece na caixa"). 0 = só o tempo máximo fecha o ciclo.
+  const pauseGapMs = options.pauseGapMs ?? 0;
+  const pauseFrames = Math.max(1, Math.ceil(pauseGapMs / POLL_INTERVAL_MS));
   const mimeType = pickRecorderMimeType();
   let stream: MediaStream | null = null;
   let context: AudioContext | null = null;
@@ -97,6 +103,9 @@ export function createWhisperDictation(
   let finalizeResolve: ((blob: Blob | null) => void) | null = null;
   let active = false;
   let speaking = false;
+  let quietFrames = 0; // frames consecutivos de silêncio desde a última fala
+  let pendingReason: SegmentReason = "max";
+  let hasVad = false; // Analyser ativo; sem ele, todo "max" é entregue
 
   const clearCycleTimer = () => {
     if (cycleTimer !== undefined) { window.clearTimeout(cycleTimer); cycleTimer = undefined; }
@@ -115,6 +124,8 @@ export function createWhisperDictation(
       return;
     }
     recorder = instance;
+    quietFrames = 0;
+    pendingReason = "max";
     instance.ondataavailable = (event) => {
       if (event.data && event.data.size > 0) current.chunks.push(event.data);
     };
@@ -130,11 +141,14 @@ export function createWhisperDictation(
         startCycle(); // escuta continua para o próximo segmento
         return;
       }
-      if (current.spoke && blob.size >= MIN_SEGMENT_BYTES) {
-        // tempo máximo com fala: guarda o segmento e avisa; a escuta continua
+      // Sem VAD não há como saber se houve fala: assume áudio e entrega o ciclo.
+      if ((current.spoke || !hasVad) && blob.size >= MIN_SEGMENT_BYTES) {
+        // pausa longa ou tempo máximo com fala: guarda o segmento e avisa; a escuta continua
+        const reason = pendingReason;
+        pendingReason = "max";
         pendingBlob = blob;
         startCycle();
-        events.onSegmentEnd?.(blob, "max");
+        events.onSegmentEnd?.(blob, reason);
       } else {
         startCycle(); // ciclo só com ruído: recomeça em silêncio
       }
@@ -148,11 +162,16 @@ export function createWhisperDictation(
       return;
     }
     clearCycleTimer();
-    cycleTimer = window.setTimeout(() => {
-      const currentRecorder = recorder;
-      recorder = null; // onstop não deve resolver finalize pendente deste ciclo
-      try { currentRecorder?.stop(); } catch { /* já parado */ }
-    }, maxSegmentMs);
+    cycleTimer = window.setTimeout(() => endCycle("max"), maxSegmentMs);
+  };
+
+  // Fecha o ciclo atual; o onstop decide entregar (houve fala) ou reiniciar em silêncio.
+  const endCycle = (reason: SegmentReason) => {
+    const currentRecorder = recorder;
+    if (!currentRecorder) return;
+    recorder = null; // onstop não deve resolver finalize pendente deste ciclo
+    pendingReason = reason;
+    try { currentRecorder.stop(); } catch { /* já parado */ }
   };
 
   const poll = () => {
@@ -167,7 +186,15 @@ export function createWhisperDictation(
     else if (speaking && rms < SPEECH_STOP_RMS) speaking = false;
     if (speaking) {
       cycle.spoke = true;
+      quietFrames = 0;
       events.onSpeechActivity?.();
+      return;
+    }
+    // Pausa longa depois de fala: fecha o segmento para transcrever já — o texto
+    // aparece na caixa quase ao vivo, sem esperar o ciclo de 2min.
+    if (pauseGapMs > 0 && cycle.spoke) {
+      quietFrames += 1;
+      if (quietFrames >= pauseFrames) endCycle("pause");
     }
   };
 
@@ -222,10 +249,12 @@ export function createWhisperDictation(
         analyser.fftSize = 1024;
         context.createMediaStreamSource(stream).connect(analyser);
         samples = new Float32Array(analyser.fftSize);
+        hasVad = true;
       } catch {
         // Sem AudioContext: grava sem detecção de fala — só o tempo máximo finaliza.
         analyser = null;
         samples = null;
+        hasVad = false;
       }
       stream.getAudioTracks()[0]?.addEventListener("ended", () => {
         if (!active) return;
@@ -261,4 +290,55 @@ export function createWhisperDictation(
     isActive: () => active,
     isRecording: () => recorder !== null,
   };
+}
+
+// ----------------------------- Gate de wake word -----------------------------
+// Ditado intencional: com a janela fechada, segmentos transcritos são descartados;
+// ela abre quando a fala traz o gatilho ("ei, console" — ou "console" no início)
+// e fecha por expiração (sem falar) ou quando o texto é enviado.
+export interface WakeGate {
+  /** null = descarta o texto; string (mesmo vazia) = fala aceita na janela. */
+  filter(text: string): string | null;
+  close(): void;
+  readonly open: boolean;
+  remainingMs(): number;
+}
+
+export function createWakeGate(options: { windowMs?: number; onState?: (open: boolean) => void } = {}): WakeGate {
+  const windowMs = options.windowMs ?? 45_000;
+  let expiresAt = 0;
+  return {
+    get open() { return Date.now() < expiresAt; },
+    remainingMs() { return Math.max(0, expiresAt - Date.now()); },
+    filter(text) {
+      const trimmed = text.trim();
+      const stripped = stripWakeKeyword(trimmed);
+      const now = Date.now();
+      if (now < expiresAt) {
+        // janela aberta: renova e aceita (gatilho repetido no meio é removido)
+        expiresAt = now + windowMs;
+        options.onState?.(true);
+        return stripped ?? trimmed;
+      }
+      if (stripped === null) return null;
+      expiresAt = now + windowMs;
+      options.onState?.(true);
+      return stripped;
+    },
+    close() {
+      expiresAt = 0;
+      options.onState?.(false);
+    },
+  };
+}
+
+const WAKE_HEAD_RE = /^(?:e[iu]|ea|ê|hey|hai|ol[aá]|oi|opa)?\s*[,.!?]?\s*console\b[\s,.:;!?]*/i;
+const WAKE_EMBEDDED_RE = /\be[iu]\s*,?\s*console\b[\s,.:;!?]*/i;
+
+export function stripWakeKeyword(text: string): string | null {
+  const head = WAKE_HEAD_RE.exec(text);
+  if (head) return text.slice(head[0].length).replace(/^[\s,.:;!?]+/, "");
+  const embedded = WAKE_EMBEDDED_RE.exec(text);
+  if (embedded) return text.slice(embedded.index + embedded[0].length).replace(/^[\s,.:;!?]+/, "");
+  return null;
 }

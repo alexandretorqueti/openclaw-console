@@ -14,7 +14,7 @@ import type { ApiAgent, ApiMessage } from "./api";
 import { api } from "./api";
 import { MessageSpeechButton } from "./MessageSpeech";
 import { MultiColumnStream, useColumnLayout, useMeasuredHeight } from "./MultiColumnStream";
-import { applyDictationTextTransforms, createWhisperDictation, dictationSupported, type WhisperDictation } from "./dictation";
+import { applyDictationTextTransforms, createWakeGate, createWhisperDictation, dictationSupported, type WakeGate, type WhisperDictation } from "./dictation";
 import { parseVoiceCommand } from "./voiceCommands";
 
 type SendShortcut = "enter" | "ctrl-enter";
@@ -442,13 +442,14 @@ export function GroupChatPane({
   const [transcribing, setTranscribing] = useState(false);
   const [sttError, setSttError] = useState<string | null>(null);
   const dictationRef = useRef<WhisperDictation | null>(null);
-  const silenceTimerRef = useRef<number | undefined>(undefined);
-  const GROUP_DICTATION_SILENCE_MS = 6_000;
+  const wakeGateRef = useRef<WakeGate | null>(null);
+  const GROUP_PAUSE_GAP_MS = 900;      // pausa que fecha segmento (texto cai na caixa)
+  const GROUP_WAKE_WINDOW_MS = 45_000; // janela de ditado após "ei, console"
   const GROUP_MAX_SEGMENT_MS = 120_000;
-  const clearSilenceTimer = () => {
-    if (silenceTimerRef.current !== undefined) { window.clearTimeout(silenceTimerRef.current); silenceTimerRef.current = undefined; }
-  };
-  useEffect(() => () => { clearSilenceTimer(); dictationRef.current?.stop(); }, []);
+  // Ditado intencional: fala sem o gatilho "ei, console" é descartada; "enviar"/
+  // "remeter" manda e fecha a janela. O mic continua armado entre ditados.
+  if (!wakeGateRef.current) wakeGateRef.current = createWakeGate({ windowMs: GROUP_WAKE_WINDOW_MS });
+  useEffect(() => () => { dictationRef.current?.stop(); }, []);
   // Erros do ditado somem sozinhos em 6s (mesma regra do composer).
   useEffect(() => {
     if (!sttError) return;
@@ -461,20 +462,11 @@ export function GroupChatPane({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [micEnabled]);
 
-  // Fala + 6s de silêncio → finaliza o segmento e acrescenta ao campo (aqui
-  // não há auto-envio; "remeter"/"enviar" manda). Tempo máximo de ciclo o
-  // próprio engine avisa (onSegmentEnd) para não perder fala longa.
-  const finalizeGroupSegment = async () => {
-    const dictation = dictationRef.current;
-    if (!dictation || !dictation.isActive()) return;
-    clearSilenceTimer();
-    let blob: Blob | null = null;
-    try {
-      blob = await dictation.finalizeSegment();
-    } catch {
-      blob = null;
-    }
-    if (!blob) return;
+  // Pausa de fala (~0,9s) fecha um segmento → Whisper → com a janela aberta,
+  // escreve no campo. "enviar"/"remeter" manda; sem gatilho, o áudio é descartado.
+  const handleGroupSegment = async (blob: Blob) => {
+    const gate = wakeGateRef.current;
+    if (!gate) return;
     setTranscribing(true);
     setSttError(null);
     let raw = "";
@@ -485,9 +477,12 @@ export function GroupChatPane({
     } finally {
       setTranscribing(false);
     }
-    const transcript = applyDictationTextTransforms(raw).trim();
+    const kept = gate.filter(raw.trim());
+    if (kept === null) return; // ainda sem "ei, console"
+    const transcript = applyDictationTextTransforms(kept).trim();
     if (!transcript) return;
     if (parseVoiceCommand(transcript)?.type === "send") {
+      gate.close();
       if (draftRef.current.trim()) submitMessage();
       return;
     }
@@ -497,7 +492,7 @@ export function GroupChatPane({
     setDraft(draftRef.current);
   };
   const stopDictation = () => {
-    clearSilenceTimer();
+    wakeGateRef.current?.close();
     dictationRef.current?.stop();
     dictationRef.current = null;
     setListening(false);
@@ -510,11 +505,7 @@ export function GroupChatPane({
     if (!micEnabled || !dictationSupported()) return;
     const dictation = createWhisperDictation(
       {
-        onSpeechActivity: () => {
-          clearSilenceTimer();
-          silenceTimerRef.current = window.setTimeout(() => { void finalizeGroupSegment(); }, GROUP_DICTATION_SILENCE_MS);
-        },
-        onSegmentEnd: () => { void finalizeGroupSegment(); },
+        onSegmentEnd: (blob) => { void handleGroupSegment(blob); },
         onError: (message) => {
           setSttError(message);
           if (dictationRef.current === dictation) {
@@ -523,7 +514,7 @@ export function GroupChatPane({
           }
         },
       },
-      { maxSegmentMs: GROUP_MAX_SEGMENT_MS },
+      { maxSegmentMs: GROUP_MAX_SEGMENT_MS, pauseGapMs: GROUP_PAUSE_GAP_MS },
     );
     dictationRef.current = dictation;
     await dictation.start();
@@ -537,8 +528,8 @@ export function GroupChatPane({
 
   const submitMessage = useCallback(() => {
     clearEnterDebounce();
-    // Enviar interrompe o ditado por voz, se ativo.
-    if (dictationRef.current?.isActive()) stopDictation();
+    // Enviar fecha a janela de ditado; o mic continua armado (gatilho religa).
+    wakeGateRef.current?.close();
     const content = draftRef.current.trim();
     if (!content || sending) return;
     setSending(true);
@@ -742,7 +733,7 @@ export function GroupChatPane({
               </Select>
             </Box>
             <Box className="composer-toolbar-right">
-              {micEnabled && <Tooltip title={sttError ?? (transcribing ? "Transcrevendo no Whisper…" : !dictationSupported() ? "Ditado por voz não suportado neste navegador" : listening ? "Parar ditado (6s de silêncio acrescenta o texto)" : "Ditar por voz (Whisper; a fala vira texto no campo)")}>
+              {micEnabled && <Tooltip title={sttError ?? (transcribing ? "Transcrevendo no Whisper…" : !dictationSupported() ? "Ditado por voz não suportado neste navegador" : listening ? 'Ouvindo — diga "ei, console" para ditar e "enviar" para mandar; clique para desligar' : "Ditar por voz (diga \"ei, console\")")}>
                 <span>
                   <IconButton
                     type="button"

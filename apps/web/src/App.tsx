@@ -28,7 +28,7 @@ import { MultiColumnStream, useColumnLayout, useMeasuredHeight, type MultiColumn
 import { AttachmentPreviews } from "./AttachmentPreviews";
 import { useAttachments, type AttachmentItem } from "./attachments";
 import { parseVoiceCommand, normalizeText } from "./voiceCommands";
-import { applyDictationTextTransforms, createWhisperDictation, dictationSupported, type DictationOutcome, type WhisperDictation } from "./dictation";
+import { applyDictationTextTransforms, createWakeGate, createWhisperDictation, dictationSupported, type DictationOutcome, type WakeGate, type WhisperDictation } from "./dictation";
 
 const colors = ["#7c6df2", "#24b47e", "#f0a23a", "#4c9ffe", "#e06c9f", "#27b4c8"];
 type ConsoleView = "conversations" | "agents" | "groups" | "providers" | "vigia";
@@ -616,7 +616,6 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   // daqui (e não do closure do render), evitando estado obsoleto/draft vazio.
   const draftRef = useRef(draft);
   draftRef.current = draft;
-  const submitDraftRef = useRef<() => void>(() => {});
   const updateDraft = (value: string) => { setDraft(value); onDraftChange(value); clearEnterDebounce(); };
   // Anexos do composer (botão de upload + colagem Ctrl+V).
   const attachments = useAttachments();
@@ -662,7 +661,8 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   // acumulado é enviado automaticamente (com countdown visível no botão);
   // desligar o botão cancela o envio. Após a resposta do agente, o mic religa
   // sozinho para o fluxo contínuo de ditado. ----
-  const DICTATION_SILENCE_MS = 6_000;
+  const DICTATION_PAUSE_GAP_MS = 900; // pausa que fecha segmento (texto "quase ao vivo")
+  const WAKE_WINDOW_MS = 45_000;         // janela de ditado após "ei, console"
   // ---- Print da tela: o BFF consulta o helper console-shot no host (portal
   // Wayland), que captura a tela real; o front reduz e anexa ao composer.
   const [screenshotBusy, setScreenshotBusy] = useState(false);
@@ -692,45 +692,30 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   }, [screenshotBusy, attachments, fetchScreenshot]);
 
   const [listening, setListening] = useState(false);
-  const [silenceRemainingMs, setSilenceRemainingMs] = useState<number | null>(null);
+  const [wakeRemainingMs, setWakeRemainingMs] = useState<number | null>(null);
   const [transcribing, setTranscribing] = useState(false);
   const [sttError, setSttError] = useState<string | null>(null);
   const dictationRef = useRef<WhisperDictation | null>(null);
-  const silenceTimerRef = useRef<number | undefined>(undefined);
-  const countdownIntervalRef = useRef<number | undefined>(undefined);
-  const silenceDeadlineRef = useRef<number | undefined>(undefined);
+  const wakeGateRef = useRef<WakeGate | null>(null);
+  const wakeIntervalRef = useRef<number | undefined>(undefined);
   const autoResumeRef = useRef(false);
   const wasProcessingRef = useRef(false);
   const pausedForTtsRef = useRef(false);
   // Parada intencional (botão, clique/digitação, envio) → não religa sozinho.
   const intentionalStopRef = useRef(false);
-  const clearSilenceTimer = () => {
-    if (silenceTimerRef.current !== undefined) { window.clearTimeout(silenceTimerRef.current); silenceTimerRef.current = undefined; }
-    if (countdownIntervalRef.current !== undefined) { window.clearInterval(countdownIntervalRef.current); countdownIntervalRef.current = undefined; }
-    silenceDeadlineRef.current = undefined;
-    setSilenceRemainingMs(null);
+  // Gate de wake: nada vai para a caixa sem antes dizer "ei, console"; a janela
+  // renova a cada fala aceita e fecha por expiração, "enviar" ou mic desligado.
+  if (!wakeGateRef.current) wakeGateRef.current = createWakeGate({ windowMs: WAKE_WINDOW_MS });
+  const stopWakeCountdown = () => {
+    if (wakeIntervalRef.current !== undefined) { window.clearInterval(wakeIntervalRef.current); wakeIntervalRef.current = undefined; }
+    setWakeRemainingMs(null);
   };
-  const armSilenceTimer = () => {
-    clearSilenceTimer();
-    const deadline = Date.now() + DICTATION_SILENCE_MS;
-    silenceDeadlineRef.current = deadline;
-    setSilenceRemainingMs(DICTATION_SILENCE_MS);
-    silenceTimerRef.current = window.setTimeout(() => {
-      clearSilenceTimer();
-      // Se o usuário desligou o microfone, a escuta já caiu → não finaliza
-      if (!dictationRef.current?.isActive()) return;
-      if (busyRef.current || loading) { armSilenceTimer(); return; } // ocupado: segue ouvindo
-      void finalizeDictatedSegment();
-    }, DICTATION_SILENCE_MS);
-    countdownIntervalRef.current = window.setInterval(() => {
-      const remaining = (silenceDeadlineRef.current ?? 0) - Date.now();
-      if (remaining <= 0) {
-        if (countdownIntervalRef.current !== undefined) { window.clearInterval(countdownIntervalRef.current); countdownIntervalRef.current = undefined; }
-        setSilenceRemainingMs(0);
-        return;
-      }
-      setSilenceRemainingMs(remaining);
-    }, 100);
+  const startWakeCountdown = () => {
+    stopWakeCountdown();
+    wakeIntervalRef.current = window.setInterval(() => {
+      const remaining = wakeGateRef.current?.remainingMs() ?? 0;
+      setWakeRemainingMs(remaining > 0 ? remaining : null);
+    }, 250);
   };
   // ---- Finalização de segmento ditado (Whisper) ----
   // Transcreve o blob no BFF (POST /api/stt → sentinel-whisper). Erro aparece
@@ -747,14 +732,16 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
       setTranscribing(false);
     }
   };
-  // Aplica pontuação falada + comandos de voz (enviar/navegar/abrir agente) e
-  // devolve o que aconteceu — "appended" autoriza o auto-envio pelo chamador.
+  // Aplica pontuação falada + comandos de voz (enviar/navegar/abrir agente).
+  // O envio é SEMPRE intencional: "enviar" por voz, Enter ou botão — nunca por
+  // silêncio; o ditado apenas escreve na caixa enquanto a janela está aberta.
   const processDictatedText = (raw: string): DictationOutcome => {
     const transcript = applyDictationTextTransforms(raw).trim();
     if (!transcript) return "empty";
     const voiceCommand = parseVoiceCommand(transcript);
     if (voiceCommand) {
       if (voiceCommand.type === "send") {
+        wakeGateRef.current?.close(); // próximo ditado pede novo "ei, console"
         const currentText = (draftRef.current || "").trim();
         if (currentText) void submitDraft();
       } else if (voiceCommand.type === "nextChat") {
@@ -774,37 +761,23 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     updateDraft(next);
     return "appended";
   };
-  // Encerra o segmento ditado: pega o áudio do gravador, desliga o mic,
-  // transcreve, aplica comandos/pontuação e envia (autoResume religa depois).
-  const finalizeDictatedSegment = async (): Promise<void> => {
-    const dictation = dictationRef.current;
-    if (!dictation || !dictation.isActive()) return;
-    clearSilenceTimer();
-    autoResumeRef.current = true;
-    intentionalStopRef.current = true; // onend não religa por conta própria
-    let blob: Blob | null = null;
-    try {
-      blob = await dictation.finalizeSegment();
-    } catch {
-      blob = null;
-    }
-    dictation.stop();
-    if (dictationRef.current === dictation) dictationRef.current = null;
-    setListening(false);
-    if (!blob) return;
-    const text = await transcribeSegment(blob);
-    if (!text) return;
-    const outcome = processDictatedText(text);
-    if (outcome === "appended") void submitDraftRef.current();
+  // Pausa de fala (~0,9s) fecha um segmento: transcreve no Whisper e, com a
+  // janela "ei, console" aberta, escreve na caixa. Sem gatilho, o áudio morre aqui.
+  const handleDictationSegment = async (blob: Blob): Promise<void> => {
+    const gate = wakeGateRef.current;
+    if (!gate) return;
+    const raw = await transcribeSegment(blob);
+    if (!raw.trim()) return;
+    const kept = gate.filter(raw);
+    if (kept === null) return; // ainda sem gatilho: descarta o trecho
+    processDictatedText(kept);
   };
   const startListening = async () => {
     if (!micEnabled) return;
     if (dictationRef.current?.isActive()) return;
     if (!dictationSupported()) return;
     const dictation = createWhisperDictation({
-      // Toda fala rearma o countdown de envio (mesma regra do onspeechstart antigo).
-      onSpeechActivity: () => { armSilenceTimer(); },
-      onSegmentEnd: () => { void finalizeDictatedSegment(); },
+      onSegmentEnd: (blob) => { void handleDictationSegment(blob); },
       onError: (message) => {
         setSttError(message);
         if (dictationRef.current === dictation) {
@@ -812,7 +785,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
           setListening(false);
         }
       },
-    });
+    }, { pauseGapMs: DICTATION_PAUSE_GAP_MS });
     dictationRef.current = dictation;
     intentionalStopRef.current = false;
     await dictation.start();
@@ -824,8 +797,9 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
       return;
     }
     setListening(true);
+    startWakeCountdown();
   };
-  const stopListening = () => { intentionalStopRef.current = true; clearSilenceTimer(); autoResumeRef.current = false; dictationRef.current?.stop(); dictationRef.current = null; setListening(false); };
+  const stopListening = () => { intentionalStopRef.current = true; wakeGateRef.current?.close(); stopWakeCountdown(); autoResumeRef.current = false; dictationRef.current?.stop(); dictationRef.current = null; setListening(false); };
   const toggleListening = () => { if (dictationRef.current?.isActive()) stopListening(); else void startListening(); };
   // Mic desativado no topo da página: interrompe o ditado em andamento imediatamente.
   useEffect(() => {
@@ -863,11 +837,10 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [processing]);
-  useEffect(() => () => { intentionalStopRef.current = true; dictationRef.current?.stop(); dictationRef.current = null; clearSilenceTimer(); }, []);
-  // Auto-liga o ditado ao abrir o chat (quando ocioso): o timer de silêncio só
-  // arma após a primeira fala (onspeechstart), então não há envio acidental.
-  // Com autoResumeRef=true, o mic também religa sozinho após a resposta do
-  // agente; clicar/digitar no campo (ou o botão) desliga sem religar.
+  useEffect(() => () => { intentionalStopRef.current = true; dictationRef.current?.stop(); dictationRef.current = null; stopWakeCountdown(); }, []);
+  // Auto-liga a escuta ao abrir o chat (quando ocioso): com o gate de wake,
+  // nada vai para a caixa sem "ei, console" — ligar o mic não gera envio
+  // acidental. autoResumeRef=true mantém o mic de pé após a resposta do agente.
   useEffect(() => {
     if (!dictationSupported()) return;
     if (!micEnabled) return;
@@ -879,9 +852,9 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
 
   const submitDraft = async () => {
     clearEnterDebounce();
-    // Enviar manualmente interrompe o ditado (o auto-envio por silêncio já
-    // parou o mic antes de chegar aqui — dictationRef já foi nullado lá).
-    if (dictationRef.current?.isActive()) stopListening();
+    // Enviar fecha a janela de ditado; o mic continua armado (próximo texto
+    // pede o gatilho "ei, console" de novo).
+    wakeGateRef.current?.close();
     // Lê sempre o valor vivo via refs — seguro para o debounce (setTimeout) chamar
     // sem depender de closure de render.
     const text = (draftRef.current || "").trim();
@@ -901,7 +874,6 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
       throw e;
     }
   };
-  submitDraftRef.current = submitDraft;
   const sendForm = async (event: FormEvent) => {
     event.preventDefault();
     try {
@@ -986,9 +958,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
           {attachments.error && <Typography variant="caption" color="error" role="alert" className="attachment-error">{attachments.error}</Typography>}
         </Box>
       )}
-      <TextField inputRef={textareaInputRef} multiline maxRows={5} fullWidth onPaste={handleComposerPaste} placeholder={loading ? "Carregando histórico…" : busy ? `Escreva aqui (o envio só habilita quando ${agent.name} terminar)…` : `Conversar com ${agent.name} nesta sessão…`} disabled={false} value={draft} onChange={(e) => updateDraft(e.target.value)} minRows={1} variant="standard" InputProps={{ disableUnderline: true }} onFocus={() => { if (dictationRef.current?.isActive()) stopListening(); }} onKeyDown={(event) => {
-      // Digitar com o teclado encerra o ditado por voz.
-      if (dictationRef.current?.isActive()) stopListening();
+      <TextField inputRef={textareaInputRef} multiline maxRows={5} fullWidth onPaste={handleComposerPaste} placeholder={loading ? "Carregando histórico…" : busy ? `Escreva aqui (o envio só habilita quando ${agent.name} terminar)…` : `Conversar com ${agent.name} nesta sessão…`} disabled={false} value={draft} onChange={(e) => updateDraft(e.target.value)} minRows={1} variant="standard" InputProps={{ disableUnderline: true }} onFocus={() => { /* mic pode continuar armado: sem auto-envio, digitar é seguro */ }} onKeyDown={(event) => {
       // Regra única de envio, fiel ao atalho configurado:
       //  - "enter": Enter envia; Shift+Enter quebra linha.
       //  - "ctrl-enter": Ctrl/Cmd+Enter envia; Enter quebra linha.
@@ -1058,9 +1028,9 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
               {screenshotBusy ? <CircularProgress size={18} thickness={5} /> : <PhotoCameraRounded fontSize="small" />}
             </IconButton>
           </Tooltip>
-          {micEnabled && <Tooltip title={sttError ?? (transcribing ? "Transcrevendo no Whisper…" : !dictationSupported() ? "Ditado por voz não suportado neste navegador" : listening ? (silenceRemainingMs !== null && silenceRemainingMs > 0 ? `Envia em ${Math.ceil(silenceRemainingMs / 1000)}s — clique para cancelar` : "Parar ditado") : "Ditar por voz (Whisper; 6s de silêncio envia; o mic religa após a resposta)")}><span><Box className="mic-wrap">
-          {listening && silenceRemainingMs !== null && silenceRemainingMs > 0 && <CircularProgress className={silenceRemainingMs <= 3000 ? "mic-countdown urgent" : "mic-countdown"} variant="determinate" size={46} thickness={3} value={(silenceRemainingMs / DICTATION_SILENCE_MS) * 100} />}
-          <IconButton type="button" className={listening ? "mic-button listening" : "mic-button"} onClick={toggleListening} disabled={!dictationSupported() || transcribing} aria-label={listening ? "Parar ditado" : "Ditar por voz"}>{transcribing ? <CircularProgress size={20} /> : listening ? <StopCircleRounded /> : <MicRounded />}</IconButton>
+          {micEnabled && <Tooltip title={sttError ?? (transcribing ? "Transcrevendo no Whisper…" : !dictationSupported() ? "Ditado por voz não suportado neste navegador" : !listening ? 'Ditar por voz — diga "ei, console" para começar e "enviar" para mandar' : wakeRemainingMs !== null ? `Ouvindo — diz "enviar" para mandar (janela fecha em ${Math.ceil(wakeRemainingMs / 1000)}s)` : 'Ouvindo o gatilho: diga "ei, console"')}><span><Box className="mic-wrap">
+          {listening && wakeRemainingMs !== null && <CircularProgress className={wakeRemainingMs <= 10_000 ? "mic-countdown urgent" : "mic-countdown"} variant="determinate" size={46} thickness={3} value={(wakeRemainingMs / WAKE_WINDOW_MS) * 100} />}
+          <IconButton type="button" className={listening ? "mic-button listening" : "mic-button"} onClick={toggleListening} disabled={!dictationSupported() || transcribing} aria-label={listening ? "Parar ditado" : "Ditar por voz (ei, console)"}>{transcribing ? <CircularProgress size={20} /> : listening ? <StopCircleRounded /> : <MicRounded />}</IconButton>
           </Box></span></Tooltip>}
           <IconButton type="submit" className="send-button" disabled={(!draft.trim() && attachments.items.length === 0) || attachments.processing || busy || loading}><SendRounded /></IconButton>
         </Box>
