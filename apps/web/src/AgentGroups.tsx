@@ -479,7 +479,7 @@ export function GroupChatPane({
     }
     const kept = gate.filter(raw.trim());
     if (kept === null) {
-      if (raw.trim()) setSttError('Gatilho não reconhecido. Ouví: "' + raw.trim().slice(0, 60) + '"');
+      if (raw.trim()) setSttError('Gatilho não reconhecido. O microfone ouviu: "' + raw.trim().slice(0, 60) + '"');
       return;
     }
     const transcript = applyDictationTextTransforms(kept).trim();

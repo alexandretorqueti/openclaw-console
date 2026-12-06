@@ -778,7 +778,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     if (kept === null) {
       // Mostra o que o Whisper ouviu: sem isso, um gatilho mal transcrito
       // ("O concel" etc.) é invisível para quem usa.
-      setSttError('Gatilho não reconhecido. Ouví: "' + trimmed.slice(0, 60) + '"');
+      setSttError('Gatilho não reconhecido. O microfone ouviu: "' + trimmed.slice(0, 60) + '"');
       return;
     }
     processDictatedText(kept);

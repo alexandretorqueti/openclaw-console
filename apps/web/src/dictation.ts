@@ -321,8 +321,9 @@ export function createWhisperDictation(
 
 // ----------------------------- Gate de wake word -----------------------------
 // Ditado intencional: com a janela fechada, segmentos transcritos são descartados;
-// ela abre quando a fala traz o gatilho ("ei, console" — ou "console" no início)
-// e fecha por expiração (sem falar) ou quando o texto é enviado.
+// ela abre quando a fala traz o gatilho ("ei, console" e variantes que o Whisper
+// produz: "aí consola", "e aí cola"...) e fecha por expiração (sem falar),
+// envio ("enviar") ou mic desligado.
 export interface WakeGate {
   /** null = descarta o texto; string (mesmo vazia) = fala aceita na janela. */
   filter(text: string): string | null;
@@ -359,13 +360,48 @@ export function createWakeGate(options: { windowMs?: number; onState?: (open: bo
   };
 }
 
-const WAKE_HEAD_RE = /^(?:e[iu]|ea|ê|hey|hai|ol[aá]|oi|opa)?\s*[,.!?]?\s*console\b[\s,.:;!?]*/i;
-const WAKE_EMBEDDED_RE = /\be[iu]\s*,?\s*console\b[\s,.:;!?]*/i;
-
 export function stripWakeKeyword(text: string): string | null {
-  const head = WAKE_HEAD_RE.exec(text);
-  if (head) return text.slice(head[0].length).replace(/^[\s,.:;!?]+/, "");
-  const embedded = WAKE_EMBEDDED_RE.exec(text);
-  if (embedded) return text.slice(embedded.index + embedded[0].length).replace(/^[\s,.:;!?]+/, "");
+  // Casamento por tokens nos 3 primeiros: "console" (e variantes fonéticas) é
+  // gatilho se as palavras antes forem interjeições curtas. O Whisper costuma
+  // ouvir "ei console" como "e aí console", "aí consola", "e aí cola" etc.
+  const parts = text.split(/\s+/).filter(Boolean);
+  let consumed = 0;
+  for (let index = 0; index < Math.min(3, parts.length); index += 1) {
+    const token = parts[index];
+    const bare = token.replace(/^[^\p{L}]+|[^\p{L}]+$/gu, "");
+    const kind = wakeTokenKind(bare);
+    if (kind) {
+      const prefixes = parts.slice(0, index).map((p) => p.replace(/^[^\p{L}]+|[^\p{L}]+$/gu, "").length);
+      if (prefixes.length === 2 && prefixes.some((l) => l > 3)) return embeddedFallback(text);
+      if (prefixes.length === 1) {
+        const limit = kind === "short" ? 3 : 4;
+        if (prefixes[0] > limit) return embeddedFallback(text);
+      }
+      const at = text.indexOf(token) + token.length;
+      return text.slice(at).replace(/^[\s,.:;!?]+/, "");
+    }
+    consumed += 1;
+  }
+  return embeddedFallback(text);
+}
+
+function embeddedFallback(text: string): string | null {
+  const m = WAKE_EMBEDDED_RE.exec(text);
+  if (!m) return null;
+  return text.slice(m.index + m[0].length).replace(/^[\s,.:;!?]+/, "");
+}
+
+// "long" = forma com "con-"; "short" = redução ("cola", "cula").
+function wakeTokenKind(token: string): "long" | "short" | null {
+  const s = token
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z]/g, "");
+  if (!s) return null;
+  if (/^conso[lnr][aeoiu]?$/.test(s) || /^con[scz][oei]?l[aeoiu]e?$/.test(s) || /^ko?nso?l[aeo]?$/.test(s)) return "long";
+  if (/^(cola|cula|colhe|concha|conca|quola)$/.test(s)) return "short";
   return null;
 }
+
+const WAKE_EMBEDDED_RE = /\b(?:ei+|a[ií]+|ê|eh+|oi|ol[aá]|opa|hey|hai|tchau)\s*[,.:!?]*\s*(?:console|conso[ln][aeo]?|con[sc]ol?[aeo]?|cola)\b/iu;
