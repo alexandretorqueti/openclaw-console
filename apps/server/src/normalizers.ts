@@ -93,6 +93,11 @@ function mediaStoreRoot(): string {
 
 const MEDIA_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".avif"]);
 
+// Placeholder que o Gateway devolve no lugar de mensagens do transcript acima
+// de 256 KB (ex.: conclusão de image_generate com a imagem em base64). O BFF
+// recupera as referências de mídia direto do transcript (oversized-media.ts).
+export const OVERSIZED_HISTORY_PLACEHOLDER = "[chat.history omitted: message too large]";
+
 // Contexto para montar as URLs públicas de mídia. O BFF vive atrás de um túnel
 // (`OPENCLAW_PUBLIC_URL`, ex.: https://openclaw-api.webconnect.com.br) e os <img>
 // do console NÃO enviam header Authorization — por isso a URL devolvida precisa
@@ -114,8 +119,13 @@ function mediaFileExists(absPath: string): boolean {
 }
 
 function classifyMediaRef(token: string): { source: string; url: string; exists?: boolean } | undefined {
+  // Token solto (sem `media://inbound/`) só vale como id de inbound se parecer
+  // arquivo de imagem: sem isso, qualquer palavra capturada pelo scan (ex.: o
+  // "there" de "Wikimedia: there are…") virava anexo fantasma com 404 na tela.
+  const dot = token.lastIndexOf(".");
+  const bareImageId = dot > 0 && MEDIA_IMAGE_EXTS.has(token.slice(dot).toLowerCase()) ? token : undefined;
   const inbound = token.match(/^media:\/\/inbound\/([A-Za-z0-9._-]+)$/i)?.[1]
-    ?? (/^[A-Za-z0-9._-]+$/.test(token) ? token : undefined);
+    ?? (/^[A-Za-z0-9._-]+$/.test(token) ? bareImageId : undefined);
   if (inbound) return { source: inbound, url: absoluteMediaUrl(`/api/media/inbound/${encodeURIComponent(inbound)}`) };
   if (token.startsWith("/")) {
     const rel = relative(mediaStoreRoot(), token);
@@ -134,9 +144,9 @@ function classifyMediaRef(token: string): { source: string; url: string; exists?
   return undefined;
 }
 
-type MediaRef = { source: string; url: string; raw: string; mimeType?: string; exists?: boolean };
+export type MediaRef = { source: string; url: string; raw: string; mimeType?: string; exists?: boolean };
 
-function extractMediaRefs(value: unknown): MediaRef[] {
+export function extractMediaRefs(value: unknown): MediaRef[] {
   const refs: MediaRef[] = [];
   const seen = new Set<string>();
   const add = (token: string, raw: string, mimeType?: string) => {
@@ -147,7 +157,10 @@ function extractMediaRefs(value: unknown): MediaRef[] {
   };
   const scan = (value: unknown) => {
     if (typeof value !== "string") return;
-    for (const match of value.matchAll(/media:\/\/inbound\/[A-Za-z0-9_.-]+|MEDIA:[ \t]*\S+/gi)) {
+    // `(?<![A-Za-z0-9_])` exige fronteira antes de MEDIA: — sem ela, o regex
+    // case-insensitive casava o "media:" de "Wikimedia: there…" e criava anexo
+    // fantasma a partir de texto comum.
+    for (const match of value.matchAll(/media:\/\/inbound\/[A-Za-z0-9_.-]+|(?<![A-Za-z0-9_])MEDIA:[ \t]*\S+/gi)) {
       const full = match[0];
       const token = /^media:\/\//i.test(full) ? full : full.slice(full.indexOf(":") + 1).trim();
       add(token, full);
@@ -183,7 +196,7 @@ function stripConvertedMediaRefs(content: string, refs: MediaRef[]): string {
   return out.replace(/[ \t]+$/gm, "").replace(/\n{3,}/g, "\n\n").replace(/\s+$/, "");
 }
 
-function toMessageAttachment(ref: MediaRef): NonNullable<ChatMessage["attachments"]>[number] {
+export function toMessageAttachment(ref: MediaRef): NonNullable<ChatMessage["attachments"]>[number] {
   return {
     kind: "image",
     url: ref.url,

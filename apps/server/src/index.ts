@@ -22,6 +22,7 @@ import {
 } from "@alexandretorqueti/openclaw-console-contracts";
 import { GatewayClient, type GatewayConnectionStatus, type GatewayEventFrame } from "@alexandretorqueti/openclaw-gateway-client";
 import { normalizeAgentEvent, normalizeAgents, normalizeChatEvent, normalizeHistory, normalizeMessage, normalizeSessions, record } from "./normalizers.js";
+import { recoverOversizedMedia } from "./oversized-media.js";
 import { buildVramPatch, ollamaModelRef, readNumGpu, shouldApplyVramPatch } from "./vram.js";
 import { providerIdOf, RunActivity } from "./activity.js";
 import {
@@ -1289,7 +1290,14 @@ app.get("/api/chat/history", async (request) => {
   const query = parse(ChatHistoryQuerySchema, request.query);
   const agentId = canonicalAgentId(query.sessionKey, query.agentId);
   const payload = await rpc("chat.history", { sessionKey: query.sessionKey, ...(agentId ? { agentId } : {}), limit: query.limit, offset: query.offset });
-  return normalizeHistory(payload, query.sessionKey);
+  const history = normalizeHistory(payload, query.sessionKey);
+  // Mensagens >256 KB chegam como placeholder (ex.: conclusão de image_generate
+  // com base64). Recupera os anexos de mídia direto do transcript montado.
+  if (history.sessionId && agentId && /^[A-Za-z0-9-]+$/.test(history.sessionId) && /^[A-Za-z0-9_-]+$/.test(agentId)) {
+    const transcriptPath = resolve(defaultAgentWorkspaceRoot, "agents", agentId, "sessions", `${history.sessionId}.jsonl`);
+    await recoverOversizedMedia(history.messages, transcriptPath);
+  }
+  return history;
 });
 
 // Proxy de mídia recebida: o Gateway persiste imagens enviadas pelo console em

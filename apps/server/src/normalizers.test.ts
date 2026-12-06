@@ -405,3 +405,25 @@ test("MEDIA path that does not exist on disk: line is stripped but no broken att
     else process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = previous;
   }
 });
+
+// Regressão: o scan case-insensitive casava "Wikimedia: there are…" e criava
+// o anexo fantasma /api/media/inbound/there (404 → chip de imagem quebrada).
+test("does not treat word-internal 'media:' (e.g. Wikimedia: there) as a media reference", () => {
+  const msg = normalizeMessage({
+    id: "m-media-false-positive",
+    role: "assistant",
+    content: "Wikimedia: there are public domain portrait photos; known stable URL: https://upload.wikimedia.org/...",
+  });
+  assert.ok(msg);
+  assert.equal(msg.attachments, undefined);
+  assert.ok(msg.content.startsWith("Wikimedia: there are"));
+});
+
+test("rejects bare words without image extension as inbound ids but keeps bare image filenames", () => {
+  const word = normalizeMessage({ id: "m-media-bare-word", role: "assistant", content: "MEDIA: there" });
+  assert.ok(word);
+  assert.equal(word.attachments, undefined);
+  const file = normalizeMessage({ id: "m-media-bare-file", role: "user", content: "MEDIA: foto---abc.png" });
+  assert.ok(file);
+  assert.equal(file.attachments?.[0]?.url, "/api/media/inbound/foto---abc.png");
+});
