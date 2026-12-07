@@ -8,9 +8,14 @@ export function normalizeText(value: string): string {
     .trim();
 }
 
-// Envio por voz na frase natural do dia a dia: "envia", "pode enviar",
-// "manda agora", "remetido"... (tudo normalizado: sem acentos/pontuação).
-// "enviando" NÃO dispara (é conteúdo de ditado).
+// Envio por voz na frase natural do dia a dia, tolerante ao que o Whisper
+// ESCREVE (homófonos): "envia", "envio" (clássico — falava "envia", vinha
+// "envio" e o texto era digitado na caixa em vez de enviar), "evia/evio"
+// (N engolido), "pode enviar", "manda agora", "remetido"... (tudo
+// normalizado: sem acentos/pontuação). "enviando" NÃO dispara (é conteúdo de
+// ditado) — e como o teste é ancorado na fala inteira, frases como "sobre o
+// envio do relatório" também não viram comando.
+const SEND_RE = /^(?:(?:pode|ja|agora|entao|so)\s+)*(?:envi(?:ar|ao|am|on|a|o|e|ado|ada)?|evi(?:ar|a|ao|am|o|e)?|reme(?:ta|te(?:r|i)?|ti|tido|tida)|mand(?:ar|ao|am|a|o|e|ado|ada))(?:\s+(?:agora|ja|tudo|a\s+mensagem|o\s+texto|por\s+favor))*$/;
 // Correção de ditado por voz: "apaga tudo" limpa a caixa; "volta/apaga N
 // palavras" (ou "a última palavra") desfaz palavras do fim do texto atual.
 const CLEAR_RE = /^(?:apaga(?:r|ue)?|limpa(?:r|ue)?|zera(?:r)?|deleta(?:r|e)?|remove|tira(?:r)?)\s+(?:tudo|todo|a\s+caixa(?:\s+de\s+texto)?|o\s+campo(?:\s+de\s+texto)?|a\s+mensagem|o\s+texto(?:\s+todo)?)$/;
@@ -22,7 +27,6 @@ const wordCount = (raw: string | undefined): number => {
   return (WORD_NUMBERS[raw.toLowerCase()] ?? Number.parseInt(raw, 10)) || 1;
 };
 
-const SEND_RE = /^(?:(?:pode|ja|agora|entao)\s+)*(?:envi(?:ar|a|e|ado)?|remet(?:er|e|a|ido)?|mand(?:ar|a|e|ado)?)(?:\s+(?:agora|ja|tudo|a mensagem|o texto|por favor))*$/;
 
 export type VoiceCommand =
   | { type: "send" }
