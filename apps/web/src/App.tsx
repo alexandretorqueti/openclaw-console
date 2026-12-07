@@ -752,6 +752,17 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
         onVoiceNavigateRef.current?.("previous");
       } else if (voiceCommand.type === "openAgent") {
         onVoiceOpenAgentRef.current?.(voiceCommand.name);
+      } else if (voiceCommand.type === "clearDraft") {
+        draftRef.current = "";
+        updateDraft("");
+      } else if (voiceCommand.type === "undoWords") {
+        const keptText = (draftRef.current || "").replace(/\s+$/, "");
+        if (keptText) {
+          const words = keptText.split(/\s+/);
+          const next = words.slice(0, Math.max(0, words.length - voiceCommand.count)).join(" ");
+          draftRef.current = next;
+          updateDraft(next);
+        }
       }
       return "command";
     }
@@ -1060,7 +1071,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
               {screenshotBusy ? <CircularProgress size={18} thickness={5} /> : <PhotoCameraRounded fontSize="small" />}
             </IconButton>
           </Tooltip>
-          {micEnabled && <Tooltip title={sttError ?? (transcribing ? "Transcrevendo no Whisper…" : !dictationSupported() ? "Ditado por voz não suportado neste navegador" : !listening ? 'Ditar por voz — diga "ei, console" para começar e "enviar" para mandar' : speakingPulse ? (wakeRemainingMs !== null ? "Entendi… (transcrevendo a pausa)" : "Ouvindo o gatilho…") : wakeRemainingMs !== null ? `Ouvindo — diz "enviar" para mandar (janela fecha em ${Math.ceil(wakeRemainingMs / 1000)}s)` : 'Ouvindo o gatilho: diga "ei, console"')}><span><Box className="mic-wrap">
+          {micEnabled && <Tooltip title={sttError ?? (transcribing ? "Transcrevendo no Whisper…" : !dictationSupported() ? "Ditado por voz não suportado neste navegador" : !listening ? 'Ditar por voz — diga "ei, console" para começar e "enviar" para mandar; corrija com "apaga tudo" ou "volta duas palavras"' : speakingPulse ? (wakeRemainingMs !== null ? "Entendi… (transcrevendo a pausa)" : "Ouvindo o gatilho…") : wakeRemainingMs !== null ? `Ouvindo — "enviar" manda; "apaga tudo"/"volta N palavras" corrigem (fecha em ${Math.ceil(wakeRemainingMs / 1000)}s)` : 'Ouvindo o gatilho: diga "ei, console"')}><span><Box className="mic-wrap">
           {listening && wakeRemainingMs !== null && <CircularProgress className={wakeRemainingMs <= 10_000 ? "mic-countdown urgent" : "mic-countdown"} variant="determinate" size={46} thickness={3} value={(wakeRemainingMs / WAKE_WINDOW_MS) * 100} />}
           <IconButton type="button" className={listening ? (speakingPulse ? "mic-button listening speaking" : "mic-button listening") : "mic-button"} onClick={toggleListening} disabled={!dictationSupported() || transcribing} aria-label={listening ? "Parar ditado" : "Ditar por voz (ei, console)"}>{transcribing ? <CircularProgress size={20} /> : listening ? <StopCircleRounded /> : <MicRounded />}</IconButton>
           </Box></span></Tooltip>}

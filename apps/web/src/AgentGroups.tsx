@@ -484,9 +484,21 @@ export function GroupChatPane({
     }
     const transcript = applyDictationTextTransforms(kept).trim();
     if (!transcript) return;
-    if (parseVoiceCommand(transcript)?.type === "send") {
+    const cmd = parseVoiceCommand(transcript);
+    if (cmd?.type === "send") {
       gate.close();
       if (draftRef.current.trim()) submitMessage();
+      return;
+    }
+    if (cmd?.type === "clearDraft") { draftRef.current = ""; setDraft(""); return; }
+    if (cmd?.type === "undoWords") {
+      const keptText = draftRef.current.replace(/\s+$/, "");
+      if (keptText) {
+        const words = keptText.split(/\s+/);
+        const next = words.slice(0, Math.max(0, words.length - cmd.count)).join(" ");
+        draftRef.current = next;
+        setDraft(next);
+      }
       return;
     }
     const current = draftRef.current;

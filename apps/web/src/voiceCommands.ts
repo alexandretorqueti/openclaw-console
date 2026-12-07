@@ -11,10 +11,23 @@ export function normalizeText(value: string): string {
 // Envio por voz na frase natural do dia a dia: "envia", "pode enviar",
 // "manda agora", "remetido"... (tudo normalizado: sem acentos/pontuação).
 // "enviando" NÃO dispara (é conteúdo de ditado).
+// Correção de ditado por voz: "apaga tudo" limpa a caixa; "volta/apaga N
+// palavras" (ou "a última palavra") desfaz palavras do fim do texto atual.
+const CLEAR_RE = /^(?:apaga(?:r|ue)?|limpa(?:r|ue)?|zera(?:r)?|deleta(?:r|e)?|remove|tira(?:r)?)\s+(?:tudo|todo|a\s+caixa(?:\s+de\s+texto)?|o\s+campo(?:\s+de\s+texto)?|a\s+mensagem|o\s+texto(?:\s+todo)?)$/;
+const UNDO_LAST_RE = /^(?:volta(?:r)?|desfaz(?:e|er)?|defaz(?:e|er)?|apaga(?:r|ue)?|apague|remove(?:r)?|retira(?:r)?|tira(?:r)?)\s+(?:(?:a\s+)?ultima\s+palavra|palavra|(\d+|um|uma|dois|duas|tres|quatro|cinco|seis|sete|oito|nove|dez)\s+palavras?)$/;
+const UNDO_COUNT_RE = /^(?:volta(?:r)?|desfaz(?:e|er)?|defaz(?:e|er)?)\s+(\d+|um|uma|dois|duas|tres|quatro|cinco|seis|sete|oito|nove|dez)(?:\s+palavras?)?$/;
+const WORD_NUMBERS: Record<string, number> = { um: 1, uma: 1, dois: 2, duas: 2, tres: 3, quatro: 4, cinco: 5, seis: 6, sete: 7, oito: 8, nove: 9, dez: 10, "1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7, "8": 8, "9": 9, "10": 10 };
+const wordCount = (raw: string | undefined): number => {
+  if (!raw) return 1;
+  return (WORD_NUMBERS[raw.toLowerCase()] ?? Number.parseInt(raw, 10)) || 1;
+};
+
 const SEND_RE = /^(?:(?:pode|ja|agora|entao)\s+)*(?:envi(?:ar|a|e|ado)?|remet(?:er|e|a|ido)?|mand(?:ar|a|e|ado)?)(?:\s+(?:agora|ja|tudo|a mensagem|o texto|por favor))*$/;
 
 export type VoiceCommand =
   | { type: "send" }
+  | { type: "clearDraft" }
+  | { type: "undoWords"; count: number }
   | { type: "nextChat" }
   | { type: "previousChat" }
   | { type: "openAgent"; name: string }
@@ -28,6 +41,12 @@ export function parseVoiceCommand(utterance: string): VoiceCommand {
   const t = normalizeText(utterance);
   if (!t) return null;
   if (SEND_RE.test(t)) return { type: "send" };
+  if (CLEAR_RE.test(t)) return { type: "clearDraft" };
+  const undoLast = t.match(UNDO_LAST_RE);
+  if (undoLast) return { type: "undoWords", count: wordCount(undoLast[1]) };
+  const undoCount = t.match(UNDO_COUNT_RE);
+  if (undoCount) return { type: "undoWords", count: wordCount(undoCount[1]) };
+  if (/^(?:volta|desfaz(?:e)?|defaz(?:e)?)$/.test(t)) return { type: "undoWords", count: 1 };
   if (/^(proximo|proxima|avancar|seguinte)\s+(chat|conversa)$/.test(t)) return { type: "nextChat" };
   if (/^(chat|conversa)\s+(anterior|voltar)$/.test(t)) return { type: "previousChat" };
   const open = t.match(/^(abrir|abra|ir para|vai para|conversar com|trocar para|mudar para)\s+(.+)$/);
