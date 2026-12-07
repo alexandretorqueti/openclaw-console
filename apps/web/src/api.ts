@@ -36,6 +36,8 @@ async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 let polishDisabled = false; // rota nova só existe após rebuild do BFF; 404 desliga as tentativas seguintes
+let faceDisabled = false; // idem p/ /api/face/* — 404 no BFF velho desliga a sessão
+let faceUnavailableUntil = 0; // 503 (sentinel-face fora) → não martelar por 5min
 const client = new OpenClawConsoleClient({ baseUrl: API_BASE_URL, authToken: getStoredToken() });
 const messages = (rows: ChatMessage[]): ApiMessage[] => rows.map(({ createdAt, ...message }) => ({ ...message, timestamp: createdAt }));
 
@@ -95,6 +97,70 @@ export const api = {
       if (payload.changed === true && typeof payload.text === "string" && payload.text.trim()) return payload.text.trim();
       return null;
     } catch { return null; }
+  },
+  // Vigia facial: veredito do sentinel-face p/ um frame (base64). null = sem
+  // informação (rota ausente, serviço fora, erro) — o loop segue como antes.
+  identifyFace: async (imageBase64: string): Promise<{ face: boolean; matched: string | null; similarity: number | null; threshold: number } | null> => {
+    if (faceDisabled || Date.now() < faceUnavailableUntil) return null;
+    const token = getStoredToken();
+    try {
+      const response = await fetch(`${API_BASE_URL}/face/identify`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify({ image: imageBase64 }),
+        signal: AbortSignal.timeout(75_000), // retinaface+facenet em CPU dividida com a IA pode demorar
+      });
+      if (response.status === 404) { faceDisabled = true; return null; }
+      if (response.status === 503) { faceUnavailableUntil = Date.now() + 300_000; return null; }
+      if (!response.ok) return null;
+      const payload = await response.json() as { face?: unknown; matched?: unknown; similarity?: unknown; threshold?: unknown };
+      return {
+        face: payload.face === true,
+        matched: typeof payload.matched === "string" && payload.matched ? payload.matched : null,
+        similarity: typeof payload.similarity === "number" ? payload.similarity : null,
+        threshold: typeof payload.threshold === "number" ? payload.threshold : 0.5,
+      };
+    } catch { return null; }
+  },
+  enrollFace: async (subject: string, imageBase64: string): Promise<{ ok: boolean; error?: string }> => {
+    const token = getStoredToken();
+    try {
+      const response = await fetch(`${API_BASE_URL}/face/enroll`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify({ subject, image: imageBase64 }),
+        signal: AbortSignal.timeout(75_000),
+      });
+      if (response.status === 404) { faceDisabled = true; return { ok: false, error: "Rota de faces indisponível (BFF desatualizado)." }; }
+      if (!response.ok) {
+        const payload = await response.json().catch(() => null) as { error?: { message?: string } } | null;
+        return { ok: false, error: payload?.error?.message || `HTTP ${response.status}` };
+      }
+      return { ok: true };
+    } catch { return { ok: false, error: "Serviço de faces indisponível." }; }
+  },
+  listFaces: async (): Promise<string[] | null> => {
+    const token = getStoredToken();
+    try {
+      const response = await fetch(`${API_BASE_URL}/face/identities`, {
+        headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!response.ok) return null;
+      const payload = await response.json() as { subjects?: unknown };
+      return Array.isArray(payload.subjects) ? payload.subjects.filter((s): s is string => typeof s === "string") : [];
+    } catch { return null; }
+  },
+  deleteFace: async (subject: string): Promise<boolean> => {
+    const token = getStoredToken();
+    try {
+      const response = await fetch(`${API_BASE_URL}/face/identities/${encodeURIComponent(subject)}`, {
+        method: "DELETE",
+        headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        signal: AbortSignal.timeout(15_000),
+      });
+      return response.ok;
+    } catch { return false; }
   },
   speechAudio: async (text: string, opts?: { engine?: string; voice?: string; seed?: number; language?: string }): Promise<Blob> => {
     const token = getStoredToken();

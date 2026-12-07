@@ -39,6 +39,7 @@ import { buildPolishMessages, guardPolish, parsePolishOutput } from "./polish.js
 import { createLocalModelManager } from "./local-model.js";
 import { captureScreenshot, captureWebcam } from "./screenshot.js";
 import { createSttTranscriber } from "./stt.js";
+import { createFaceClient } from "./face.js";
 import { registerLmstudioProxy } from "./lmstudio-proxy.js";
 
 const port = Number.parseInt(process.env.PORT ?? "47831", 10);
@@ -729,6 +730,59 @@ app.post("/api/stt", { bodyLimit: 8 * 1024 * 1024 }, async (request, reply) => {
     return reply.code(status && status >= 400 && status < 600 ? status : 502).send({
       error: { code: status === 503 ? "STT_UNAVAILABLE" : "STT_ERROR", message: error instanceof Error ? error.message : "Whisper indisponível" },
     });
+  }
+});
+
+// Reconhecimento facial (vigia) — proxy autenticado do sentinel-face (Facenet512
+// + RetinaFace) no host. O front manda o frame em base64; o veredito {face,
+// matched} decide cumprimentar (conhecida), entrevistar (desconhecida) ou seguir.
+const faceClient = createFaceClient();
+app.post("/api/face/identify", async (request, reply) => {
+  const body = request.body as { image?: unknown } | null;
+  const image = typeof body?.image === "string" ? body.image : "";
+  if (!image) return reply.code(400).send({ error: { code: "BAD_BODY", message: "Envie {image} em base64." } });
+  try {
+    return await faceClient.identify(image);
+  } catch (error) {
+    const status = (error as { status?: number }).status;
+    request.log.warn({ err: error }, "face: identify falhou");
+    return reply.code(status && status >= 400 && status < 600 ? status : 502).send({
+      error: { code: status === 503 ? "FACE_UNAVAILABLE" : "FACE_ERROR", message: error instanceof Error ? error.message : "sentinel-face indisponível" },
+    });
+  }
+});
+app.post("/api/face/enroll", async (request, reply) => {
+  const body = request.body as { subject?: unknown; image?: unknown } | null;
+  const subject = typeof body?.subject === "string" ? body.subject : "";
+  const image = typeof body?.image === "string" ? body.image : "";
+  try {
+    return await faceClient.enroll(subject, image);
+  } catch (error) {
+    const status = (error as { status?: number }).status;
+    request.log.warn({ err: error }, "face: enroll falhou");
+    return reply.code(status && status >= 400 && status < 600 ? status : 502).send({
+      error: { code: status === 422 ? "NO_FACE" : status === 503 ? "FACE_UNAVAILABLE" : "FACE_ERROR", message: error instanceof Error ? error.message : "sentinel-face indisponível" },
+    });
+  }
+});
+app.get("/api/face/identities", async (request, reply) => {
+  try {
+    return { subjects: await faceClient.list() };
+  } catch (error) {
+    const status = (error as { status?: number }).status;
+    request.log.warn({ err: error }, "face: list falhou");
+    return reply.code(status === 503 ? 503 : 502).send({ error: { code: "FACE_UNAVAILABLE", message: error instanceof Error ? error.message : "sentinel-face indisponível" } });
+  }
+});
+app.delete("/api/face/identities/:subject", async (request, reply) => {
+  const { subject } = request.params as { subject?: string };
+  if (!subject) return reply.code(400).send({ error: { code: "BAD_BODY", message: "sujeito ausente" } });
+  try {
+    return await faceClient.remove(subject);
+  } catch (error) {
+    const status = (error as { status?: number }).status;
+    request.log.warn({ err: error }, "face: remove falhou");
+    return reply.code(status && status >= 400 && status < 600 ? status : 502).send({ error: { code: "FACE_ERROR", message: error instanceof Error ? error.message : "sentinel-face indisponível" } });
   }
 });
 

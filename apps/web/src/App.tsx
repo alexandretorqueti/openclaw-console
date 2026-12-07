@@ -22,6 +22,7 @@ import { GroupsPanel, GroupChatPane, GroupFormDialog, ManageAgentsDialog, useAge
 import { ProvidersPanel } from "./ProvidersPanel";
 import { SettingsView } from "./SettingsView";
 import { loadVigiaConfig, saveVigiaConfig, vigiaSessionKeyFor, type VigiaConfig } from "./vigiaConfig";
+import { faceInterviewInstructions, faceKnownCooldownPrompt, faceKnownPrompt, faceUnknownPrompt, interviewSpeechMessage, looksLikeEcho, parseFaceMarkers } from "./vigiaFaces";
 import { useTextToSpeech } from "./useTextToSpeech";
 import { MessageSpeechButton, MessageSpeechContext } from "./MessageSpeech";
 import { MultiColumnStream, useColumnLayout, useMeasuredHeight, type MultiColumnStreamHandle } from "./MultiColumnStream";
@@ -1215,6 +1216,10 @@ function ConsoleApp() {
   const vigiaMemoryRef = useRef<string[]>([]);
   const vigiaMemorySeenRef = useRef<Set<string>>(new Set());
   const vigiaLastSigRef = useRef<Uint8Array | null>(null);
+  // Faces (2026-12-07): cooldown de cumprimento por nome e última entrevista —
+  // evita falar "oi Fulano" a cada ciclo e re-entrevistar quem já foi ouvido.
+  const vigiaGreetedRef = useRef(new Map<string, number>());
+  const vigiaInterviewAtRef = useRef(0);
   // Lease cross-tab: clientId único por aba/instância do console. Só o dono do
   // lease roda o ciclo (várias abas abertas — inclusive em origens diferentes,
   // localhost vs túnel — resetavam o contexto umas das outras).
@@ -1630,6 +1635,136 @@ function ConsoleApp() {
         return { base64, name: `webcam-cliente-${Date.now()}.jpg` };
       } catch { return null; }
     };
+    // ── Entrevista facial (2026-12-07, pedido do Alexandre) ────────────────
+    // Rosto DESCONHECIDO no frame → o agente pergunta quem é, o console abre o
+    // microfone SEM gatilho ("ei, console" não vale aqui), transcreve cada fala
+    // e leva para a sessão; o agente conduz a conversa e sinaliza cadastro com
+    // [[CADASTRAR:nome]] / [[RECADASTRAR:nome]] / [[FIM_CONVERSA]] — o front faz
+    // o enroll no sentinel-face e remove os marcadores antes de falar. O loop de
+    // prints fica parado durante a entrevista; ao terminar, retoma sozinho.
+    const captureFaceFrame = async (fallbackBase64: string): Promise<string> => {
+      try {
+        const fresh = monitorMode === "webcam" ? await captureClientCam() : null;
+        const shot = fresh ?? await fetchCapture("webcam");
+        return shot?.base64 || fallbackBase64;
+      } catch { return fallbackBase64; }
+    };
+    const askVigia = async (message: string): Promise<string> => {
+      try {
+        await api.send({ sessionKey: vigiaSessionKey, agentId: vigiaAgentId, message });
+      } catch { return ""; }
+      const deadline = Date.now() + 150_000;
+      let sawAnswer = false;
+      let idleSince = 0;
+      let lastCandidate = "";
+      let lastPollAt = 0;
+      while (Date.now() < deadline) {
+        if (cancelled) return "";
+        await sleep(1_500);
+        if (Date.now() - lastPollAt < 1_100) continue;
+        lastPollAt = Date.now();
+        if (!(await renewLease())) return "";
+        await syncBusyTruth();
+        try {
+          const history = await api.history(vigiaSessionKey, vigiaAgentId);
+          const list = history.messages;
+          let anchor = -1;
+          const needle = message.slice(0, 140);
+          for (let k = list.length - 1; k >= 0; k -= 1) { const m = list[k]; if (m.role === "user" && (m.content ?? "").startsWith(needle)) { anchor = k; break; } }
+          const candidate = anchor >= 0
+            ? list.slice(anchor + 1).filter((m) => m.role === "assistant" && (m.content ?? "").trim()).pop()?.content.replace(/\s+/g, " ").trim() ?? ""
+            : "";
+          if (candidate) { sawAnswer = true; lastCandidate = candidate; }
+          if (sawAnswer && !isBusy()) return candidate;
+          if (!isBusy() && !sawAnswer) {
+            if (!idleSince) idleSince = Date.now();
+            else if (Date.now() - idleSince >= 8_000) return "";
+          } else if (isBusy()) idleSince = 0;
+        } catch { /* próximo poll */ }
+      }
+      return lastCandidate;
+    };
+    const runFaceInterview = async (frameBase64: string, opening: string) => {
+      vigiaInterviewAtRef.current = Date.now();
+      const memory = vigiaMemoryRef.current;
+      memory.push("[entrevista] pessoa desconhecida no quadro — prints pausados, microfone aberto");
+      const subjects = (await api.listFaces().catch(() => null)) ?? [];
+      // Dita do próprio: sem wake gate — TUDO que o microfone ouvir vira turno
+      // da conversa. (O micro do chat é outro componente; se estiver ligado, o
+      // VAD dos dois divide a captura — o anti-eco filtra a fala do TTS.)
+      let pendingBlobs: Blob[] = [];
+      let micBroken = false;
+      const engine = createWhisperDictation({
+        onSegmentEnd: (blob) => { if (!micBroken) pendingBlobs.push(blob); },
+        onError: () => { micBroken = true; },
+      }, { pauseGapMs: 1_200, maxSegmentMs: 20_000 });
+      try { await engine.start(); } catch { micBroken = true; }
+      const say = async (text: string) => {
+        const chip = text.slice(0, 120);
+        setVigiaSpeech(chip);
+        window.setTimeout(() => setVigiaSpeech((cur) => (cur === chip ? null : cur)), 10_000);
+        try { await ttsSpeakRef.current(text, { force: true }); } catch { /* fala é melhor-esforço */ }
+      };
+      const enrollNames = async (names: string[], update: boolean): Promise<string> => {
+        for (const rawName of names) {
+          const name = rawName.slice(0, 48);
+          const best = await captureFaceFrame(frameBase64);
+          const res = await api.enrollFace(name, best);
+          if (res.ok) {
+            vigiaGreetedRef.current.set(name, Date.now());
+            memory.push(`[entrevista] ${update ? "rosto atualizado" : "rosto cadastrado"}: ${name}`);
+            return update ? `Pronto, ${name}! Atualizei seu rosto aqui.` : `Pronto, ${name}! Já te conheço agora.`;
+          }
+          memory.push(`[entrevista] falha ao cadastrar ${name}: ${res.error ?? "sem rosto na foto"}`);
+          return `Hmm, ${name}, não consegui gravar seu rosto agora — fica de frente pra câmera um segundo.`;
+        }
+        return "";
+      };
+      await say(opening);
+      const startedAt = Date.now();
+      let lastHeardAt = Date.now();
+      let turns = 0;
+      let spokenLast = opening;
+      let ending = "fim";
+      while (!cancelled) {
+        if (Date.now() - startedAt > 300_000) { ending = "tempo máximo de 5min"; break; }
+        if (turns >= 10) { ending = "muitos turnos"; break; }
+        if (!(await renewLease())) { ending = "outra aba assumiu"; break; }
+        if (micBroken) { ending = "microfone indisponível"; break; }
+        const blob = pendingBlobs.shift();
+        pendingBlobs = [];
+        if (!blob) {
+          if (Date.now() - lastHeardAt > 75_000) { ending = "silêncio no microfone"; break; }
+          await sleep(500);
+          continue;
+        }
+        if (ttsSpeakingRef.current) { await sleep(700); pendingBlobs.unshift(blob); continue; }
+        lastHeardAt = Date.now();
+        turns += 1;
+        let heard = "";
+        try { heard = (await api.stt(blob)).trim(); } catch { heard = ""; }
+        if (!heard || looksLikeEcho(heard, spokenLast)) { turns -= 1; continue; }
+        memory.push(`[entrevista] ouvi: "${heard.slice(0, 160)}"`);
+        const raw = await askVigia(`${interviewSpeechMessage(heard)}\n\n${faceInterviewInstructions(subjects)}`);
+        const parsed = parseFaceMarkers(raw);
+        if (parsed.cadastros.length || parsed.recadastros.length) {
+          const confirm = parsed.cadastros.length
+            ? await enrollNames(parsed.cadastros, false)
+            : await enrollNames(parsed.recadastros, true);
+          const finalText = [parsed.text, confirm].filter(Boolean).join(" ").slice(0, 300);
+          if (finalText && !isSilentReply(finalText)) { spokenLast = finalText; memory.push(`[entrevista] agente: ${finalText.slice(0, 200)}`); await say(finalText); }
+        } else if (parsed.text && !isSilentReply(parsed.text)) {
+          spokenLast = parsed.text;
+          memory.push(`[entrevista] agente: ${parsed.text.slice(0, 200)}`);
+          await say(parsed.text);
+        }
+        if (parsed.fim) { ending = "despedida [[FIM_CONVERSA]]"; break; }
+        lastHeardAt = Date.now();
+      }
+      try { engine.stop(); } catch { /* ignora */ }
+      memory.push(`[entrevista] encerrada (${ending}) — retomando prints`);
+      vigiaLastSigRef.current = null; // força reavaliar a cena ao voltar
+    };
     const loop = async () => {
       // Uma vigília nova começa com memória zerada; pedidos já vistos não voltam.
       vigiaMemoryRef.current = [];
@@ -1692,6 +1827,28 @@ function ConsoleApp() {
             await sleep(1_200);
             continue;
           }
+          // ── Gate facial determinístico (sentinel-face) — só na webcam ──
+          // Conhecida → bloco manda cumprimentar (cooldown 5min anti-spam).
+          // Desconhecida → bloco manda perguntar e o ciclo vira ENTREVISTA com
+          // microfone. Sem rosto / sem serviço → fluxo original intacto.
+          let faceBlock = "";
+          let interviewFrame: string | null = null;
+          if (monitorMode === "webcam" && vigiaConfig.faceEnabled) {
+            const verdict = await api.identifyFace(shot.base64);
+            if (cancelled) return;
+            if (verdict?.face && verdict.matched) {
+              const last = vigiaGreetedRef.current.get(verdict.matched) ?? 0;
+              if (Date.now() - last < 5 * 60_000) faceBlock = faceKnownCooldownPrompt(verdict.matched);
+              else {
+                vigiaGreetedRef.current.set(verdict.matched, Date.now());
+                faceBlock = faceKnownPrompt(verdict.matched, verdict.similarity);
+              }
+            } else if (verdict?.face) {
+              const recentInterview = Date.now() - vigiaInterviewAtRef.current < 10 * 60_000;
+              faceBlock = faceUnknownPrompt(recentInterview);
+              if (!recentInterview) interviewFrame = shot.base64;
+            }
+          }
           const brief = monitorMode === "webcam" ? vigiaConfig.briefWebcam : vigiaConfig.briefScreen;
           if (imagesInContext >= 3) {
             await resetSessionContext(vigiaSessionKey);
@@ -1703,7 +1860,7 @@ function ConsoleApp() {
             ? `\n\nMEMÓRIA DOS CICLOS ANTERIORES (o contexto acabou de ser reiniciado — use isto como histórico):\n${memory.slice(-10).map((s) => s.slice(0, 200)).join("\n").slice(-1500)}\n`
             : "";
           const janela = imagesInContext === 0 && memory.length > 0;
-          const promptBase = `VIGÍLIA — ciclo ${cycle + 1} às ${new Date().toLocaleTimeString("pt-BR")}. ${janela ? "Este ciclo abre uma nova janela de contexto — a MEMÓRIA abaixo é o histórico recente." : "O histórico desta conversa contém os ciclos anteriores (o compactador automático mantém a continuidade)."}\n\n${brief}${carry}`;
+          const promptBase = `VIGÍLIA — ciclo ${cycle + 1} às ${new Date().toLocaleTimeString("pt-BR")}. ${janela ? "Este ciclo abre uma nova janela de contexto — a MEMÓRIA abaixo é o histórico recente." : "O histórico desta conversa contém os ciclos anteriores (o compactador automático mantém a continuidade)."}\n\n${brief}${carry}${faceBlock ? `\n\n${faceBlock}` : ""}`;
           // Regra fixa do executor: agentes gerais (main) têm instrução global
           // de mandar mensagens por tool  no vigia isso rouba a resposta do
           // loop (tool message + NO_REPLY final = ciclo mudo). Proibir no prompt.
@@ -1774,10 +1931,11 @@ function ConsoleApp() {
             imagesInContext = 0;
             memory.push(`[ciclo ${cycle}] (run falhou no provedor — contexto reiniciado)`);
           }
+          const cleanAnswer = parseFaceMarkers(answer || "").text || answer;
           // Registra o ciclo na memória rolante (ela vive fora do contexto).
           if (!sawAnswer) memory.push(`[ciclo ${cycle}] (sem resposta — run demorou demais)`);
           else if (answer && isSilentReply(answer)) memory.push(`[ciclo ${cycle}] (silêncio — nada a acrescentar)`);
-          else if (answer) memory.push(`[ciclo ${cycle}] ${answer}`);
+          else if (answer) memory.push(`[ciclo ${cycle}] ${cleanAnswer}`);
           // Pedidos digitados direto na sessão vigia também entram na memória.
           const tail = anchor >= 0 ? list.slice(anchor + 1) : [];
           for (const m of tail) {
@@ -1793,10 +1951,20 @@ function ConsoleApp() {
           // não fala os runs disparados pelo loop (visto em produção — 5
           // respostas, 1 voz). O skip saiu e o onChat deixou de alimentar o
           // TTS de stream para a sessão do vigia (evita fala dupla).
-          const chip = answer && !isSilentReply(answer) ? answer.slice(0, 120) : null;
+          if (interviewFrame) {
+            // Rosto desconhecido: pergunta ouvida, microfone sem gatilho, cadastro
+            // no banco — os prints retomam quando a conversa terminar.
+            await runFaceInterview(interviewFrame, cleanAnswer && !isSilentReply(cleanAnswer)
+              ? cleanAnswer
+              : "Oi! Você é novo por aqui — quem é você?");
+            if (cancelled) return;
+            await sleep(1_200);
+            continue;
+          }
+          const chip = cleanAnswer && !isSilentReply(cleanAnswer) ? cleanAnswer.slice(0, 120) : null;
           setVigiaSpeech(chip);
           if (chip) {
-            await ttsSpeakRef.current(answer, { force: true });
+            await ttsSpeakRef.current(cleanAnswer, { force: true });
           }
           if (chip) window.setTimeout(() => setVigiaSpeech((cur) => (cur === chip ? null : cur)), 10_000);
           // Dá uma janela para a fala começar e espera terminar (senão o próximo
