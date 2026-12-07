@@ -6,6 +6,8 @@
 // base64 para o front anexar à conversa.
 // O mesmo helper também serve frames da webcam (rota /cam, ffmpeg/v4l2) —
 // o modo vigia "webcam" usa captureWebcam(), idêntico em fluxo.
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import sharp from "sharp";
 
 export type ScreenshotResult = { name: string; base64: string };
@@ -18,7 +20,11 @@ const JPEG_QUALITY = 75;
 
 // Miolo comum de /api/screenshot e /api/webcam: busca o frame do helper
 // console-shot (rota `path`) e devolve JPEG em baixa resolução com base64.
-async function captureFromHelper(path: string, prefix: string, emptyError: string): Promise<ScreenshotResult> {
+// `persist=true` (chamada de tool do agente, ex.: globalshot) grava uma cópia em
+// `<state>/media/inbound/<name>` para que um `MEDIA: <name>` citado no texto da
+// resposta resolva no proxy e a foto apareça no chat. Best-effort: falha de
+// escrita não derruba a captura (o base64 continua chegando ao modelo).
+async function captureFromHelper(path: string, prefix: string, emptyError: string, persist = false): Promise<ScreenshotResult> {
   const shotUrl = process.env.CONSOLE_SHOT_URL || "http://127.0.0.1:6285";
   const shotToken = process.env.CONSOLE_SHOT_TOKEN || "";
   if (!shotToken) {
@@ -56,14 +62,25 @@ async function captureFromHelper(path: string, prefix: string, emptyError: strin
     .toBuffer();
 
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
-  return { name: `${prefix}-${stamp}.jpg`, base64: jpeg.toString("base64") };
+  const name = `${prefix}-${stamp}.jpg`;
+  if (persist) {
+    try {
+      const dir = resolve(process.env.OPENCLAW_AGENT_WORKSPACE_ROOT?.trim() || "/data/.openclaw", "media", "inbound");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, name), jpeg);
+    } catch (error) {
+      // Sem disco/mount de mídia (dev), a captura segue valendo só em base64.
+      console.warn(`[screenshot] falha ao persistir ${name}:`, error instanceof Error ? error.message : String(error));
+    }
+  }
+  return { name, base64: jpeg.toString("base64") };
 }
 
-export async function captureScreenshot(): Promise<ScreenshotResult> {
-  return captureFromHelper("/shot", "print-tela", "A captura da tela veio vazia.");
+export async function captureScreenshot(persist = false): Promise<ScreenshotResult> {
+  return captureFromHelper("/shot", "print-tela", "A captura da tela veio vazia.", persist);
 }
 
 // Frame da webcam do host (/dev/video0) — mesmo fluxo da tela, rota /cam.
-export async function captureWebcam(): Promise<ScreenshotResult> {
-  return captureFromHelper("/cam", "webcam", "A captura da webcam veio vazia.");
+export async function captureWebcam(persist = false): Promise<ScreenshotResult> {
+  return captureFromHelper("/cam", "webcam", "A captura da webcam veio vazia.", persist);
 }

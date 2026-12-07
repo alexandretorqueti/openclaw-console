@@ -419,11 +419,81 @@ test("does not treat word-internal 'media:' (e.g. Wikimedia: there) as a media r
   assert.ok(msg.content.startsWith("Wikimedia: there are"));
 });
 
+// Regressão (jarbas 2026-12-07): tool de captura devolve só base64, mas o modelo
+// reemite `MEDIA: webcam-<stamp>.jpg` — sem o arquivo em media/inbound o proxy dá
+// 404 e aparece o chip "imagem indisponível". Token solto agora exige existência.
+test("bare MEDIA image token with file present in media/inbound becomes an attachment", () => {
+  const previous = process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+  const root = mediaRootWith("inbound/webcam-2026-12-07-10-31-33.jpg");
+  process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = root;
+  try {
+    const msg = normalizeMessage({
+      id: "m-media-bare-ok",
+      role: "assistant",
+      content: "Foto enviada.\n\nMEDIA: webcam-2026-12-07-10-31-33.jpg",
+    });
+    assert.ok(msg);
+    assert.equal(msg.content, "Foto enviada.");
+    assert.equal(msg.attachments?.length, 1);
+    assert.equal(msg.attachments?.[0]?.url, "/api/media/inbound/webcam-2026-12-07-10-31-33.jpg");
+  } finally {
+    if (previous === undefined) delete process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+    else process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = previous;
+  }
+});
+
+test("bare MEDIA image token with missing file: line stripped, no phantom attachment", () => {
+  const previous = process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+  const root = mediaRootWith();
+  process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = root;
+  try {
+    const msg = normalizeMessage({
+      id: "m-media-bare-missing",
+      role: "assistant",
+      content: "Foto enviada.\n\nMEDIA: webcam-2026-12-07-10-31-33.jpg",
+    });
+    assert.ok(msg);
+    assert.equal(msg.content, "Foto enviada.");
+    assert.equal(msg.attachments, undefined);
+  } finally {
+    if (previous === undefined) delete process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+    else process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = previous;
+  }
+});
+
+test("explicit media://inbound reference stays authoritative even without the file on disk", () => {
+  const previous = process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+  const root = mediaRootWith();
+  process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = root;
+  try {
+    const msg = normalizeMessage({
+      id: "m-media-explicit-inbound",
+      role: "user",
+      content: [{ type: "image", source: "media://inbound/foto-recebida.png" }],
+    });
+    assert.ok(msg);
+    assert.equal(msg.attachments?.length, 1);
+    assert.equal(msg.attachments?.[0]?.source, "foto-recebida.png");
+  } finally {
+    if (previous === undefined) delete process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+    else process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = previous;
+  }
+});
+
 test("rejects bare words without image extension as inbound ids but keeps bare image filenames", () => {
   const word = normalizeMessage({ id: "m-media-bare-word", role: "assistant", content: "MEDIA: there" });
   assert.ok(word);
   assert.equal(word.attachments, undefined);
-  const file = normalizeMessage({ id: "m-media-bare-file", role: "user", content: "MEDIA: foto---abc.png" });
-  assert.ok(file);
-  assert.equal(file.attachments?.[0]?.url, "/api/media/inbound/foto---abc.png");
+  // Bare image filename só vira anexo se o arquivo existe em media/inbound (2026-12-07).
+  const previous = process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+  const root = mediaRootWith("inbound/foto---abc.png");
+  process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = root;
+  try {
+    const file = normalizeMessage({ id: "m-media-bare-file", role: "user", content: "MEDIA: foto---abc.png" });
+    assert.ok(file);
+    assert.equal(file.attachments?.[0]?.url, "/api/media/inbound/foto---abc.png");
+  } finally {
+    if (previous === undefined) delete process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+    else process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = previous;
+  }
 });

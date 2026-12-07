@@ -800,9 +800,11 @@ app.get("/api/voice-status", async () => ({ loaded: await localModels(), activeR
 // Print da tela do servidor para o botão do chat: o BFF consulta o helper
 // console-shot no host (portal Wayland, tools/console-shot/) e devolve o JPEG
 // de baixa resolução em base64. Auth: mesmo token do console (hook global).
-app.post("/api/screenshot", async (_request, reply) => {
+app.post("/api/screenshot", async (request, reply) => {
   try {
-    const shot = await captureScreenshot();
+    // persist=true vem do plugin globalshot (captura pedida ao agente): grava a
+    // cópia em media/inbound para o `MEDIA: <nome>` citado na resposta resolver.
+    const shot = await captureScreenshot(record(request.body ?? {}).persist === true);
     return reply.send(shot);
   } catch (error: unknown) {
     const code = error instanceof Error && "code" in error ? String((error as { code?: string }).code) : "SCREENSHOT_FAILED";
@@ -813,9 +815,9 @@ app.post("/api/screenshot", async (_request, reply) => {
 
 // Frame da webcam do host para o modo vigia "webcam": mesmo fluxo do
 // /api/screenshot, mas o helper devolve o frame do /dev/video0 (rota /cam).
-app.post("/api/webcam", async (_request, reply) => {
+app.post("/api/webcam", async (request, reply) => {
   try {
-    const shot = await captureWebcam();
+    const shot = await captureWebcam(record(request.body ?? {}).persist === true);
     return reply.send(shot);
   } catch (error: unknown) {
     const code = error instanceof Error && "code" in error ? String((error as { code?: string }).code) : "WEBCAM_FAILED";

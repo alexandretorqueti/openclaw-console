@@ -124,9 +124,22 @@ function classifyMediaRef(token: string): { source: string; url: string; exists?
   // "there" de "Wikimedia: there are…") virava anexo fantasma com 404 na tela.
   const dot = token.lastIndexOf(".");
   const bareImageId = dot > 0 && MEDIA_IMAGE_EXTS.has(token.slice(dot).toLowerCase()) ? token : undefined;
-  const inbound = token.match(/^media:\/\/inbound\/([A-Za-z0-9._-]+)$/i)?.[1]
-    ?? (/^[A-Za-z0-9._-]+$/.test(token) ? bareImageId : undefined);
-  if (inbound) return { source: inbound, url: absoluteMediaUrl(`/api/media/inbound/${encodeURIComponent(inbound)}`) };
+  // `media://inbound/<id>` é uma referência ESTRUTURADA do Gateway (anexo que
+  // realmente foi persistido) — trataremos como autoritativa.
+  const explicitInbound = token.match(/^media:\/\/inbound\/([A-Za-z0-9._-]+)$/i)?.[1];
+  if (explicitInbound) return { source: explicitInbound, url: absoluteMediaUrl(`/api/media/inbound/${encodeURIComponent(explicitInbound)}`) };
+  // Token solto citado pelo modelo em texto livre (ex.: `MEDIA: webcam-2026-12-07-10-31-33.jpg`):
+  // o Gateway pode citar um nome que nunca foi gravado (a captura da tool voltou só
+  // como base64 no contexto). Sem o arquivo em `<state>/media/inbound/`, o proxy dá
+  // 404 e o front mostra o chip "imagem indisponível" — marcamos exists=false aqui.
+  const bareInbound = /^[A-Za-z0-9._-]+$/.test(token) ? bareImageId : undefined;
+  if (bareInbound) {
+    return {
+      source: bareInbound,
+      url: absoluteMediaUrl(`/api/media/inbound/${encodeURIComponent(bareInbound)}`),
+      exists: mediaFileExists(resolve(mediaStoreRoot(), "inbound", bareInbound)),
+    };
+  }
   if (token.startsWith("/")) {
     const rel = relative(mediaStoreRoot(), token);
     if (!rel || rel.startsWith("..") || isAbsolute(rel)) return undefined;
