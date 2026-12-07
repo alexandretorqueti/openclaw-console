@@ -12,6 +12,11 @@ test("sanitizeSpeechText remove token de silencio em variantes sem derrubar text
   assert.equal(sanitizeSpeechText("(no_reply)."), "");
   assert.equal(sanitizeSpeechText("Fala util aqui.\n\nNO_REPLY"), "Fala util aqui.");
   assert.equal(sanitizeSpeechText("Vou falar com o NO_REPLY no meio"), "Vou falar com o no meio");
+  // marcadores do vigia facial nunca viram fala
+  assert.equal(sanitizeSpeechText("Oi Alexandre! Bem-vindo de volta. [[CADASTRAR: Alexandre]]"), "Oi Alexandre! Bem-vindo de volta.");
+  assert.equal(sanitizeSpeechText("É a mesma Ana? [[CADASTRAR: Ana | atualizar]] Tchau [[FIM_CONVERSA]]"), "É a mesma Ana? Tchau");
+  assert.equal(sanitizeSpeechText("[[RECADASTRAR: Bruno]]"), "");
+  assert.equal(sanitizeSpeechText("deixa os colchetes normais [link] quietos"), "deixa os colchetes normais [link] quietos");
   assert.equal(sanitizeSpeechText(""), "");
   assert.equal(sanitizeSpeechText("   \n\n  \n"), "");
 });

@@ -45,6 +45,19 @@ export function parseFaceMarkers(raw: string): FaceMarkers {
   return { text: text.replace(/\s+/g, " ").trim(), cadastros, recadastros, fim };
 }
 
+/** Remove INTEIRAMENTE os marcadores de console ([[CADASTRAR...]], [[RECADASTRAR...]],
+ *  [[FIM...]]) preservando quebras de linha — para exibição e fala. Só casa o token
+ *  completo (um fragmento parcial no streaming permanece até fechar). */
+export function stripConsoleMarkers(text: string): string {
+  return text
+    .replace(/\[?\[?\s*(?<!\p{L})CADASTRAR\s*[:\-][^\]\n]*\]?\s*\]/giu, "")
+    .replace(/\[?\[?\s*RECADASTRAR\s*[:\-][^\]\n]*\]?\s*\]/giu, "")
+    .replace(/\[+\s*FIM(?:[\s_]*CONVERSA)?\s*\]+/gi, "")
+    .replace(/\[\s*\]/g, "")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/[ \t]+$/gm, "");
+}
+
 /** Frame com pessoa CONHECIDA fora do cooldown de cumprimento. */
 export const faceKnownPrompt = (name: string, similarity: number | null) =>
   `RECONHECIMENTO FACIAL (determinístico, banco do console): a pessoa no quadro é **${name}**` +

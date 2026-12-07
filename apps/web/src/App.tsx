@@ -22,7 +22,7 @@ import { GroupsPanel, GroupChatPane, GroupFormDialog, ManageAgentsDialog, useAge
 import { ProvidersPanel } from "./ProvidersPanel";
 import { SettingsView } from "./SettingsView";
 import { loadVigiaConfig, saveVigiaConfig, vigiaSessionKeyFor, type VigiaConfig } from "./vigiaConfig";
-import { faceInterviewInstructions, faceKnownCooldownPrompt, faceKnownPrompt, faceUnknownPrompt, interviewSpeechMessage, looksLikeEcho, parseFaceMarkers } from "./vigiaFaces";
+import { faceInterviewInstructions, faceKnownCooldownPrompt, faceKnownPrompt, faceUnknownPrompt, interviewSpeechMessage, looksLikeEcho, parseFaceMarkers, stripConsoleMarkers } from "./vigiaFaces";
 import { useTextToSpeech } from "./useTextToSpeech";
 import { MessageSpeechButton, MessageSpeechContext } from "./MessageSpeech";
 import { MultiColumnStream, useColumnLayout, useMeasuredHeight, type MultiColumnStreamHandle } from "./MultiColumnStream";
@@ -92,7 +92,9 @@ function relativeTime(value?: number) {
   return `há ${Math.round(minutes / 1440)} d`;
 }
 function messageText(message: ApiMessage) {
-  return message.content || "";
+  // marcadores de console ([[CADASTRAR…]], [[FIM…]]) nunca aparecem na tela —
+  // são ordens para o console, invisíveis por design (2026-12-07)
+  return stripConsoleMarkers(message.content || "");
 }
 // O BFF pode devolver URLs de mídia relativas (`/api/media/...`). Em produção o
 // front roda em origem diferente da API (Pages vs. túnel), então `src` relativo

@@ -137,6 +137,12 @@ export function pickSummaryModel(loaded: LocalModelInfo[], fallback: string): st
 // ficam sem letras/dígitos (só pontuação/sobra) caem. Vazio = ciclo silencioso.
 export function sanitizeSpeechText(text: string): string {
   return text
+    // marcadores de console do vigia facial ([[CADASTRAR…]]/[[RECADASTRAR…]]/[[FIM…]])
+    // são ordens para o front — nunca fala
+    .replace(/\[?\[?\s*(?<!\p{L})CADASTRAR\s*[:\-][^\]\n]*\]?\s*\]/giu, "")
+    .replace(/\[?\[?\s*RECADASTRAR\s*[:\-][^\]\n]*\]?\s*\]/giu, "")
+    .replace(/\[+\s*FIM(?:[\s_]*CONVERSA)?\s*\]+/gi, "")
+    .replace(/\[\s*\]/g, "")
     .replace(/<?\bno[\s_-]?reply\b>?/gi, "")
     .split("\n")
     .filter((line) => /[\p{L}\p{N}]/u.test(line))

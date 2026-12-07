@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
+import { stripConsoleMarkers } from "./vigiaFaces";
 import { getTtsConfig, ttsSpeechOpts } from "./ttsConfig";
 import { API_BASE_URL, getStoredToken } from "./auth";
 
@@ -26,7 +27,8 @@ function loadEnabled(): boolean {
 // Limpa o que não serve para leitura: blocos de código, código inline, tabelas,
 // linhas de comando/terminal, URLs e lixo de markdown — mantendo o resto.
 export function cleanForFullSpeech(text: string): string {
-  const cleaned = text
+  // marcadores de console ([[CADASTRAR…]] / [[FIM…]]) jamais são lidos em voz alta
+  const cleaned = stripConsoleMarkers(text)
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/`[^`\n]+`/g, " ")
     .replace(/^[ \t]*\|[\s\S]*?(?=\n[^\n|]*$|$)/gm, " ")
