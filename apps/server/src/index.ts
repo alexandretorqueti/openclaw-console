@@ -35,6 +35,7 @@ import { loadOrCreateDeviceIdentity } from "./device-identity.js";
 import { ensureProjectsLink } from "./workspace-project-link.js";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { completionsUrl, createVoiceQueue, splitForSpeech, TTS_CHUNK_GAP_MS, createVoiceWarmer, isPhononModel, pickSummaryModel, sanitizeSpeechText, summaryCandidates, type LocalModelInfo } from "./voice.js";
+import { buildPolishMessages, guardPolish, parsePolishOutput } from "./polish.js";
 import { createLocalModelManager } from "./local-model.js";
 import { captureScreenshot, captureWebcam } from "./screenshot.js";
 import { createSttTranscriber } from "./stt.js";
@@ -534,6 +535,58 @@ app.post("/api/speech-summary", async (request, reply) => {
   app.log.error({ failure }, "resumo por voz: todos os candidatos falharam");
   return reply.code(502).send({ error: { code: "UPSTREAM_ERROR", message: "Não foi possível gerar o resumo por voz" } });
   });
+});
+// Camada 2 do ditado (Alexandre, 2026-12-07): polimento com IA local. O
+// Whisper erra por som ("envia a tarefa" → "te viajo"/"boa viagem"); as regras
+// do front cobram o previsível, aqui a IA usa a CAIXA como contexto para
+// desambiguar pontuação/homófonos e reconhecer meta-comandos garimbados.
+// Cascata igual à do filler (rápida, sem fila): modelo de compactação residente
+// → fallback local pequeno. Nunca falha o ditado: sem IA disponível ou guarda
+// reprovando, devolve o texto bruto com changed=false.
+const PolishRequestSchema = z.object({
+  segment: z.string().trim().min(1).max(1200),
+  draft: z.string().max(8000).default(""),
+}).strict();
+app.post("/api/dictation/polish", async (request, reply) => {
+  const body = parse(PolishRequestSchema, request.body);
+  const draft = typeof body.draft === "string" ? body.draft : "";
+  const messages = buildPolishMessages(body.segment, draft);
+  const candidates: { baseUrl: string; apiKey?: string; model: string }[] = [];
+  const compaction = await resolveCompactionEndpoint();
+  if (compaction) candidates.push(compaction);
+  candidates.push({ baseUrl: lmstudioUrl, ...(lmstudioApiKey ? { apiKey: lmstudioApiKey } : {}), model: speechSummaryModel });
+  for (const candidate of candidates) {
+    try {
+      const upstream = await fetch(completionsUrl(candidate.baseUrl), {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(candidate.apiKey ? { Authorization: `Bearer ${candidate.apiKey}` } : {}) },
+        body: JSON.stringify({ model: candidate.model, temperature: 0, max_tokens: 512, messages }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!upstream.ok) continue;
+      const payload = record(await upstream.json());
+      const choices = Array.isArray(payload.choices) ? payload.choices : [];
+      const message = choices.length > 0 ? record(record(choices[0]).message) : {};
+      const content = typeof message.content === "string" ? message.content.trim() : "";
+      if (!content) continue;
+      const parsed = parsePolishOutput(content);
+      if (!parsed) { app.log.warn({ model: candidate.model, content: content.slice(0, 160) }, "polimento: resposta fora do contrato JSON"); continue; }
+      const verdict = guardPolish({ segment: body.segment, draft, parsed });
+      if (!verdict.ok && verdict.reason !== "noop") {
+        app.log.info({ reason: verdict.reason, segment: body.segment.slice(0, 60) }, "polimento: guarda reprovou — mantendo o bruto");
+        return { text: body.segment, changed: false };
+      }
+      if (verdict.ok) {
+        app.log.info({ model: candidate.model, changed: verdict.changed }, "polimento: aplicado");
+        return { text: verdict.text, changed: verdict.changed };
+      }
+      return { text: body.segment, changed: false };
+    } catch (error: unknown) {
+      app.log.warn({ err: error, model: candidate.model }, "polimento: candidato falhou");
+    }
+  }
+  // IA indisponível nunca derruba o ditado — o front trata changed=false como "usar o bruto".
+  return { text: body.segment, changed: false };
 });
 // Filler dinâmico (Alexandre, 2026-12-04): segundo fluxo de espera — um modelo
 // rápido gera UMA frase curta e humanizada sobre o momento (contexto do pedido)

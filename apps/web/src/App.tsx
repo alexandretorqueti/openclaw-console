@@ -790,7 +790,16 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     // sozinhos é sempre intencional. Sem isso, "enviar" dito depois de os 45s
     // expirarem era descartado em silêncio (queixa de 2026-12-07: "errando mais").
     if (parseVoiceCommand(applyDictationTextTransforms(trimmed).trim())) { processDictatedText(trimmed); return; }
-    const kept = gate.filter(raw);
+    // Camada 2 (2026-12-07): IA local desambigua homófonos que a regra não pega
+    // ("te viajo"/"boa viagem" ← "envia") usando a caixa como contexto. Sem
+    // resposta útil, segue com o texto bruto (a rota nunca trava o ditado).
+    let base = trimmed;
+    const polished = await api.polishDictation(trimmed, draftRef.current || "");
+    if (polished) {
+      base = polished;
+      if (parseVoiceCommand(applyDictationTextTransforms(base).trim())) { processDictatedText(base); return; }
+    }
+    const kept = gate.filter(base);
     if (kept === null) {
       // Mostra o que o Whisper ouviu: sem isso, um gatilho mal transcrito
       // ("O concel" etc.) é invisível para quem usa.

@@ -35,6 +35,7 @@ async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
   return await response.json() as T;
 }
 
+let polishDisabled = false; // rota nova só existe após rebuild do BFF; 404 desliga as tentativas seguintes
 const client = new OpenClawConsoleClient({ baseUrl: API_BASE_URL, authToken: getStoredToken() });
 const messages = (rows: ChatMessage[]): ApiMessage[] => rows.map(({ createdAt, ...message }) => ({ ...message, timestamp: createdAt }));
 
@@ -73,6 +74,27 @@ export const api = {
     }
     const payload = await response.json() as { text?: unknown };
     return typeof payload.text === "string" ? payload.text.trim() : "";
+  },
+  // Camada 2 do ditado (2026-12-07): polimento com IA local no BFF. Retorna o
+  // texto corrigido ou null (IA indisponível, container sem a rota, timeout) —
+  // null significa "segue com o texto bruto", nunca trava o ditado.
+  polishDictation: async (segment: string, draft: string): Promise<string | null> => {
+    if (polishDisabled) return null;
+    if (localStorage.getItem("openclaw-console.dictation-polish") === "0") return null;
+    const token = getStoredToken();
+    try {
+      const response = await fetch(`${API_BASE_URL}/dictation/polish`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify({ segment, draft: draft.slice(-1500) }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (response.status === 404) { polishDisabled = true; return null; } // BFF antigo (container ainda não rebuildado)
+      if (!response.ok) return null;
+      const payload = await response.json() as { text?: unknown; changed?: unknown };
+      if (payload.changed === true && typeof payload.text === "string" && payload.text.trim()) return payload.text.trim();
+      return null;
+    } catch { return null; }
   },
   speechAudio: async (text: string, opts?: { engine?: string; voice?: string; seed?: number; language?: string }): Promise<Blob> => {
     const token = getStoredToken();
