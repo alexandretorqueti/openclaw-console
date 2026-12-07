@@ -20,8 +20,7 @@ import { API_BASE_URL, getStoredToken } from "./auth";
 import { readCachedSessions, saveSessions } from "./sessionDb";
 import { GroupsPanel, GroupChatPane, GroupFormDialog, ManageAgentsDialog, useAgentGroups } from "./AgentGroups";
 import { ProvidersPanel } from "./ProvidersPanel";
-import { VigiaPanel } from "./VigiaPanel";
-import { VoicePanel } from "./VoicePanel";
+import { SettingsView } from "./SettingsView";
 import { loadVigiaConfig, saveVigiaConfig, vigiaSessionKeyFor, type VigiaConfig } from "./vigiaConfig";
 import { useTextToSpeech } from "./useTextToSpeech";
 import { MessageSpeechButton, MessageSpeechContext } from "./MessageSpeech";
@@ -1844,10 +1843,7 @@ function ConsoleApp() {
     onMarkAllRead={() => void markNotificationsRead(notifications.map((item) => item.session))} />
     {view === "agents" ? <AgentManagement agents={agents} models={models} status={status} loading={loading} onRefresh={loadRoot} onError={setError} />
     : view === "providers" ? <ProvidersPanel onError={setError} onOpenSession={(key) => { const targetAgent = agentIdFromSessionKey(key); if (targetAgent) setAgentId(targetAgent); setSessionKey(key); setView("conversations"); }} />
-    : view === "vigia" ? <Stack className="settings-scroll" spacing={4} divider={<Divider sx={{ opacity: .4 }} />}>
-      <VigiaPanel agents={agents} config={vigiaConfig} monitorMode={monitorMode} onSave={saveVigia} />
-      <VoicePanel />
-    </Stack>
+    : view === "vigia" ? <SettingsView agents={agents} vigiaConfig={vigiaConfig} monitorMode={monitorMode} onSaveVigia={saveVigia} />
     : view === "groups" ? <>
       <GroupsPanel
         groups={groupState.groups}
