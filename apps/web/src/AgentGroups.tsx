@@ -477,6 +477,19 @@ export function GroupChatPane({
     } finally {
       setTranscribing(false);
     }
+    // Mesma regra do chat (2026-12-07): comando puro não depende da janela aberta.
+    const bareCmd = parseVoiceCommand(applyDictationTextTransforms(raw.trim()).trim());
+    if (bareCmd && (bareCmd.type === "send" || bareCmd.type === "clearDraft" || bareCmd.type === "undoWords")) {
+      if (bareCmd.type === "send") { gate.close(); if (draftRef.current.trim()) submitMessage(); return; }
+      if (bareCmd.type === "clearDraft") { draftRef.current = ""; setDraft(""); return; }
+      const keptText = draftRef.current.replace(/\s+$/, "");
+      if (keptText) {
+        const words = keptText.split(/\s+/);
+        const next = words.slice(0, Math.max(0, words.length - bareCmd.count)).join(" ");
+        draftRef.current = next; setDraft(next);
+      }
+      return;
+    }
     const kept = gate.filter(raw.trim());
     if (kept === null) {
       if (raw.trim()) setSttError('Gatilho não reconhecido. O microfone ouviu: "' + raw.trim().slice(0, 60) + '"');

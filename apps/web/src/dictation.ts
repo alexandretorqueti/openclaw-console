@@ -399,9 +399,10 @@ function wakeTokenKind(token: string): "long" | "short" | null {
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/[^a-z]/g, "");
   if (!s) return null;
-  if (/^conso[lnr][aeoiu]?$/.test(s) || /^con[scz][oei]?l[aeoiu]e?$/.test(s) || /^ko?nso?l[aeo]?$/.test(s)) return "long";
+  // Garbos reais do Whisper p/ "console": concel/consel/consolle/cosole/concole...
+  if (/^conso[lnr][aeoiu]?$/.test(s) || /^con[scz][oei]?ll?[aeiou]?e?$/.test(s) || /^c[ou]n[scz][oei]?ll?[aeiou]?e?$/.test(s) || /^c[o]s[oei]?ll?[aeiou]?e?$/.test(s) || /^conco?l[aeo]?e?$/.test(s) || /^ko?nso?l[aeo]?$/.test(s)) return "long";
   if (/^(cola|cula|colhe|concha|conca|quola)$/.test(s)) return "short";
   return null;
 }
 
-const WAKE_EMBEDDED_RE = /\b(?:ei+|a[ií]+|ê|eh+|oi|ol[aá]|opa|hey|hai|tchau)\s*[,.:!?]*\s*(?:console|conso[ln][aeo]?|con[sc]ol?[aeo]?|cola)\b/iu;
+const WAKE_EMBEDDED_RE = /\b(?:ei+|a[ií]+|ê|eh+|oi|ol[aá]|opa|hey|hai|tchau|ent[aã]o)\s*[,.:!?]*\s*(?:(?:o|a|os|as)\s*[,.:!?]*\s*)?(?:console|conso[ln][aeo]?|con[scz][oei]?ll?[aeo]?e?|c[oa]s[oei]?ll?[aeo]?e?|conco?l[aeo]?|cola)\b/iu;

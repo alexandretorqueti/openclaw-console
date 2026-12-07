@@ -785,6 +785,11 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
       setSttError("O microfone gravou, mas nenhuma fala foi detectada — verifique o volume/dispositivo de entrada do microfone.");
       return;
     }
+    // Comandos PUROS ("enviar"/"envio", "apaga tudo", "volta duas palavras")
+    // independem da janela "ei, console": com o microfone ligado, dizê-los
+    // sozinhos é sempre intencional. Sem isso, "enviar" dito depois de os 45s
+    // expirarem era descartado em silêncio (queixa de 2026-12-07: "errando mais").
+    if (parseVoiceCommand(applyDictationTextTransforms(trimmed).trim())) { processDictatedText(trimmed); return; }
     const kept = gate.filter(raw);
     if (kept === null) {
       // Mostra o que o Whisper ouviu: sem isso, um gatilho mal transcrito
