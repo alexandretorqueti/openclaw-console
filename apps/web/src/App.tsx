@@ -165,12 +165,13 @@ function downloadChat(agent: ApiAgent | undefined, session: ApiSession | undefin
 }
 function clientId() { return globalThis.crypto?.randomUUID?.() ?? `client-${Date.now()}-${Math.random().toString(36).slice(2)}`; }
 
-function BrandRail({ view, onNavigate, notifications, notificationsAnchor, onToggleNotifications, onCloseNotifications, onSelectNotification, onMarkAllRead, monitorMode, monitorError, onCycleMonitorMode }: {
+function BrandRail({ view, onNavigate, notifications, notificationsAnchor, onToggleNotifications, onCloseNotifications, onSelectNotification, onMarkAllRead, monitorMode, monitorError, onCycleMonitorMode, vigiaListening }: {
   view: ConsoleView; onNavigate: (view: ConsoleView) => void;
   notifications: ApiNotification[]; notificationsAnchor: HTMLElement | null;
   onToggleNotifications: (anchor: HTMLElement) => void; onCloseNotifications: () => void;
   onSelectNotification: (session: ApiSession) => void; onMarkAllRead: () => void;
   monitorMode: MonitorMode; monitorError: string | null; onCycleMonitorMode: () => void;
+  vigiaListening?: boolean;
 }) {
   return <Box className="brand-rail">
     <Box className="brand-mark">C</Box>
@@ -188,8 +189,8 @@ function BrandRail({ view, onNavigate, notifications, notificationsAnchor, onTog
       onSelect={onSelectNotification}
       onMarkAllRead={onMarkAllRead}
     />
-    <Tooltip placement="right" title={monitorError ? `Modo vigia falhou: ${monitorError}` : monitorMode === "screen" ? "Vigia de TELA ligado: sessão dedicada do agente configurável em segundo plano, voz sempre ativa — clique para trocar p/ WEBCAM" : monitorMode === "webcam" ? "Vigia de WEBCAM ligado: sessão dedicada do agente configurável em segundo plano, voz sempre ativa — clique para desligar" : "Modo vigia: acompanha a TELA ou a WEBCAM do servidor numa sessão dedicada em segundo plano e fala quando há algo útil — clique para ligar (tela → webcam → off)"}>
-      <IconButton className={`rail-button${monitorMode === "screen" ? " monitor-screen" : monitorMode === "webcam" ? " monitor-webcam" : ""}`} onClick={onCycleMonitorMode} aria-label="Modo vigia" aria-pressed={monitorMode !== "off"}>
+    <Tooltip placement="right" title={vigiaListening ? "🎙️ O vigia está OUVINDO você agora (entrevista de rosto desconhecido) — fale naturalmente; ele encerra sozinho" : monitorError ? `Modo vigia falhou: ${monitorError}` : monitorMode === "screen" ? "Vigia de TELA ligado: sessão dedicada do agente configurável em segundo plano, voz sempre ativa — clique para trocar p/ WEBCAM" : monitorMode === "webcam" ? "Vigia de WEBCAM ligado: sessão dedicada do agente configurável em segundo plano, voz sempre ativa — clique para desligar" : "Modo vigia: acompanha a TELA ou a WEBCAM do servidor numa sessão dedicada em segundo plano e fala quando há algo útil — clique para ligar (tela → webcam → off)"}>
+      <IconButton className={`rail-button${monitorMode === "screen" ? " monitor-screen" : monitorMode === "webcam" ? " monitor-webcam" : ""}${vigiaListening ? " monitor-listening" : ""}`} onClick={onCycleMonitorMode} aria-label="Modo vigia" aria-pressed={monitorMode !== "off"}>
         {monitorMode === "screen" ? <DesktopWindowsRounded /> : monitorMode === "webcam" ? <VideocamRounded /> : <VideocamOffOutlined />}
       </IconButton>
     </Tooltip>
@@ -1233,6 +1234,8 @@ function ConsoleApp() {
   // Chip visual: mostra o texto que o vigia falou (prova visual de que a fala
   // aconteceu — distingue "não falou" de "falou e você não ouviu").
   const [vigiaSpeech, setVigiaSpeech] = useState<string | null>(null);
+  // sinal visível de "está ouvindo" (entrevista facial com mic aberto) — 2026-12-07
+  const [vigiaListening, setVigiaListening] = useState(false);
   const vigiaClientIdRef = useRef("");
   if (!vigiaClientIdRef.current) {
     vigiaClientIdRef.current = typeof crypto !== "undefined" && "randomUUID" in crypto
@@ -1701,6 +1704,7 @@ function ConsoleApp() {
         onError: () => { micBroken = true; },
       }, { pauseGapMs: 1_200, maxSegmentMs: 20_000 });
       try { await engine.start(); } catch { micBroken = true; }
+      setVigiaListening(!micBroken);
       const say = async (text: string) => {
         const chip = text.slice(0, 120);
         setVigiaSpeech(chip);
@@ -1764,6 +1768,7 @@ function ConsoleApp() {
         lastHeardAt = Date.now();
       }
       try { engine.stop(); } catch { /* ignora */ }
+      setVigiaListening(false);
       memory.push(`[entrevista] encerrada (${ending}) — retomando prints`);
       vigiaLastSigRef.current = null; // força reavaliar a cena ao voltar
     };
@@ -2030,8 +2035,8 @@ function ConsoleApp() {
 
   const groupState = useAgentGroups(agents);
 
-  return <MessageSpeechContext.Provider value={speechValue}><Box className={`console-shell theme-${themeName} view-${view}${chatsVisible || chatsColumnVisible ? " chats-visible" : ""}`} style={{ gridTemplateColumns: gridColumns }}>{vigiaSpeech && <div className="vigia-speech-chip" role="status">{"🔊 "}{vigiaSpeech}</div>}
-      <BrandRail view={view} onNavigate={setView} monitorMode={monitorMode} monitorError={monitorError} onCycleMonitorMode={cycleMonitorMode} notifications={notifications} notificationsAnchor={notificationsAnchor}
+  return <MessageSpeechContext.Provider value={speechValue}><Box className={`console-shell theme-${themeName} view-${view}${chatsVisible || chatsColumnVisible ? " chats-visible" : ""}`} style={{ gridTemplateColumns: gridColumns }}>{vigiaSpeech && <div className="vigia-speech-chip" role="status">{"🔊 "}{vigiaSpeech}</div>}{vigiaListening && <div className="vigia-listening-chip" role="status">🎙️ Ouvindo — pode falar</div>}
+      <BrandRail view={view} onNavigate={setView} monitorMode={monitorMode} monitorError={monitorError} onCycleMonitorMode={cycleMonitorMode} vigiaListening={vigiaListening} notifications={notifications} notificationsAnchor={notificationsAnchor}
     onToggleNotifications={(anchor) => setNotificationsAnchor((current) => current === anchor ? null : anchor)}
     onCloseNotifications={() => setNotificationsAnchor(null)}
     onSelectNotification={openNotification}

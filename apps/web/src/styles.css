@@ -312,6 +312,11 @@ button, input, textarea { font: inherit; }
 .vigia-speech-chip { position: fixed; right: 18px; bottom: 18px; z-index: 1200; max-width: 380px; padding: 10px 14px; border-radius: 12px; background: rgba(24, 27, 38, .95); border: 1px solid rgba(255, 107, 107, .45); color: #ffd9d9; font-size: 13px; line-height: 1.45; box-shadow: 0 8px 24px rgba(0, 0, 0, .35); pointer-events: none; }
 @keyframes vigia-chip-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 .vigia-speech-chip { animation: vigia-chip-in .18s ease-out; }
+/* sinal de "está ouvindo" (entrevista facial, mic aberto) — 2026-12-07 */
+.vigia-listening-chip { position: fixed; right: 18px; bottom: 76px; z-index: 1201; max-width: 380px; padding: 9px 14px; border-radius: 12px; background: rgba(16, 26, 22, .96); border: 1px solid rgba(127, 209, 174, .6); color: #bdf3dd; font-size: 13px; font-weight: 600; line-height: 1.4; box-shadow: 0 8px 24px rgba(0, 0, 0, .35); pointer-events: none; animation: vigia-chip-in .18s ease-out, vigia-listen-pulse 1.4s ease-in-out infinite .2s; }
+@keyframes vigia-listen-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(127, 209, 174, .38), 0 8px 24px rgba(0, 0, 0, .35); } 50% { box-shadow: 0 0 0 7px rgba(127, 209, 174, 0), 0 8px 24px rgba(0, 0, 0, .35); } }
+.rail-button.monitor-listening { color: #7fd1ae !important; background: rgba(127, 209, 174, .16) !important; animation: monitor-pulse-green 1.4s ease-in-out infinite; }
+@keyframes monitor-pulse-green { 0%, 100% { box-shadow: 0 0 0 0 rgba(127, 209, 174, .45); } 50% { box-shadow: 0 0 0 7px rgba(127, 209, 174, 0); } }
 .rail-button.monitor-screen { color: #ffb46b !important; background: rgba(255, 180, 107, .14) !important; animation: monitor-pulse 1.6s ease-in-out infinite; }
 .rail-button.monitor-webcam { color: #ff6b6b !important; background: rgba(255, 107, 107, .14) !important; animation: monitor-pulse 1.6s ease-in-out infinite; }
 @keyframes monitor-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(255, 107, 107, .35); } 50% { box-shadow: 0 0 0 6px rgba(255, 107, 107, 0); } }
