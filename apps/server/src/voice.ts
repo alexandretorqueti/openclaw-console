@@ -194,3 +194,60 @@ export function createVoiceWarmer(options: {
     stop() { if (timer) clearIntervalFn(timer); timer = undefined; expiresAt = 0; },
   };
 }
+
+// ─── Chunking de fala (BFF /api/tts) ─────────────────────────────────────────
+// Limite conservador aceito pelos backends de TTS (Chatterbox/Phonon).
+export const TTS_CHUNK_GAP_MS = 80; // respiro entre chunks para a junção não soar "amassada"
+
+const MIN_FRAGMENT = 25;
+
+export function splitForSpeech(text: string, maxInput: number): string[] {
+  if (text.length <= maxInput) return [text];
+  const chunks: string[] = [];
+  let remaining = text;
+  while (remaining.length > maxInput) {
+    const slice = remaining.slice(0, maxInput);
+    const breakAt = Math.max(slice.lastIndexOf(". "), slice.lastIndexOf("! "), slice.lastIndexOf("? "), slice.lastIndexOf("\n"), slice.lastIndexOf(", "));
+    // Sem pontuação no segundo half: nunca cortar no meio de uma palavra — o
+    // TTS pronuncia o par de sílabas partidas com prosódia de fim de frase
+    // (artefato tipo "créd…encial"). Cai para o último espaço de palavra; só
+    // em último caso (texto sem espaços) o corte é bruto.
+    const spaceAt = slice.lastIndexOf(" ");
+    const cut = breakAt > maxInput / 2 ? breakAt + 1 : spaceAt > maxInput / 2 ? spaceAt + 1 : maxInput;
+    chunks.push(remaining.slice(0, cut).trim());
+    remaining = remaining.slice(cut).trim();
+  }
+  if (remaining) chunks.push(remaining);
+  // Fragmentos curtos demais (<25 chars) soam como frase isolada (entonação de
+  // ponto no meio do fluxo): emendar ao chunk seguinte; se estourar o limite do
+  // backend, soltar na ordem e seguir. Pendente do fim → emendar no anterior.
+  const merged: string[] = [];
+  let pending = "";
+  for (const chunk of chunks) {
+    if (pending) {
+      const combined = `${pending} ${chunk}`.trim();
+      if (combined.length > maxInput) { merged.push(pending); pending = chunk; }
+      else if (combined.length < 25) pending = combined;
+      else { merged.push(combined); pending = ""; }
+    } else if (chunk.length < 25) pending = chunk;
+    else merged.push(chunk);
+  }
+  if (pending) {
+    const prev = merged[merged.length - 1];
+    if (prev === undefined) merged.push(pending);
+    else if (prev.length + pending.length + 1 <= maxInput) merged[merged.length - 1] = `${prev} ${pending}`.trim();
+    else {
+      // Não coube: em vez de falar a cauda sozinha (vira "frase" de 6 chars com
+      // entonação de ponto), rebalanceia a costura — corta o combined num espaço
+      // que deixe os dois lados com tamanho de fala real.
+      const combined = `${prev} ${pending}`;
+      const target = Math.min(combined.length - MIN_FRAGMENT, maxInput);
+      const back = combined.lastIndexOf(" ", target);
+      const cut = back > MIN_FRAGMENT ? back : target;
+      merged[merged.length - 1] = combined.slice(0, cut).trim();
+      const tail = combined.slice(cut).trim();
+      if (tail) merged.push(tail);
+    }
+  }
+  return merged.filter(Boolean);
+}

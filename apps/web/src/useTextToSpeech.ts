@@ -86,27 +86,41 @@ export async function prepareSpeechText(text: string, kind: "auto" | "message"):
   return cleanForFullSpeech(text);
 }
 
-// Corta um sentença completa do buffer do stream. Só corta em fronteira segura:
-// ponto/!/? seguido de espaço + maiúscula, ou quebra de parágrafo (limpeza dos
-// markdown faz o resto no cleanForFullSpeech de cada sentença).
+// Corta uma sentença completa do buffer do stream. Só corta em fronteira segura:
+// ponto/!/? seguido de espaço + maiúscula, ou quebra de parágrafo CUJA linha
+// anterior fecha frase (termina em . ! ? … aspas de fechamento). Parágrafo que
+// termina em dois-pontos/vírgula/sem pontuação (ex.: "- Validar credencial:" +
+// bloco de código) NÃO é fronteira: virar chunk isolado faz o TTS dar prosódia
+// de fim-de-frase a uma palavra no meio do fluxo (artefato "créd…encial", diagnosed
+// pelo técnico-universal em 2026-12-07 — o chunk de 11 chars sintetizado sozinho).
+// Nesses casos o texto continua acumulado até a próxima fronteira real, o teto de
+// buffer ou o flushStream (fim da resposta).
+const TERMINAL_PUNCT = /[.!?"”…]\s*$/;
+function firstTerminalParagraphCut(buffer: string): number | null {
+  for (const match of buffer.matchAll(/\n{2,}/g)) {
+    const head = buffer.slice(0, match.index ?? 0).trimEnd();
+    if (head && TERMINAL_PUNCT.test(head)) return (match.index ?? 0) + match[0].length;
+    // Parágrafo aberto (rótulo/code block): ignora esta quebra e procura a seguinte.
+  }
+  return null;
+}
+
 function popSentence(buffer: string, minLen: number): string | null {
-  const para = buffer.match(/\n{2,}/);
+  const para = firstTerminalParagraphCut(buffer);
   const sent = buffer.match(/[.!?](?:\s|$)/);
-  let cut: number | null = null;
-  let isParagraph = false;
-  if (para && sent) {
-    const paraCut = (para.index ?? 0) + para[0].length;
-    const sentCut = (sent.index ?? 0) + 1;
-    if (sentCut <= minLen) { cut = sentCut; } else { cut = paraCut; isParagraph = true; }
-  } else if (para) { cut = (para.index ?? 0) + para[0].length; isParagraph = true; }
-  else if (sent) { cut = (sent.index ?? 0) + 1; }
+  const sentCut = sent ? (sent.index ?? 0) + 1 : null;
+  // Candidatos: sentença (respeita o mínimo de chars) e parágrafo terminal
+  // (sempre elegível — a frase fechou e o parágrafo acabou). O mais à frente
+  // no buffer vence; sentença curta com parágrafo terminal logo atrás usa o
+  // parágrafo (ex.: "Oi!\n\n..." fala "Oi!" sem travar o buffer).
+  const sentEligible = sentCut !== null && buffer.slice(0, sentCut).trim().length >= minLen;
+  const useSent = sentEligible && (para === null || sentCut! <= para);
+  const cut = useSent ? sentCut : para;
   if (cut !== null) {
     const head = buffer.slice(0, cut).trim();
-    // Parágrafo fechado → fala mesmo curto; sentença → respeita o mínimo.
-    if (head.length >= minLen || isParagraph) return head;
-    // Sentença curta: espera o próximo fronteira (ou o teto abaixo).
+    if (head) return head;
   }
-  // Sem fronteira ainda: aguarda o próximo ponto/parágrafo (decisão do
+  // Sem fronteira ainda: aguarda o próximo ponto/parágrafo-terminal (decisão do
   // Alexandre, 2026-12-04: nunca falar em bruto no meio da frase). O resto sem
   // fronteira é falado apenas no flushStream (fim da resposta).
   return null;

@@ -34,7 +34,7 @@ import {
 import { loadOrCreateDeviceIdentity } from "./device-identity.js";
 import { ensureProjectsLink } from "./workspace-project-link.js";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { completionsUrl, createVoiceQueue, createVoiceWarmer, isPhononModel, pickSummaryModel, sanitizeSpeechText, summaryCandidates, type LocalModelInfo } from "./voice.js";
+import { completionsUrl, createVoiceQueue, splitForSpeech, TTS_CHUNK_GAP_MS, createVoiceWarmer, isPhononModel, pickSummaryModel, sanitizeSpeechText, summaryCandidates, type LocalModelInfo } from "./voice.js";
 import { createLocalModelManager } from "./local-model.js";
 import { captureScreenshot, captureWebcam } from "./screenshot.js";
 import { createSttTranscriber } from "./stt.js";
@@ -611,20 +611,6 @@ const TtsRequestSchema = z.object({
   // velocidade da leitura é aplicada no player (playbackRate) — engine-agnóstica.
 }).strict();
 
-function splitForSpeech(text: string): string[] {
-  if (text.length <= TTS_MAX_INPUT) return [text];
-  const chunks: string[] = [];
-  let remaining = text;
-  while (remaining.length > TTS_MAX_INPUT) {
-    const slice = remaining.slice(0, TTS_MAX_INPUT);
-    const breakAt = Math.max(slice.lastIndexOf(". "), slice.lastIndexOf("! "), slice.lastIndexOf("? "), slice.lastIndexOf("\n"), slice.lastIndexOf(", "));
-    const cut = breakAt > TTS_MAX_INPUT / 2 ? breakAt + 1 : TTS_MAX_INPUT;
-    chunks.push(remaining.slice(0, cut).trim());
-    remaining = remaining.slice(cut).trim();
-  }
-  if (remaining) chunks.push(remaining);
-  return chunks.filter(Boolean);
-}
 
 function extractWavPcm(buf: Buffer): Buffer {
   const dataAt = buf.indexOf("data");
@@ -732,7 +718,7 @@ app.post("/api/tts", async (request, reply) => {
     return reply.send(buildWav(Buffer.alloc(TTS_SAMPLE_RATE / 5 * 2, 0)));
   }
   return ttsQueue.enqueue(async () => {
-  const chunks = splitForSpeech(speakable);
+  const chunks = splitForSpeech(speakable, TTS_MAX_INPUT);
   const pcmParts: Buffer[] = [];
   for (const chunk of chunks) {
     let upstream: Response;
@@ -763,6 +749,9 @@ app.post("/api/tts", async (request, reply) => {
       app.log.error({ status: upstream.status, detail, model: body.model, voice: body.voice }, "TTS upstream failed");
       return reply.code(502).send({ error: { code: "UPSTREAM_ERROR", message: `TTS upstream error ${upstream.status}` } });
     }
+    // Respiro de 80ms entre chunks sintetizados: sem ele a junção soa como
+    // palavra amassada na costura (fim de um chunk + início do outro colados).
+    if (pcmParts.length) pcmParts.push(Buffer.alloc(Math.round((TTS_SAMPLE_RATE * TTS_CHUNK_GAP_MS) / 1000) * 2, 0));
     pcmParts.push(extractWavPcm(Buffer.from(await upstream.arrayBuffer())));
   }
   const audio = buildWav(Buffer.concat(pcmParts));

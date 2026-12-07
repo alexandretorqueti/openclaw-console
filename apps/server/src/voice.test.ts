@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { completionsUrl, createVoiceQueue, createVoiceWarmer, isPhononModel, pickSummaryModel, rewriteDockerHost, sanitizeSpeechText, summaryCandidates } from "./voice.js";
+import { completionsUrl, createVoiceQueue, createVoiceWarmer, isPhononModel, pickSummaryModel, rewriteDockerHost, sanitizeSpeechText, splitForSpeech, summaryCandidates, TTS_CHUNK_GAP_MS } from "./voice.js";
+
+const MAX = 4000;
 
 test("sanitizeSpeechText remove token de silencio em variantes sem derrubar texto util", () => {
   assert.equal(sanitizeSpeechText("NO_REPLY"), "");
@@ -148,4 +150,35 @@ test("voice warmer keeps going when warm fails", async () => {
   ticks?.();
   assert.equal(fails, 2);
   warmer.stop();
+});
+
+test("splitForSpeech: <= max vira chunk único", () => {
+  assert.deepEqual(splitForSpeech("Frase curta.", MAX), ["Frase curta."]);
+});
+
+test("splitForSpeech: texto longo sem pontuação nunca corta palavra ao meio", () => {
+  const text = "credencial ".repeat(700); // ~9800 chars, sem . ! ? \n
+  const chunks = splitForSpeech(text, MAX);
+  assert.ok(chunks.length >= 2);
+  for (const chunk of chunks) {
+    assert.ok(chunk.length <= MAX, `chunk estourou limite: ${chunk.length}`);
+    // cada chunk termina em palavra completa (texto acaba em " ")
+    assert.ok(chunk.endsWith("credencial"), `corte no meio de palavra: ...${chunk.slice(-12)}`);
+  }
+  assert.equal(chunks.join(" ").trim(), text.trim());
+});
+
+test("splitForSpeech: fragmento curto no fim é emendado ao chunk anterior", () => {
+  const text = "a".repeat(3999) + ". " + "cauda."; // resto final < 25 chars
+  const chunks = splitForSpeech(text, MAX);
+  for (const chunk of chunks) assert.ok(chunk.length >= 25, `fragmento curto solto: "${chunk}"`);
+});
+
+test("splitForSpeech: fusão respeita o limite do backend", () => {
+  const text = "x".repeat(3000) + ". " + "y".repeat(30) + ". " + "z.".repeat(30);
+  for (const chunk of splitForSpeech(text, MAX)) assert.ok(chunk.length <= MAX);
+});
+
+test("respiro entre chunks tem 80ms", () => {
+  assert.equal(TTS_CHUNK_GAP_MS, 80);
 });
