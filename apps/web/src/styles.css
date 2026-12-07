@@ -343,10 +343,17 @@ button, input, textarea { font: inherit; }
 .providers-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap: 14px; }
 .provider-card { padding: 14px 16px; border: 1px solid rgba(130, 141, 177, .16); border-radius: 15px; background: rgba(22, 28, 46, .64); }
 .provider-models { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
-.provider-runs { display: flex; flex-direction: column; gap: 4px; margin: 8px 0 2px; padding: 8px 9px; border-radius: 10px; background: rgba(10, 24, 38, .5); border: 1px solid rgba(127, 209, 174, .16); }
-.provider-run-row { display: flex; align-items: center; gap: 8px; padding: 3px 4px; border-radius: 8px; min-width: 0; }
-.provider-run-row:hover { background: rgba(130, 141, 177, .08); }
-.provider-run-active { background: rgba(127, 209, 174, .06); }
+.provider-runs { display: flex; flex-direction: column; gap: 6px; margin: 8px 0 2px; padding: 9px 10px 10px; border-radius: 12px; background: linear-gradient(180deg, rgba(10, 24, 38, .62), rgba(10, 24, 38, .38)); border: 1px solid rgba(127, 209, 174, .18); }
+/* Linhas de chamada: cartões com borda de destaque à esquerda (cinza-azulada
+   quando encerrada, verde com brilho quando em aberto) — leitura instantânea
+   de atividade sem depender do ícone (Alexandre, 2026-12-07). */
+.provider-run-row { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 9px; min-width: 0; background: rgba(17, 30, 49, .55); border: 1px solid rgba(130, 141, 177, .13); border-left: 3px solid rgba(130, 141, 177, .42); transition: background .15s ease, border-color .15s ease, transform .15s ease; }
+.provider-run-row:hover { background: rgba(26, 42, 66, .8); border-color: rgba(151, 184, 225, .28); border-left-color: rgba(151, 184, 225, .6); transform: translateX(2px); }
+.provider-run-active { background: linear-gradient(90deg, rgba(127, 209, 174, .17), rgba(17, 30, 49, .6) 70%); border-color: rgba(127, 209, 174, .42); border-left-color: #7fd1ae; box-shadow: 0 2px 12px rgba(127, 209, 174, .1); }
+/* Totalizador de chamadas em aberto (topo da tela de Providers). */
+.providers-runs-summary { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 14px; padding: 10px 14px; border-radius: 12px; background: rgba(10, 24, 38, .55); border: 1px solid rgba(127, 209, 174, .22); }
+.providers-runs-summary .summary-count { font-size: 22px; font-weight: 800; line-height: 1; letter-spacing: -0.5px; }
+.providers-runs-summary .summary-label { font-weight: 700; }
 .provider-model { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 9px 10px; border-radius: 10px; background: rgba(12, 17, 32, .55); border: 1px solid rgba(130, 141, 177, .1); }
 .provider-launch summary { cursor: pointer; }
 .provider-launch code { display: block; margin-top: 6px; padding: 8px; border-radius: 8px; background: rgba(0, 0, 0, .35); font-size: 11px; white-space: pre-wrap; word-break: break-all; }

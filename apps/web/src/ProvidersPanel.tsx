@@ -174,6 +174,20 @@ export function ProvidersPanel({ onError, onOpenSession }: { onError: (message: 
     }
   }, [load, onError]);
 
+  // Totalizador do topo (Alexandre, 2026-12-07): chamadas em aberto = runs com
+  // state "running" somados de todos os providers da varredura atual.
+  const allRuns = (data?.providers ?? []).flatMap((provider) => provider.runs ?? []);
+  const openRuns = allRuns.filter((run) => run.state === "running");
+  const openAgents = new Set(openRuns.map((run) => runLabels(run.sessionKey).agent ?? "—"));
+  const summaryChip = (label: string, value: string, tip?: string) => (
+    <Tooltip title={tip ?? ""} placement="top">
+      <Box sx={{ px: 1.2, py: 0.6, borderRadius: 9, bgcolor: "rgba(130,141,177,.1)", minWidth: 84 }}>
+        <Typography variant="caption" sx={{ display: "block", opacity: 0.7 }}>{label}</Typography>
+        <Typography variant="body2" sx={{ fontWeight: 750 }}>{value}</Typography>
+      </Box>
+    </Tooltip>
+  );
+
   return <Box className="providers-panel">
     <Box className="management-header">
       <Box>
@@ -186,6 +200,21 @@ export function ProvidersPanel({ onError, onOpenSession }: { onError: (message: 
         <Button variant="outlined" startIcon={loading ? <CircularProgress size={16} /> : <RefreshRounded />} onClick={() => { setLoading(true); void load(); }} disabled={loading}>Atualizar</Button>
       </Stack>
     </Box>
+    {data && <Box className="providers-runs-summary">
+      <BoltRounded fontSize="small" className={openRuns.length > 0 ? "pulse-chip" : undefined} sx={{ color: openRuns.length > 0 ? "success.main" : "text.secondary", fontSize: 22 }} />
+      <Box sx={{ minWidth: 0 }}>
+        <Box sx={{ display: "flex", alignItems: "baseline", gap: 0.9 }}>
+          <Typography className="summary-count" sx={{ color: openRuns.length > 0 ? "success.main" : "text.secondary" }}>{openRuns.length}</Typography>
+          <Typography className="summary-label">chamada{openRuns.length === 1 ? "" : "s"} em aberto</Typography>
+        </Box>
+        {openRuns.length > 0 && <Typography variant="caption" color="text.secondary">{[...openAgents].join(", ")} — atualiza a cada varredura</Typography>}
+      </Box>
+      <Box sx={{ flex: 1 }} />
+      <Stack direction="row" spacing={0.8} useFlexGap flexWrap="wrap">
+        {summaryChip("registradas", String(allRuns.length), "chamadas de modelo observadas nesta janela em todos os providers")}
+        {summaryChip("providers ativos", String((data.providers ?? []).filter((provider) => (provider.runs ?? []).some((run) => run.state === "running")).length), "providers com pelo menos uma chamada gerando agora")}
+      </Stack>
+    </Box>}
     {loading && !data && <LinearProgress sx={{ mb: 2 }} />}
     {data && data.providers.length === 0 && <Alert severity="info" sx={{ mb: 2 }}>Nenhum provider encontrado na config do Gateway (models.providers).</Alert>}
     {data && !data.docker.available && <Alert severity="warning" sx={{ mb: 2 }} icon={false}>Controle de containers indisponível ({data.docker.error ?? "socket não montado"}). A tela segue em modo consulta; para habilitar start/stop, recrie o container com a montagem do Docker socket (compose.yaml).</Alert>}
@@ -252,7 +281,7 @@ function ProviderCard({ provider, busy, dockerAvailable, collapsed, onToggleColl
       {activity!.kvPct != null && activity!.kvPct > 0 && <Tooltip title="KV-cache usada (vLLM /metrics)"><Chip size="small" variant="outlined" color={activity!.kvPct > 85 ? "warning" : "default"} label={`KV ${Math.round(activity!.kvPct)}%`} /></Tooltip>}
     </Stack>}
     {provider.runs && provider.runs.length > 0 && <Box className="provider-runs">
-      <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 750, letterSpacing: 0.4 }}>CHAMADAS</Typography>
+      <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 750, letterSpacing: 0.4 }}>CHAMADAS <Box component="span" sx={{ color: (provider.runs ?? []).some((run) => run.state === "running") ? "success.main" : "text.secondary", fontWeight: 800 }}>{(provider.runs ?? []).filter((run) => run.state === "running").length}/{provider.runs.length} em aberto</Box></Typography>
       {provider.runs.map((run) => <RunRow key={run.sessionKey} run={run} onOpenSession={onOpenSession} onOpenLog={(key) => onOpenLogs(provider, key)} />)}
     </Box>}
     <Box className="provider-models">
