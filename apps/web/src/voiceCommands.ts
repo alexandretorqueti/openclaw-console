@@ -15,7 +15,7 @@ export function normalizeText(value: string): string {
 // normalizado: sem acentos/pontuação). "enviando" NÃO dispara (é conteúdo de
 // ditado) — e como o teste é ancorado na fala inteira, frases como "sobre o
 // envio do relatório" também não viram comando.
-const SEND_RE = /^(?:(?:pode|ja|agora|entao|so)\s+)*(?:envi(?:ar|ao|am|on|a|o|e|ado|ada)?|evi(?:ar|a|ao|am|o|e)?|reme(?:ta|te(?:r|i)?|ti|tido|tida)|mand(?:ar|ao|am|a|o|e|ado|ada))(?:\s+(?:agora|ja|tudo|a\s+mensagem|o\s+texto|por\s+favor))*$/;
+const SEND_RE = /^(?:(?:pode|ja|agora|entao|so|me|te|se|mim)\s+)*(?:envi(?:ar|ao|am|on|a|o|e|ado|ada)?|evi(?:ar|a|ao|am|o|e)?|reme(?:ta|te(?:r|i)?|ti|tido|tida)|mand(?:ar|ao|am|a|o|e|ado|ada))(?:\s+(?:agora|ja|tudo|a\s+mensagem|o\s+texto|por\s+favor))*$/;
 // Correção de ditado por voz: "apaga tudo" limpa a caixa; "volta/apaga N
 // palavras" (ou "a última palavra") desfaz palavras do fim do texto atual.
 const CLEAR_RE = /^(?:apaga(?:r|ue)?|limpa(?:r|ue)?|zera(?:r)?|deleta(?:r|e)?|remove|tira(?:r)?)\s+(?:tudo|todo|a\s+caixa(?:\s+de\s+texto)?|o\s+campo(?:\s+de\s+texto)?|a\s+mensagem|o\s+texto(?:\s+todo)?)$/;
