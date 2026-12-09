@@ -168,6 +168,8 @@ export function useTextToSpeech() {
   const lastFullRef = useRef("");
   const lastBlobRef = useRef<Blob | null>(null);
   const lastSummaryRef = useRef("");
+  // Final duplicado do Gateway → flushes próximos; o debounce mescla em uma fala só.
+  const flushTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     setSupported(typeof window !== "undefined" && typeof Audio !== "undefined");
@@ -190,6 +192,7 @@ export function useTextToSpeech() {
 
   const stop = useCallback(() => {
     requestIdRef.current += 1; // invalida falas e resumos em andamento
+    if (flushTimerRef.current !== null) { window.clearTimeout(flushTimerRef.current); flushTimerRef.current = null; }
     streamPendingRef.current = "";
     streamInFenceRef.current = false;
     fillerArmedRef.current = false;
@@ -219,6 +222,14 @@ export function useTextToSpeech() {
   // falas com requestId de cancelamento).
   const playBlob = useCallback(async (requestId: number, blob: Blob): Promise<void> => {
     if (requestId !== requestIdRef.current) return;
+    // Invariante "uma voz ativa" (bug 2026-12-09: duas falas ao mesmo tempo):
+    // nenhuma fala nova começa com áudio anterior/filler tocando por cima.
+    if (audioRef.current) audioRef.current.pause();
+    if (objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    }
+    if (fillerAudioRef.current) { fillerAudioRef.current.pause(); fillerAudioRef.current = null; }
     const url = URL.createObjectURL(blob);
     objectUrlRef.current = url;
     const audio = new Audio(url);
@@ -303,39 +314,51 @@ export function useTextToSpeech() {
   // Fim da resposta (evento final): pede o resumo por IA e fala. Com o stream
   // ainda escrevendo a tela fica muda — é o trade-off aceito pelo Alexandre em
   // troca de ouvir só o que importa, na ordem certa, sem ler código.
+  // O Gateway pode emitir mais de um "final" por run (broadcast pós-persistência
+  // / mensagem assistant seguinte — queixa de 2026-12-09: "lê duas vezes"); o
+  // debounce de 700ms mescla flushes próximos em UMA fala só com todo o texto
+  // acumulado, e o stop() garante que nunca coexistam duas vozes.
   const flushStream = useCallback(() => {
     if (!enabledRef.current) return;
     disarmFiller();
-    const text = streamPendingRef.current.trim();
-    streamPendingRef.current = "";
-    if (!text) { setSpeaking(false); return; }
-    const requestId = requestIdRef.current;
-    lastFullRef.current = text; // comando de voz "repita" depois usa isso
-    setSpeaking(true);
-    void (async () => {
-      try {
-        const summary = await prepareSpeechText(text.slice(0, SPEECH_SUMMARY_MAX), "message");
-        if (requestId !== requestIdRef.current || !summary) {
+    if (flushTimerRef.current !== null) window.clearTimeout(flushTimerRef.current);
+    flushTimerRef.current = window.setTimeout(() => {
+      flushTimerRef.current = null;
+      const text = streamPendingRef.current.trim();
+      streamPendingRef.current = "";
+      // Nada a falar (final da sessão vigia, resposta silenciosa): não toca no
+      // áudio nem no estado — a fala em andamento (loop do vigia) continua.
+      if (!text) return;
+      stop(); // derruba cadeia anterior atrasada e qualquer áudio tocando
+      const requestId = requestIdRef.current;
+      lastFullRef.current = text; // comando de voz "repita" depois usa isso
+      setSpeaking(true);
+      void (async () => {
+        try {
+          const summary = await prepareSpeechText(text.slice(0, SPEECH_SUMMARY_MAX), "message");
+          if (requestId !== requestIdRef.current || !summary) {
+            if (requestId === requestIdRef.current) stop();
+            return;
+          }
+          lastSummaryRef.current = summary; // "repita"/pedido comparam com o que foi lido
+          const blob = await api.speechAudio(summary, ttsSpeechOpts());
+          lastBlobRef.current = blob;
+          await playBlob(requestId, blob);
+        } catch (err) {
+          console.error(err);
           if (requestId === requestIdRef.current) stop();
-          return;
         }
-        lastSummaryRef.current = summary; // "repita"/pedido comparam com o que foi lido
-        const blob = await api.speechAudio(summary, ttsSpeechOpts());
-        lastBlobRef.current = blob;
-        await playBlob(requestId, blob);
-      } catch (err) {
-        console.error(err);
-        if (requestId === requestIdRef.current) stop();
-      }
-    })();
+      })();
+    }, 700);
   }, [disarmFiller, playBlob, stop]);
 
-  // Nova mensagem do usuário / troca de sessão: descarta resto de fala antigo.
+  // Nova mensagem do usuário / troca de sessão: cancela a voz da resposta
+  // anterior (nada de resumo atrasado por cima da nova conversa) e o flush
+  // agendado; o próximo stream começa do zero.
   const resetStream = useCallback(() => {
-    streamPendingRef.current = "";
-    streamInFenceRef.current = false;
-    disarmFiller();
-  }, [disarmFiller]);
+    if (flushTimerRef.current !== null) { window.clearTimeout(flushTimerRef.current); flushTimerRef.current = null; }
+    stop();
+  }, [stop]);
 
   // Fala one-shot de texto completo (vigia/Jarbas/notificações): filtro clássico,
   // sem resumo por IA — alertas devem ser falados por inteiro.
