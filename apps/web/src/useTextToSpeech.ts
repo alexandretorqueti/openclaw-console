@@ -170,6 +170,10 @@ export function useTextToSpeech() {
   const lastSummaryRef = useRef("");
   // Final duplicado do Gateway → flushes próximos; o debounce mescla em uma fala só.
   const flushTimerRef = useRef<number | null>(null);
+  // Trava de voz global (entre abas do mesmo navegador): só uma aba fala por vez.
+  const releaseVoiceLockRef = useRef<(() => void) | null>(null);
+  // Texto do último flush efetivo: final duplicado com MESMO texto não relê.
+  const lastFlushTextRef = useRef("");
 
   useEffect(() => {
     setSupported(typeof window !== "undefined" && typeof Audio !== "undefined");
@@ -193,6 +197,7 @@ export function useTextToSpeech() {
   const stop = useCallback(() => {
     requestIdRef.current += 1; // invalida falas e resumos em andamento
     if (flushTimerRef.current !== null) { window.clearTimeout(flushTimerRef.current); flushTimerRef.current = null; }
+    if (releaseVoiceLockRef.current) { releaseVoiceLockRef.current(); releaseVoiceLockRef.current = null; }
     streamPendingRef.current = "";
     streamInFenceRef.current = false;
     fillerArmedRef.current = false;
@@ -230,6 +235,25 @@ export function useTextToSpeech() {
       objectUrlRef.current = null;
     }
     if (fillerAudioRef.current) { fillerAudioRef.current.pause(); fillerAudioRef.current = null; }
+    // Trava de voz entre abas (Web Locks): com duas abas do console abertas, cada
+    // uma recebia o "final" pelo seu próprio SSE e falava — duas vozes simultâneas
+    // (queixa 2026-12-09: "lendo 2x, 3x"). A aba que estiver falando segura a trava;
+    // as outras simplesmente não falam. Sem suporte no navegador: segue normal.
+    if (typeof navigator !== "undefined" && navigator.locks) {
+      const gate = new Promise<boolean>((resolve) => {
+        void navigator.locks.request("openclaw-console-voice", { ifAvailable: true }, (lock) => {
+          if (!lock) { resolve(false); return undefined; }
+          resolve(true);
+          return new Promise<void>((res) => { releaseVoiceLockRef.current = () => { releaseVoiceLockRef.current = null; res(); }; });
+        });
+      });
+      if (!(await gate)) {
+        // Outra aba já está falando isto: não duplica, e não deixa o estado preso.
+        if (requestId === requestIdRef.current) stop();
+        return;
+      }
+      if (requestId !== requestIdRef.current) { releaseVoiceLockRef.current?.(); return; }
+    }
     const url = URL.createObjectURL(blob);
     objectUrlRef.current = url;
     const audio = new Audio(url);
@@ -241,6 +265,9 @@ export function useTextToSpeech() {
       console.error("Erro ao reproduzir áudio do TTS local (Phonon/Chatterbox)");
       finish();
     };
+    // Teto de liberação da trava (aba em sleep pode não disparar onended):
+    // nunca segura a voz do navegador por mais de 3 min.
+    window.setTimeout(() => { if (audioRef.current === audio) releaseVoiceLockRef.current?.(); }, 180_000);
     await audio.play();
   }, [stop]);
 
@@ -329,6 +356,10 @@ export function useTextToSpeech() {
       // Nada a falar (final da sessão vigia, resposta silenciosa): não toca no
       // áudio nem no estado — a fala em andamento (loop do vigia) continua.
       if (!text) return;
+      // Final duplicado do Gateway com o MESMO texto (broadcast pós-persistência):
+      // reler a mesma resposta do zero é o bug "lê 2x, 3x" — ignora.
+      if (text === lastFlushTextRef.current) return;
+      lastFlushTextRef.current = text;
       stop(); // derruba cadeia anterior atrasada e qualquer áudio tocando
       const requestId = requestIdRef.current;
       lastFullRef.current = text; // comando de voz "repita" depois usa isso
