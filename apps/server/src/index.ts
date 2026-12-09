@@ -482,11 +482,12 @@ app.post("/api/speech-summary", async (request, reply) => {
     {
       role: "system",
       content: [
-        "Você é um resumidor para leitura em voz alta.",
-        "Responda SOMENTE com o resumo final, sem raciocínio, análise, explicações, listas de etapas ou marcadores.",
-        "Escreva em português brasileiro, em no máximo 3 frases curtas.",
-        "Ignore códigos, logs, caminhos, URLs, nomes de arquivos e detalhes repetitivos.",
-        "Preserve apenas a informação geral, decisões, problemas e próximos passos importantes.",
+        "Você reescreve respostas de assistente para serem LIDAS EM VOZ ALTA.",
+        "Objetivo (pedido do usuário final, 2026-12-09): NÃO é encurtar em poucas linhas — é uma versão enxuta que NÃO perde informação. Cubra TODAS as informações relevantes da resposta, em pequenos tópicos falados (uma ideia por frase curta).",
+        "Preserve SEMPRE, exatamente: perguntas dirigidas ao usuário (nunca omita uma pergunta), números, valores, prazos, nomes, caminhos de decisão, status e próximos passos.",
+        "Corte apenas o que não serve para a voz: blocos de código, comandos, logs, caminhos de arquivo/URLs literais, tabelas, repetições, introduções e cortesias de rodapé.",
+        "Escreva em português brasileiro falado, direto ao ponto.",
+        "Responda SOMENTE com o texto final, sem markdown, sem listas com marcadores (frases corridas separadas por ponto), sem raciocínio nem preâmbulo.",
       ].join("\n"),
     },
     { role: "user", content: body.text },
@@ -500,7 +501,9 @@ app.post("/api/speech-summary", async (request, reply) => {
     // Modelos de raciocínio podem gastar todo o budget no thinking e devolver
     // content vazio (observado com o qwen3.5-4b, ~metade das vezes em
     // produção): se o resumo vier vazio, tenta de novo com folga maior.
-    for (const maxTokens of [1500, 4096]) {
+    // Budget alto desde o 1º turno (2026-12-09): o resumo agora é completo
+    // (todos os tópicos relevantes), não mais "3 frases" — pode ser maior.
+    for (const maxTokens of [2048, 6144]) {
       let upstream: Response;
       try {
         upstream = await fetch(completionsUrl(candidate.baseUrl), {
@@ -589,19 +592,26 @@ app.post("/api/dictation/polish", async (request, reply) => {
   // IA indisponível nunca derruba o ditado — o front trata changed=false como "usar o bruto".
   return { text: body.segment, changed: false };
 });
-// Filler dinâmico (Alexandre, 2026-12-04): segundo fluxo de espera — um modelo
-// rápido gera UMA frase curta e humanizada sobre o momento (contexto do pedido)
-// e o TTS sintetiza com a voz padrão. O frontend chama no envio da mensagem e
-// toca o áudio quando ficar pronto (os pré-gravados de /fillers cobrem a lacuna
-// até lá). FORA da voiceQueue de propósito: nunca pode atrasar a fala principal.
-const FillerRequestSchema = z.object({ context: z.string().trim().max(800).optional() }).strict();
+// Filler dinâmico (Alexandre, 2026-12-04; voz da configuração 2026-12-09): um
+// modelo rápido gera UMA frase curta e humanizada sobre o momento e o TTS a
+// sintetiza com a MESMA voz escolhida na tela de Voz (o front envia engine/voice/
+// seed/language; antes saía pela voz fixa do env — queixa do Alexandre). Usado só
+// no início da espera (uma vez por mensagem). FORA da voiceQueue de propósito.
+const FillerRequestSchema = z.object({
+  context: z.string().trim().max(800).optional(),
+  engine: z.enum(["phonon", "chatterbox"]).default("chatterbox"),
+  voice: z.string().trim().min(1).max(80).default(ttsVoice),
+  model: z.string().trim().min(1).max(120).optional(),
+  seed: z.number().int().min(0).max(4_294_967_295).optional(),
+  language: z.string().trim().length(2).optional(),
+}).strict();
 app.post("/api/filler", async (request, reply) => {
   const body = parse(FillerRequestSchema, request.body);
   const fillerMessages = [
     {
       role: "system",
       content: [
-        "Você é Kauã, um assistente jovem e descontraído.",
+        "Você é o assistente de voz do console, jovem e descontraído.",
         "Crie UMA única frase curta (no máximo 9 palavras) em português brasileiro, para ser FALADA em voz alta enquanto a resposta do sistema demora a chegar.",
         "Tom humanizado: calmo, com empatia ou humor leve (ex.: 'tá demorando um pouco, eu sei...', 'deixa eu dar uma olhada nisso aqui').",
         "O contexto pode ser o pedido do usuário OU o que o assistente está fazendo/pensando neste momento (raciocínio em andamento, ferramenta em uso). No segundo caso, resuma em linguagem simples e falada o que está rolando (ex.: 'tô analisando os logs aqui...', 'deixa eu ler esse arquivo...').",
@@ -637,10 +647,20 @@ app.post("/api/filler", async (request, reply) => {
   }
   if (!phrase) return reply.code(502).send({ error: { code: "UPSTREAM_ERROR", message: "Não foi possível gerar a frase de espera" } });
   try {
-    const audio = await fetch(`${ttsUrl}/v1/audio/speech`, {
+    // Síntese na voz configurada pelo usuário (mesma lógica de engine/model do /api/tts).
+    const fillerBase = ttsBaseFor(body.engine);
+    const fillerModel = body.engine === "phonon" || !body.model ? ttsPhononModel : body.model;
+    const audio = await fetch(`${fillerBase}/v1/audio/speech`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "audio/wav", ...(ttsApiKey ? { Authorization: `Bearer ${ttsApiKey}` } : {}) },
-      body: JSON.stringify({ model: ttsModel, input: phrase, voice: ttsVoice, response_format: "wav" }),
+      body: JSON.stringify({
+        model: fillerModel,
+        input: phrase,
+        voice: body.voice,
+        response_format: "wav",
+        ...(body.seed !== undefined ? { seed: body.seed } : {}),
+        ...(body.language ? { language: body.language } : {}),
+      }),
       signal: AbortSignal.timeout(30_000),
     });
     if (!audio.ok) return reply.code(502).send({ error: { code: "UPSTREAM_ERROR", message: `TTS do filler falhou (${audio.status})` } });

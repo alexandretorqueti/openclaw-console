@@ -5,26 +5,17 @@
 
 export type TtsEngine = "phonon" | "chatterbox";
 
-// Modo da leitura AUTOMÁTICA (streaming/fala de resposta): "resumida" condensa
-// via heurística local (speechCondense) — fala as informações relevantes e corta
-// código/caminhos/hashes/listas repetitivas/cortesia/repetição; "completa" é o
-// comportamento antigo (lê o texto inteiro pulando só código/tabelas/comandos).
-// O botão de ouvir da mensagem sempre usou resumo por modelo — não muda aqui.
-// (pedido do Alexandre, 2026-12-09)
-export type SpeechReadMode = "completa" | "resumida";
-
 export interface TtsConfig {
   engine: TtsEngine;
   voice: string;
   speed: number; // aplicado no player (playbackRate) — vale para qualquer motor
   seed?: number; // chatterbox: reproduz a mesma entonação
   language?: string; // chatterbox: código ISO 2 letras ("pt")
-  readMode: SpeechReadMode; // leitura automática (2026-12-09)
 }
 
 const STORAGE_KEY = "openclaw-console.tts-config-v1";
 
-export const defaultTtsConfig = (): TtsConfig => ({ engine: "chatterbox", voice: "kaua.wav", speed: 1, readMode: "resumida" });
+export const defaultTtsConfig = (): TtsConfig => ({ engine: "chatterbox", voice: "kaua.wav", speed: 1 });
 
 export const clampSpeed = (value: number): number =>
   Number.isFinite(value) ? Math.min(2, Math.max(0.5, value)) : 1;
@@ -37,8 +28,7 @@ function normalize(raw: unknown): TtsConfig {
   const voice = typeof r.voice === "string" && r.voice.trim() ? r.voice.trim() : base.voice;
   const seed = typeof r.seed === "number" && Number.isInteger(r.seed) && r.seed >= 0 ? r.seed : undefined;
   const language = typeof r.language === "string" && /^[a-z]{2}$/i.test(r.language.trim()) ? r.language.trim().toLowerCase() : undefined;
-  const readMode: SpeechReadMode = r.readMode === "completa" ? "completa" : "resumida";
-  return { engine, voice, speed: clampSpeed(typeof r.speed === "number" ? r.speed : 1), readMode, ...(seed !== undefined ? { seed } : {}), ...(language ? { language } : {}) };
+  return { engine, voice, speed: clampSpeed(typeof r.speed === "number" ? r.speed : 1), ...(seed !== undefined ? { seed } : {}), ...(language ? { language } : {}) };
 }
 
 // Voz padrão por motor quando a config não define (Débora só existe no Phonon).
