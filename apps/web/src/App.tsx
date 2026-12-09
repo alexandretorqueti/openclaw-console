@@ -28,8 +28,8 @@ import { MessageSpeechButton, MessageSpeechContext } from "./MessageSpeech";
 import { MultiColumnStream, useColumnLayout, useMeasuredHeight, type MultiColumnStreamHandle } from "./MultiColumnStream";
 import { AttachmentPreviews } from "./AttachmentPreviews";
 import { useAttachments, type AttachmentItem } from "./attachments";
-import { parseVoiceCommand, normalizeText, type SpeechMode } from "./voiceCommands";
-import { applyDictationTextTransforms, createWakeGate, createWhisperDictation, dictationSupported, type DictationOutcome, type WakeGate, type WhisperDictation } from "./dictation";
+import { parseVoiceCommand, normalizeText } from "./voiceCommands";
+import { applyDictationTextTransforms, createWakeGate, createWhisperDictation, dictationSupported, playVoiceBeep, stripWakeKeyword, type DictationOutcome, type WakeGate, type WhisperDictation } from "./dictation";
 
 const colors = ["#7c6df2", "#24b47e", "#f0a23a", "#4c9ffe", "#e06c9f", "#27b4c8"];
 type ConsoleView = "conversations" | "agents" | "groups" | "providers" | "vigia";
@@ -614,7 +614,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   onVoiceOpenAgent?: (name: string) => void;
   // Comandos de voz sobre a leitura da última resposta ("repita", "a parte final
   // sem resumir", "resumo menos conciso") — ligado ao hook de TTS (2026-12-09).
-  onVoiceSpeech?: (cmd: { mode: SpeechMode; alvo?: string }) => void;
+  onVoiceSpeech?: (cmd: { pedido?: string }) => void;
 }) {
   // O rascunho sobrevive à troca de chat/agente: o estado inicial vem do mapa de
   // rascunhos do ConsoleApp (por sessão) e toda alteração é propagada de volta.
@@ -655,6 +655,15 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   onVoiceOpenAgentRef.current = onVoiceOpenAgent;
   const onVoiceSpeechRef = useRef(onVoiceSpeech);
   onVoiceSpeechRef.current = onVoiceSpeech;
+  // Janela pós-bip do "repita" (2026-12-09): depois do gatilho, a próxima fala é
+  // enviada como pedido livre à IA resumidora; silencios → replay puro.
+  const SPEECH_FOLLOW_MS = 4_500;
+  const speechFollowUntilRef = useRef(0);
+  const speechFollowTimerRef = useRef<number | undefined>(undefined);
+  const clearSpeechFollow = () => {
+    speechFollowUntilRef.current = 0;
+    if (speechFollowTimerRef.current !== undefined) { window.clearTimeout(speechFollowTimerRef.current); speechFollowTimerRef.current = undefined; }
+  };
   // Timer do "Enter com debounce": no modo ctrl-enter, Enter quebra linha; se o
   // usuário não digitar mais nada em 1s, a mensagem é enviada automaticamente.
   const enterDebounceRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -765,9 +774,21 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
         draftRef.current = "";
         updateDraft("");
       } else if (voiceCommand.type === "speech") {
-        // "repita", "fale a parte final sem resumir", "resumo menos conciso"...
-        // controlam a leitura da última resposta — nunca viram mensagem (2026-12-09).
-        void onVoiceSpeechRef.current?.({ mode: voiceCommand.mode, ...(voiceCommand.alvo ? { alvo: voiceCommand.alvo } : {}) });
+        // Gatilho de leitura (2026-12-09): bip e a próxima fala vira o pedido — "repita"
+        // sozinho (silêncio depois) = replay do último áudio; "repita <pedido>" na
+        // mesma frase ou na seguinte = IA resumidora com texto + resumo anterior.
+        playVoiceBeep("cmd");
+        clearSpeechFollow();
+        if (voiceCommand.pedido) {
+          void onVoiceSpeechRef.current?.({ pedido: voiceCommand.pedido });
+        } else {
+          speechFollowUntilRef.current = Date.now() + SPEECH_FOLLOW_MS;
+          speechFollowTimerRef.current = window.setTimeout(() => {
+            speechFollowUntilRef.current = 0;
+            speechFollowTimerRef.current = undefined;
+            void onVoiceSpeechRef.current?.({});
+          }, SPEECH_FOLLOW_MS);
+        }
       } else if (voiceCommand.type === "undoWords") {
         const keptText = (draftRef.current || "").replace(/\s+$/, "");
         if (keptText) {
@@ -803,6 +824,13 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     // sozinhos é sempre intencional. Sem isso, "enviar" dito depois de os 45s
     // expirarem era descartado em silêncio (queixa de 2026-12-07: "errando mais").
     if (parseVoiceCommand(applyDictationTextTransforms(trimmed).trim())) { processDictatedText(trimmed); return; }
+    // Janela do "repita" (2026-12-09): depois do bip, o que vier a seguir é
+    // instrução livre para a IA da leitura — não precisa de "ei console".
+    if (speechFollowUntilRef.current && Date.now() < speechFollowUntilRef.current) {
+      clearSpeechFollow();
+      void onVoiceSpeechRef.current?.({ pedido: trimmed });
+      return;
+    }
     // Camada 2 (2026-12-07): IA local desambigua homófonos que a regra não pega
     // ("te viajo"/"boa viagem" ← "envia") usando a caixa como contexto. Sem
     // resposta útil, segue com o texto bruto (a rota nunca trava o ditado).
@@ -812,14 +840,18 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
       base = polished;
       if (parseVoiceCommand(applyDictationTextTransforms(base).trim())) { processDictatedText(base); return; }
     }
+    const wasGateClosed = !gate.open;
     const kept = gate.filter(base);
-    if (kept === null) {
+    if (kept !== null) {
+      // Bip de "entendi o gatilho" só na ABERTURA da janela (renovação silenciosa).
+      if (wasGateClosed && stripWakeKeyword(base) !== null) playVoiceBeep("wake");
+      processDictatedText(kept);
+    } else {
       // Mostra o que o Whisper ouviu: sem isso, um gatilho mal transcrito
       // ("O concel" etc.) é invisível para quem usa.
       setSttError('Gatilho não reconhecido. O microfone ouviu: "' + trimmed.slice(0, 60) + '"');
       return;
     }
-    processDictatedText(kept);
   };
   const startListening = async () => {
     if (!micEnabled) return;
@@ -856,7 +888,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     setListening(true);
     startWakeCountdown();
   };
-  const stopListening = () => { intentionalStopRef.current = true; wakeGateRef.current?.close(); stopWakeCountdown(); autoResumeRef.current = false; dictationRef.current?.stop(); dictationRef.current = null; setListening(false); };
+  const stopListening = () => { intentionalStopRef.current = true; clearSpeechFollow(); wakeGateRef.current?.close(); stopWakeCountdown(); autoResumeRef.current = false; dictationRef.current?.stop(); dictationRef.current = null; setListening(false); };
   const toggleListening = () => { if (dictationRef.current?.isActive()) stopListening(); else void startListening(); };
   // Mic desativado no topo da página: interrompe o ditado em andamento imediatamente.
   useEffect(() => {
@@ -1098,7 +1130,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
               {screenshotBusy ? <CircularProgress size={18} thickness={5} /> : <PhotoCameraRounded fontSize="small" />}
             </IconButton>
           </Tooltip>
-          {micEnabled && <Tooltip title={sttError ?? (transcribing ? "Transcrevendo no Whisper…" : !dictationSupported() ? "Ditado por voz não suportado neste navegador" : !listening ? 'Ditar por voz — diga "ei, console" para começar e "enviar" para mandar; corrija com "apaga tudo" ou "volta duas palavras"; a voz obedece: "repita", "parte final sem resumir", "resumo menos conciso"' : speakingPulse ? (wakeRemainingMs !== null ? "Entendi… (transcrevendo a pausa)" : "Ouvindo o gatilho…") : wakeRemainingMs !== null ? `Ouvindo — "enviar" manda; "apaga tudo"/"volta N palavras" corrigem; "repita"/"parte final"/"resumo mais curto" controlam a voz (fecha em ${Math.ceil(wakeRemainingMs / 1000)}s)` : 'Ouvindo o gatilho: diga "ei, console"')}><span><Box className="mic-wrap">
+          {micEnabled && <Tooltip title={sttError ?? (transcribing ? "Transcrevendo no Whisper…" : !dictationSupported() ? "Ditado por voz não suportado neste navegador" : !listening ? 'Ditar por voz — diga "ei, console" para começar e "enviar" para mandar; corrija com "apaga tudo" ou "volta duas palavras"; a voz obedece: diga "repita" e, após o bip, emende o pedido (ex.: "a parte final sem resumir")' : speakingPulse ? (wakeRemainingMs !== null ? "Entendi… (transcrevendo a pausa)" : "Ouvindo o gatilho…") : wakeRemainingMs !== null ? `Ouvindo — "enviar" manda; "apaga tudo"/"volta N palavras" corrigem; "repita" + bip + pedido controla a voz (fecha em ${Math.ceil(wakeRemainingMs / 1000)}s)` : 'Ouvindo o gatilho: diga "ei, console"')}><span><Box className="mic-wrap">
           {listening && wakeRemainingMs !== null && <CircularProgress className={wakeRemainingMs <= 10_000 ? "mic-countdown urgent" : "mic-countdown"} variant="determinate" size={46} thickness={3} value={(wakeRemainingMs / WAKE_WINDOW_MS) * 100} />}
           <IconButton type="button" className={listening ? (speakingPulse ? "mic-button listening speaking" : "mic-button listening") : "mic-button"} onClick={toggleListening} disabled={!dictationSupported() || transcribing} aria-label={listening ? "Parar ditado" : "Ditar por voz (ei, console)"}>{transcribing ? <CircularProgress size={20} /> : listening ? <StopCircleRounded /> : <MicRounded />}</IconButton>
           </Box></span></Tooltip>}

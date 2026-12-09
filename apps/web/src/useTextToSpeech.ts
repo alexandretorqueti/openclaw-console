@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { stripConsoleMarkers } from "./vigiaFaces";
 import { getTtsConfig, ttsSpeechOpts } from "./ttsConfig";
-import type { SpeechMode } from "./voiceCommands";
+import { normalizeText } from "./voiceCommands";
 import { API_BASE_URL, getStoredToken } from "./auth";
 
 const STORAGE_KEY = "***";
@@ -108,6 +108,17 @@ function sliceTrechoLocal(text: string, alvo: string): string {
 // `kind`: "auto" = fala integral com pulos (vigia/legado);
 //        "message" = resumo por modelo (leitura automática e botão), fallback
 //        heurístico local se o resumo falhar.
+// Fallback local do pedido de leitura sem IA (container velho/offline):
+// mapeia o que a fala pede para as fatias que já existem no front.
+function localSpeechFallback(full: string, pedido: string): string {
+  const p = normalizeText(pedido);
+  if (/(?:sem resum|na integra|por extenso|inteir|complet|texto todo)/.test(p)) return cleanForFullSpeech(full);
+  if (/(?:final|ultim|fechamento|\bfim\b)/.test(p)) return sliceSpeechPart(cleanForFullSpeech(full), "final");
+  if (/(?:comec|inici|primeir|abertura)/.test(p)) return sliceSpeechPart(cleanForFullSpeech(full), "inicio");
+  if (/(?:curt|rapid|concis|simples|essencial|sintetiz|menor)/.test(p)) return summaryForSpeech(full);
+  return sliceTrechoLocal(cleanForFullSpeech(full), p) || summaryForSpeech(full);
+}
+
 export async function prepareSpeechText(text: string, kind: "auto" | "message"): Promise<string> {
   if (kind === "message") {
     try {
@@ -156,6 +167,7 @@ export function useTextToSpeech() {
   // voz "repita / sem resumir / a parte final / mais detalhado" (2026-12-09).
   const lastFullRef = useRef("");
   const lastBlobRef = useRef<Blob | null>(null);
+  const lastSummaryRef = useRef("");
 
   useEffect(() => {
     setSupported(typeof window !== "undefined" && typeof Audio !== "undefined");
@@ -307,6 +319,7 @@ export function useTextToSpeech() {
           if (requestId === requestIdRef.current) stop();
           return;
         }
+        lastSummaryRef.current = summary; // "repita"/pedido comparam com o que foi lido
         const blob = await api.speechAudio(summary, ttsSpeechOpts());
         lastBlobRef.current = blob;
         await playBlob(requestId, blob);
@@ -362,6 +375,7 @@ export function useTextToSpeech() {
         if (requestId === requestIdRef.current) stop();
         return;
       }
+      lastSummaryRef.current = clean;
       try {
         const blob = await api.speechAudio(clean, ttsSpeechOpts());
         if (requestId !== requestIdRef.current) return;
@@ -376,62 +390,51 @@ export function useTextToSpeech() {
     })();
   }, [stop, playBlob]);
 
-  // Comando de voz sobre a leitura (Alexandre, 2026-12-09): repetir, ler sem
-  // resumir, só a parte inicial/final, resumo mais detalhado/mais curto, ou um
-  // trecho específico ("leia a parte sobre os testes"). Sempre fala na voz
-  // configurada; sem última resposta, avisa em vez de ficar mudo.
-  const runSpeechCommand = useCallback(async (cmd: { mode: SpeechMode; alvo?: string }) => {
+  // Comando de voz sobre a leitura (Alexandre, 2026-12-09): o gatilho é
+  // "repita/repete/de novo"; sem pedido = replay instantâneo do áudio em cache;
+  // com pedido = a IA resumidora recebe texto original + o que foi lido antes +
+  // a instrução livre, e pode atender qualquer coisa (parte final, mais detalhe,
+  // só as perguntas...). Container velho/offline cai no fallback local.
+  const runSpeechCommand = useCallback(async (cmd: { pedido?: string }) => {
     const full = lastFullRef.current;
-    if (cmd.mode === "repeat" && lastBlobRef.current) {
-      stop();
-      const requestId = requestIdRef.current;
-      setSpeaking(true);
-      try {
-        await playBlob(requestId, lastBlobRef.current);
-      } catch (err) {
-        console.error(err);
-        if (requestId === requestIdRef.current) stop();
+    if (!cmd.pedido) {
+      const blob = lastBlobRef.current;
+      if (blob) {
+        stop();
+        const requestId = requestIdRef.current;
+        setSpeaking(true);
+        try { await playBlob(requestId, blob); } catch (err) {
+          console.error(err);
+          if (requestId === requestIdRef.current) stop();
+        }
+        return;
       }
+      if (lastSummaryRef.current) { void speak(lastSummaryRef.current); return; }
+      if (full) { void speak(cleanForFullSpeech(full)); return; }
+      void speak("Não tenho uma resposta recente para repetir.");
       return;
     }
     if (!full) {
-      void speak("Não tenho uma resposta recente para repetir.");
+      void speak("Não tenho uma resposta recente para aplicar esse pedido.");
       return;
     }
     stop();
     const requestId = requestIdRef.current;
     setSpeaking(true);
     try {
-      const limited = full.slice(0, SPEECH_SUMMARY_MAX);
       let toSpeak = "";
-      switch (cmd.mode) {
-        case "full":
-          toSpeak = cleanForFullSpeech(full);
-          break;
-        case "inicio":
-        case "final":
-          toSpeak = sliceSpeechPart(cleanForFullSpeech(full), cmd.mode);
-          break;
-        case "detalhado":
-          toSpeak = (await api.speechSummary(limited, { modo: "detalhado" }).catch(() => "")) || cleanForFullSpeech(full);
-          break;
-        case "curto":
-          toSpeak = (await api.speechSummary(limited, { modo: "curto" }).catch(() => "")) || summaryForSpeech(full);
-          break;
-        case "trecho": {
-          const alvo = (cmd.alvo ?? "").trim();
-          toSpeak = alvo
-            ? (await api.speechSummary(limited, { modo: "trecho", alvo }).catch(() => "")) || sliceTrechoLocal(cleanForFullSpeech(full), alvo) || `A resposta nao menciona ${alvo}.`
-            : cleanForFullSpeech(full);
-          break;
-        }
-        default:
-          toSpeak = await prepareSpeechText(limited, "message");
-      }
+      try {
+        toSpeak = await api.speechSummary(full.slice(0, SPEECH_SUMMARY_MAX), {
+          pedido: cmd.pedido.slice(0, 300),
+          ...(lastSummaryRef.current ? { resumoAnterior: lastSummaryRef.current.slice(0, SPEECH_SUMMARY_MAX) } : {}),
+        });
+      } catch { toSpeak = ""; }
+      if (!toSpeak) toSpeak = localSpeechFallback(full, cmd.pedido);
       if (requestId !== requestIdRef.current) return;
       if (!toSpeak) { stop(); return; }
       const blob = await api.speechAudio(toSpeak, ttsSpeechOpts());
       if (requestId !== requestIdRef.current) return;
+      lastSummaryRef.current = toSpeak;
       lastBlobRef.current = blob;
       await playBlob(requestId, blob);
     } catch (err) {

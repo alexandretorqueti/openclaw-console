@@ -324,6 +324,33 @@ export function createWhisperDictation(
 // ela abre quando a fala traz o gatilho ("ei, console" e variantes que o Whisper
 // produz: "aí consola", "e aí cola"...) e fecha por expiração (sem falar),
 // envio ("enviar") ou mic desligado.
+// Bip de reconhecimento (Alexandre, 2026-12-09): feedback sonoro imediato quando
+// o microfone entende um gatilho — "ei console" (agudo crescente, "pode falar")
+// ou comando de leitura tipo "repita" (grave duplo, "estou pronto"). WebAudio
+// puro (sem asset); falha de áudio nunca interrompe o ditado.
+let beepCtx: AudioContext | undefined;
+export function playVoiceBeep(kind: "wake" | "cmd" = "wake") {
+  try {
+    beepCtx = beepCtx ?? new AudioContext();
+    if (beepCtx.state === "suspended") void beepCtx.resume();
+    const t0 = beepCtx.currentTime + 0.02;
+    const blip = (freq: number, start: number, dur: number, vol: number) => {
+      const osc = beepCtx!.createOscillator();
+      const gain = beepCtx!.createGain();
+      osc.type = "sine";
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(vol, start + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+      osc.connect(gain).connect(beepCtx!.destination);
+      osc.start(start);
+      osc.stop(start + dur + 0.02);
+    };
+    if (kind === "wake") { blip(880, t0, 0.09, 0.07); blip(1320, t0 + 0.11, 0.10, 0.07); }
+    else { blip(660, t0, 0.08, 0.07); blip(660, t0 + 0.13, 0.10, 0.07); }
+  } catch { /* feedback audível é opcional */ }
+}
+
 export interface WakeGate {
   /** null = descarta o texto; string (mesmo vazia) = fala aceita na janela. */
   filter(text: string): string | null;

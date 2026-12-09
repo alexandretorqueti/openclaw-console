@@ -399,6 +399,10 @@ const SpeechSummaryRequestSchema = z.object({
   // a parte dos testes"). "resumo" é o comportamento histórico do botão.
   modo: z.enum(["resumo", "detalhado", "curto", "trecho"]).default("resumo"),
   alvo: z.string().trim().max(200).optional(),
+  // Pedido LIVRE ditado após o gatilho "repita" (com o texto original e o que
+  // já foi lido junto): a IA atende qualquer instrução sobre a fala.
+  pedido: z.string().trim().min(1).max(300).optional(),
+  resumoAnterior: z.string().max(20_000).optional(),
 }).strict();
 // Modelo de COMPACTAÇÃO do OpenClaw (agents.defaults.compaction.model) —
 // preferência 1 do resumo por voz (Alexandre, 2026-11-28). Resolvido contra a
@@ -513,7 +517,22 @@ app.post("/api/speech-summary", async (request, reply) => {
       "Escreva em português brasileiro falado. Sem markdown, sem preâmbulo — somente o texto para leitura.",
     ],
   };
-  const summaryMessages = [
+  const summaryMessages = body.pedido ? [
+    {
+      role: "system",
+      content: [
+        "Você ajusta o texto que um assistente de voz lê em voz alta para o usuário. O usuário ditou por voz um PEDIDO sobre o que quer ouvir agora; produza exatamente o texto a ser lido, usando apenas o que existe na resposta original.",
+        "Interprete o pedido livremente (que parte falar, nível de detalhe, ordem, só as perguntas, só a conclusão, comparar pontos...). Se a resposta não contém a informação pedida, devolva uma frase curta em fala natural dizendo isso.",
+        "Ao ajustar nível de detalhe, compare com a VERSÃO LIDA HÁ POUCO (incluída abaixo), não com a resposta inteira.",
+        "Preserve números, valores, nomes, decisões e perguntas dirigidas ao usuário; corte código, comandos, logs, caminhos, URLs literais e markdown.",
+        "Português brasileiro falado, frases corridas separadas por ponto, sem preâmbulo. Responda SOMENTE com o texto final a ser lido.",
+      ].join("\n"),
+    },
+    {
+      role: "user",
+      content: `PEDIDO DO USUÁRIO (ditado por voz): "${body.pedido.replace(/"/g, "'")}"\n\nO QUE FOI LIDO EM VOZ ALTA HÁ POUCO:\n${body.resumoAnterior ?? "(não informado)"}\n\nRESPOSTA COMPLETA ORIGINAL:\n${body.text}`,
+    },
+  ] : [
     {
       role: "system",
       content: summaryRulesByModo[body.modo ?? "resumo"].join("\n"),
