@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { stripConsoleMarkers } from "./vigiaFaces";
 import { getTtsConfig, ttsSpeechOpts } from "./ttsConfig";
+import type { SpeechMode } from "./voiceCommands";
 import { API_BASE_URL, getStoredToken } from "./auth";
 
 const STORAGE_KEY = "***";
@@ -79,6 +80,31 @@ function summaryForSpeech(text: string): string {
   return selected.join(" ") || cleaned.slice(0, 650);
 }
 
+// Fala "a parte final/inicial": fatia sentenças do texto limpo sem chamar IA
+// (as partes são sempre literais — foi o pedido "de novo sem resumir").
+function sliceSpeechPart(text: string, side: "inicio" | "final"): string {
+  const sentences = (text.match(/[^.!?:\n]+[.!?:]?/g) ?? []).map((s) => s.trim()).filter((s) => s.length > 0);
+  if (sentences.length <= 3) return text;
+  const picked: string[] = [];
+  let total = 0;
+  const order = side === "inicio" ? sentences : [...sentences].reverse();
+  for (const s of order) {
+    if (picked.length >= 3 && total >= 400) break;
+    if (total + s.length > 900) break;
+    picked.push(s);
+    total += s.length;
+  }
+  return (side === "inicio" ? picked : picked.reverse()).join(" ");
+}
+
+// Fallback local do modo "trecho" sem IA: frases que citam palavras do alvo.
+function sliceTrechoLocal(text: string, alvo: string): string {
+  const words = alvo.toLowerCase().split(/\s+/).filter((w) => w.length > 3);
+  const sentences = (text.match(/[^.!?:\n]+[.!?:]?/g) ?? []).map((s) => s.trim()).filter((s) => s.length > 0);
+  const hits = sentences.filter((s) => words.some((w) => s.toLowerCase().includes(w)));
+  return hits.join(" ").slice(0, 1200);
+}
+
 // `kind`: "auto" = fala integral com pulos (vigia/legado);
 //        "message" = resumo por modelo (leitura automática e botão), fallback
 //        heurístico local se o resumo falhar.
@@ -126,6 +152,10 @@ export function useTextToSpeech() {
   const fillerAudioRef = useRef<HTMLAudioElement | null>(null);
   const fillerIdleSinceRef = useRef(0);
   const fillerDynamicRef = useRef<string | null>(null);
+  // Última fala de resposta (leitura automática ou botão): base dos comandos de
+  // voz "repita / sem resumir / a parte final / mais detalhado" (2026-12-09).
+  const lastFullRef = useRef("");
+  const lastBlobRef = useRef<Blob | null>(null);
 
   useEffect(() => {
     setSupported(typeof window !== "undefined" && typeof Audio !== "undefined");
@@ -268,6 +298,7 @@ export function useTextToSpeech() {
     streamPendingRef.current = "";
     if (!text) { setSpeaking(false); return; }
     const requestId = requestIdRef.current;
+    lastFullRef.current = text; // comando de voz "repita" depois usa isso
     setSpeaking(true);
     void (async () => {
       try {
@@ -277,6 +308,7 @@ export function useTextToSpeech() {
           return;
         }
         const blob = await api.speechAudio(summary, ttsSpeechOpts());
+        lastBlobRef.current = blob;
         await playBlob(requestId, blob);
       } catch (err) {
         console.error(err);
@@ -321,6 +353,7 @@ export function useTextToSpeech() {
     if (activityRef.current?.id === id) { stop(); return; }
     stop(); // cancela qualquer outra fala (uma ativa por vez)
     const requestId = requestIdRef.current;
+    lastFullRef.current = text; // botão também alimenta o "repita" por voz
     setSpeaking(true);
     setActivity({ id, phase: "preparing" });
     void (async () => {
@@ -332,6 +365,7 @@ export function useTextToSpeech() {
       try {
         const blob = await api.speechAudio(clean, ttsSpeechOpts());
         if (requestId !== requestIdRef.current) return;
+        lastBlobRef.current = blob;
         await playBlob(requestId, blob);
         if (requestId !== requestIdRef.current) return;
         setActivity({ id, phase: "playing" });
@@ -341,6 +375,70 @@ export function useTextToSpeech() {
       }
     })();
   }, [stop, playBlob]);
+
+  // Comando de voz sobre a leitura (Alexandre, 2026-12-09): repetir, ler sem
+  // resumir, só a parte inicial/final, resumo mais detalhado/mais curto, ou um
+  // trecho específico ("leia a parte sobre os testes"). Sempre fala na voz
+  // configurada; sem última resposta, avisa em vez de ficar mudo.
+  const runSpeechCommand = useCallback(async (cmd: { mode: SpeechMode; alvo?: string }) => {
+    const full = lastFullRef.current;
+    if (cmd.mode === "repeat" && lastBlobRef.current) {
+      stop();
+      const requestId = requestIdRef.current;
+      setSpeaking(true);
+      try {
+        await playBlob(requestId, lastBlobRef.current);
+      } catch (err) {
+        console.error(err);
+        if (requestId === requestIdRef.current) stop();
+      }
+      return;
+    }
+    if (!full) {
+      void speak("Não tenho uma resposta recente para repetir.");
+      return;
+    }
+    stop();
+    const requestId = requestIdRef.current;
+    setSpeaking(true);
+    try {
+      const limited = full.slice(0, SPEECH_SUMMARY_MAX);
+      let toSpeak = "";
+      switch (cmd.mode) {
+        case "full":
+          toSpeak = cleanForFullSpeech(full);
+          break;
+        case "inicio":
+        case "final":
+          toSpeak = sliceSpeechPart(cleanForFullSpeech(full), cmd.mode);
+          break;
+        case "detalhado":
+          toSpeak = (await api.speechSummary(limited, { modo: "detalhado" }).catch(() => "")) || cleanForFullSpeech(full);
+          break;
+        case "curto":
+          toSpeak = (await api.speechSummary(limited, { modo: "curto" }).catch(() => "")) || summaryForSpeech(full);
+          break;
+        case "trecho": {
+          const alvo = (cmd.alvo ?? "").trim();
+          toSpeak = alvo
+            ? (await api.speechSummary(limited, { modo: "trecho", alvo }).catch(() => "")) || sliceTrechoLocal(cleanForFullSpeech(full), alvo) || `A resposta nao menciona ${alvo}.`
+            : cleanForFullSpeech(full);
+          break;
+        }
+        default:
+          toSpeak = await prepareSpeechText(limited, "message");
+      }
+      if (requestId !== requestIdRef.current) return;
+      if (!toSpeak) { stop(); return; }
+      const blob = await api.speechAudio(toSpeak, ttsSpeechOpts());
+      if (requestId !== requestIdRef.current) return;
+      lastBlobRef.current = blob;
+      await playBlob(requestId, blob);
+    } catch (err) {
+      console.error(err);
+      if (requestId === requestIdRef.current) stop();
+    }
+  }, [stop, playBlob, speak]);
 
   const toggle = useCallback(() => {
     setEnabled((prev) => {
@@ -353,7 +451,7 @@ export function useTextToSpeech() {
 
   return {
     enabled, speaking, supported, activity,
-    speak, appendStream, flushStream, resetStream, armFiller,
+    speak, appendStream, flushStream, resetStream, armFiller, runSpeechCommand,
     speakMessage, stop, toggle,
   };
 }

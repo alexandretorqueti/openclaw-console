@@ -48,12 +48,14 @@ export const api = {
   },
   agents: async () => (await client.listAgents()).agents,
   models: async () => (await client.listModels()).models,
-  speechSummary: async (text: string): Promise<string> => {
+  speechSummary: async (text: string, opts?: { modo?: "resumo" | "detalhado" | "curto" | "trecho"; alvo?: string }): Promise<string> => {
     const token = getStoredToken();
     const response = await fetch(`${API_BASE_URL}/speech-summary`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-      body: JSON.stringify({ text }),
+      // modo/alvo só viajam quando pedido — container antigo (schema strict sem
+      // os campos) daria 400 no caminho padrão do botão/leitura automática.
+      body: JSON.stringify({ text, ...(opts?.modo && opts.modo !== "resumo" ? { modo: opts.modo } : {}), ...(opts?.alvo ? { alvo: opts.alvo.slice(0, 200) } : {}) }),
     });
     if (!response.ok) throw new Error(`Resumo por voz indisponível (HTTP ${response.status})`);
     const payload = await response.json() as { summary?: unknown };

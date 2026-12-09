@@ -28,6 +28,8 @@ const wordCount = (raw: string | undefined): number => {
 };
 
 
+export type SpeechMode = "repeat" | "full" | "inicio" | "final" | "detalhado" | "curto" | "trecho";
+
 export type VoiceCommand =
   | { type: "send" }
   | { type: "clearDraft" }
@@ -35,6 +37,9 @@ export type VoiceCommand =
   | { type: "nextChat" }
   | { type: "previousChat" }
   | { type: "openAgent"; name: string }
+  // Controle da VOZ por ditado (Alexandre, 2026-12-09): "repita", "fale a parte
+  // final de novo sem resumir", "resumo menos conciso", "leia a parte dos testes".
+  | { type: "speech"; mode: SpeechMode; alvo?: string }
   | null;
 
 /**
@@ -55,5 +60,56 @@ export function parseVoiceCommand(utterance: string): VoiceCommand {
   if (/^(chat|conversa)\s+(anterior|voltar)$/.test(t)) return { type: "previousChat" };
   const open = t.match(/^(abrir|abra|ir para|vai para|conversar com|trocar para|mudar para)\s+(.+)$/);
   if (open) return { type: "openAgent", name: open[2].trim() };
+  const speech = parseSpeechCommand(t);
+  if (speech) return speech;
   return null;
+}
+
+// ---- Comandos de voz para a LEITURA (2026-12-09) ----
+// ancorados na fala INTEIRA e curtos (≤ SPEECH_MAX_WORDS) para não sequestrar
+// ditado que começa com "leia"/"fale" (ex.: "leia o contrato e me diga").
+const SPEECH_MAX_WORDS = 14;
+
+function parseSpeechCommand(t: string): VoiceCommand {
+  if (!t || t.split(/\s+/).length > SPEECH_MAX_WORDS) return null;
+  // "resumo menos conciso", "faça um resumo mais detalhado", "resumo de novo" —
+  // frases sem verbo de fala que só fazem sentido para a leitura (2026-12-09).
+  if (/^(?:(?:faca|fazer|faz|refaca|refazer)\s+(?:um|uma|o|a)?\s*)?resum\w*\s+(?:mais|menos)\b/.test(t)) {
+    if (/(?:mais\s+(?:detalh\w*|complet[oa]|longo|amplo|extenso)|menos\s+concis\w*)/.test(t)) return { type: "speech", mode: "detalhado" };
+    if (/(?:mais\s+(?:curto|concis\w*|resumid\w*|enxuto|rapid\w*)|menos\s+detalh\w*)/.test(t)) return { type: "speech", mode: "curto" };
+    return { type: "speech", mode: "repeat" };
+  }
+  const m = t.match(/^(?:(?:voce|vc)\s+(?:pode|podia|consegue)\s+)?(?:me\s+)?(?:pode\s+)?(?:agora\s+|entao\s+|so\s+|ja\s+|por\s+favor\s+)*(repita|repete|repetir|repeteco|repeca|fale|fala|leia|le|toque|diga|dice|volta)\b(?:\s+(.*))?$/);
+  if (!m) {
+    // sem verbo: "de novo", "o resumo de novo", "isso de novo", "novamente"
+    if (/^(?:(?:o|a|esse|essa|este|esta|meu|seu|tudo|isso|aquilo)\s+)?(?:resumo|resumao|audio|leitura|fala)?\s*(?:de\s+novo|novamente|outra\s+vez|mais\s+uma\s+vez)$/.test(t)) {
+      return { type: "speech", mode: "repeat" };
+    }
+    return null;
+  }
+  const verb = m[1];
+  const rest = (m[2] ?? "").trim();
+  const alvoM = rest.match(/(?:parte|trecho|pedaco|fragmento)\s+(?:d[ae]|do|da|dos|das|sobre|que\s+(?:fala|dice|diz|menciona|trata))\s+(.+)$/);
+  const isRep = /^(?:repita|repete|repetir|repeteco|repeca)$/.test(verb);
+  const novo = /(?:de\s+novo|novamente|outra\s+vez|mais\s+uma\s+vez)/.test(rest);
+  const audioObj = /(?:o\s+resum|um\s+resum|esse\s+resum|este\s+resum|^resum|resum\w*\s+(?:de\s+novo|novamente)|leitura|audio|essa\s+fala|esta\s+fala|a\s+fala|disso|desso|^isso$|^aquilo$|que\s+voce\s+(?:disse|falei)|voce\s+disse)/.test(rest);
+  const integral = /(?:na\s+integra|inteir[oa]|complet[oa]|por\s+extenso|sem\s+resum\w*|texto\s+todo|tudo\s+de\s+novo)/.test(rest);
+  const detalhe = /(?:mais\s+(?:detalh\w*|complet[oa]|longo|amplo|extenso)|menos\s+concis\w*|detalh(?:e|ar)\s+mais|com\s+mais\s+detalhes|expanda|estend\w*)/.test(rest);
+  const sintese = /(?:menos\s+detalh\w*|mais\s+(?:curto|concis\w*|resumid\w*|rapid\w*|enxuto)|resuma\s+mais|sintetiz\w*|so\s+o\s+essencial|direto\s+ao\s+ponto)/.test(rest);
+  const parteNoun = /(?:parte|trecho|pedaco|fragmento|frase|paragrafo)/.test(rest);
+  // "final"/"comeco" SO contam em contexto de leitura ("a parte final", "o final",
+  // "desde o comeco"); "orcamento final"/"informacoes iniciais" ficam como ditado.
+  const finalP = /(?:parte\s+finais?|\bfinal\s+(?:da|do|dos|das)\s+(?:resposta|fala|texto|mensagem|leitura)|ultim[ao]s?\s+(?:parte|frase|paragrafo|pedaco|trecho)|ultimo\s+pedaco|fechamento|\b(?:o|toda|a|desde\s+o|do)\s+(?:finais?|fim|finalinho|finalzinho)(?:$|\s+(?:de\s+novo|novamente))|final\s+(?:de\s+novo|novamente))/.test(rest);
+  const inicioP = /(?:parte\s+(?:inicial|do\s+comeco)|\bcomeco\s+(?:da|do|dos|das)\s+(?:resposta|fala|texto|mensagem)|primeir[ao]s?\s+(?:parte|frase|paragrafo|trecho)|abertura|o\s+topo|\b(?:o|toda|a|desde\s+o|do)\s+(?:comec\w*|inicio)(?:$|\s+(?:de\s+novo|novamente))|inicio\s+(?:da|do)\s+(?:resposta|fala|leitura))/.test(rest);
+  const speakCtx = novo || audioObj || integral || detalhe || sintese || parteNoun || finalP || inicioP;
+  // Sem contexto de leitura ("leia o arquivo do projeto") → nao e comando.
+  if (!(isRep || speakCtx)) return null;
+  if (alvoM) return { type: "speech", mode: "trecho", alvo: alvoM[1].replace(/^(?:d[ae]|do|da|dos|das|sobre)\s+/, "").trim() };
+  // Ordem importa: parte > detalhe > integral > repeat.
+  if (finalP) return { type: "speech", mode: "final" };
+  if (inicioP) return { type: "speech", mode: "inicio" };
+  if (detalhe) return { type: "speech", mode: "detalhado" };
+  if (sintese) return { type: "speech", mode: "curto" };
+  if (integral) return { type: "speech", mode: "full" };
+  return { type: "speech", mode: "repeat" };
 }

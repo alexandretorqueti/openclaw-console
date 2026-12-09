@@ -520,6 +520,7 @@ export function GroupChatPane({
       }
       return;
     }
+    if (cmd?.type === "speech") return; // controle de leitura não existe em grupos: descarta em silêncio
     const current = draftRef.current;
     const separator = /^[\.,;:!?\n]/.test(transcript) ? "" : " ";
     draftRef.current = current.trim() ? `${current.trimEnd()}${separator}${transcript}` : transcript;

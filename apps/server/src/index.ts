@@ -393,7 +393,13 @@ app.get("/api/models", async () => {
   });
   return ModelsResponseSchema.parse({ models });
 });
-const SpeechSummaryRequestSchema = z.object({ text: z.string().trim().min(1).max(20_000) }).strict();
+const SpeechSummaryRequestSchema = z.object({
+  text: z.string().trim().min(1).max(20_000),
+  // 2026-12-09: comandos de voz sobre a leitura ("resumo mais detalhado", "leia
+  // a parte dos testes"). "resumo" é o comportamento histórico do botão.
+  modo: z.enum(["resumo", "detalhado", "curto", "trecho"]).default("resumo"),
+  alvo: z.string().trim().max(200).optional(),
+}).strict();
 // Modelo de COMPACTAÇÃO do OpenClaw (agents.defaults.compaction.model) —
 // preferência 1 do resumo por voz (Alexandre, 2026-11-28). Resolvido contra a
 // config do Gateway (baseUrl do provider; apiKey só se string simples —
@@ -478,17 +484,39 @@ app.post("/api/speech-summary", async (request, reply) => {
     loadedPick: pickSummaryModel(loaded, speechSummaryModel),
     fallbackModel: speechSummaryModel,
   });
+  const summaryRulesByModo: Record<"resumo" | "detalhado" | "curto" | "trecho", string[]> = {
+    resumo: [
+      "Você reescreve respostas de assistente para serem LIDAS EM VOZ ALTA.",
+      "Objetivo (pedido do usuário final, 2026-12-09): NÃO é encurtar em poucas linhas — é uma versão enxuta que NÃO perde informação. Cubra TODAS as informações relevantes da resposta, em pequenos tópicos falados (uma ideia por frase curta).",
+      "Preserve SEMPRE, exatamente: perguntas dirigidas ao usuário (nunca omita uma pergunta), números, valores, prazos, nomes, caminhos de decisão, status e próximos passos.",
+      "Corte apenas o que não serve para a voz: blocos de código, comandos, logs, caminhos de arquivo/URLs literais, tabelas, repetições, introduções e cortesias de rodapé.",
+      "Escreva em português brasileiro falado, direto ao ponto.",
+      "Responda SOMENTE com o texto final, sem markdown, sem listas com marcadores (frases corridas separadas por ponto), sem raciocínio nem preâmbulo.",
+    ],
+    detalhado: [
+      "Você reescreve respostas de assistente para serem LIDAS EM VOZ ALTA, COM TODO o detalhe útil — o usuário pediu mais detalhes que um resumo comum.",
+      "Não comprime: percorra a resposta inteira ponto a ponto, explicando cada item relevante com calma, preservando números, valores, nomes, prazos, perguntas ao usuário, decisões e próximos passos.",
+      "Corte apenas código, comandos, logs, caminhos de arquivo/URLs literais, tabelas e cortesias.",
+      "Escreva em português brasileiro falado, sem markdown e sem marcadores de lista (frases corridas separadas por ponto).",
+      "Responda SOMENTE com o texto final para leitura, sem raciocínio nem preâmbulo.",
+    ],
+    curto: [
+      "Você resume respostas de assistente para leitura em voz alta em NO MÁXIMO 2 frases curtas e diretas.",
+      "Diga apenas a conclusão/resposta principal e, se houver, a pergunta pendente para o usuário.",
+      "Ignore completamente código, comandos, logs, caminhos, URLs e detalhes secundários.",
+      "Escreva em português brasileiro falado. Responda SOMENTE com as frases, sem markdown, sem preâmbulo.",
+    ],
+    trecho: [
+      `Da resposta abaixo, trate APENAS da parte relacionada a: "${(body.alvo ?? "o assunto pedido").replace(/"/g, "'").slice(0, 200)}".`,
+      "Reescreva só esse trecho em linguagem falada, preservando números, nomes, decisões e perguntas que estiverem nele.",
+      "Se a resposta não trata desse assunto, responda apenas com a frase: A resposta não menciona esse ponto.",
+      "Escreva em português brasileiro falado. Sem markdown, sem preâmbulo — somente o texto para leitura.",
+    ],
+  };
   const summaryMessages = [
     {
       role: "system",
-      content: [
-        "Você reescreve respostas de assistente para serem LIDAS EM VOZ ALTA.",
-        "Objetivo (pedido do usuário final, 2026-12-09): NÃO é encurtar em poucas linhas — é uma versão enxuta que NÃO perde informação. Cubra TODAS as informações relevantes da resposta, em pequenos tópicos falados (uma ideia por frase curta).",
-        "Preserve SEMPRE, exatamente: perguntas dirigidas ao usuário (nunca omita uma pergunta), números, valores, prazos, nomes, caminhos de decisão, status e próximos passos.",
-        "Corte apenas o que não serve para a voz: blocos de código, comandos, logs, caminhos de arquivo/URLs literais, tabelas, repetições, introduções e cortesias de rodapé.",
-        "Escreva em português brasileiro falado, direto ao ponto.",
-        "Responda SOMENTE com o texto final, sem markdown, sem listas com marcadores (frases corridas separadas por ponto), sem raciocínio nem preâmbulo.",
-      ].join("\n"),
+      content: summaryRulesByModo[body.modo ?? "resumo"].join("\n"),
     },
     { role: "user", content: body.text },
   ];
