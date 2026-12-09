@@ -2,17 +2,22 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { stripConsoleMarkers } from "./vigiaFaces";
 import { getTtsConfig, ttsSpeechOpts } from "./ttsConfig";
+import { condenseForSpeech, createCondenseState, flushCondenseState } from "./speechCondense";
 import { API_BASE_URL, getStoredToken } from "./auth";
 
 const STORAGE_KEY = "***";
 export type SpeechPhase = "preparing" | "playing";
 export type SpeechActivity = { id: string; phase: SpeechPhase };
 
-// Regra de leitura (decisão 2026-11-24, Alexandre):
+// Regra de leitura (decisão 2026-11-24, Alexandre; modo resumida 2026-12-09):
 // - Leitura AUTOMÁTICA (alto-falante global ligado): STREAMING — a voz lê os
 //   blocos já completos ENQUANTO o texto ainda está sendo escrito
-//   (appendStream); no final, o resto do buffer é falado. Texto COMPLETO,
-//   pulando código/tabelas/comandos — SEM resumo por modelo.
+//   (appendStream); no final, o resto do buffer é falado.
+//   Modo "resumida" (novo padrão): além de pular código/tabelas/comandos, o
+//   heurístico local (speechCondense) corta o descartável — caminhos/hashes,
+//   listas longas além de 6 itens, cortesia de rodapé e sentença repetida —
+//   falando todas as informações relevantes. Modo "completa": comportamento
+//   antigo. Escolha na tela de Voz (readMode no ttsConfig).
 // - Leitura MANUAL (botão de alto-falante na bolha): RESUMO por modelo (residente),
 //   com fallback heurístico local se o resumo falhar.
 
@@ -175,6 +180,9 @@ export function useTextToSpeech() {
   // (fala o que tiver se o modelo parar de gerar sem fechar sentença).
   const streamPendingRef = useRef("");
   const streamFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Estado da condensação do stream atual (listas longas + dedupe de sentença);
+  // zerado a cada resposta nova (resetStream/stop). (2026-12-09)
+  const condenseRef = useRef(createCondenseState());
   // Fences de código abertas (```) — o que estiver dentro NUNCA entra no buffer
   // de fala (evita ler código no meio do bloco ou ler meio-bloco sem a cerca).
   const streamInFenceRef = useRef(false);
@@ -226,6 +234,7 @@ export function useTextToSpeech() {
     streamPendingRef.current = "";
     streamInFenceRef.current = false;
     streamEndedRef.current = false;
+    condenseRef.current = createCondenseState();
     fillerArmedRef.current = false;
     if (fillerTimerRef.current) { clearInterval(fillerTimerRef.current); fillerTimerRef.current = null; }
     if (fillerAudioRef.current) { fillerAudioRef.current.pause(); fillerAudioRef.current = null; }
@@ -267,6 +276,16 @@ export function useTextToSpeech() {
     });
   }), []);
 
+  // Limpeza da fala automática: modo "completa" = só o filtro clássico; modo
+  // "resumida" (padrão 2026-12-09) aplica também o heurístico local com estado
+  // do stream (listas capped + dedupe). dedupe=false em falas one-shot (vigia/
+  // Jarbas), onde repetir a mesma frase de antes é intencional (alerta novo).
+  const autoClean = useCallback((text: string, opts?: { dedupe?: boolean }) => {
+    const full = cleanForFullSpeech(text);
+    if (getTtsConfig().readMode !== "resumida") return full;
+    return condenseForSpeech(full, condenseRef.current, { dedupe: opts?.dedupe !== false });
+  }, []);
+
   // Loop do streaming: enquanto houver buffer, corta sentenças, gera áudio no
   // Phonon (fila serial do BFF) e toca EM ORDEM, esperando cada bloco terminar
   // (playAndWait). A geração do próximo só começa após o anterior tocar.
@@ -286,7 +305,7 @@ export function useTextToSpeech() {
           if (sentence) streamPendingRef.current = streamPendingRef.current.slice(sentence.length).trimStart();
         }
         if (!sentence) break;
-        const clean = cleanForFullSpeech(sentence);
+        const clean = autoClean(sentence);
         if (!clean) continue;
         try {
           const blob = await api.speechAudio(clean, ttsSpeechOpts());
@@ -319,7 +338,7 @@ export function useTextToSpeech() {
         if (speakable) setTimeout(() => { if (requestId === requestIdRef.current) void streamLoop(requestId); }, 0);
       }
     }
-  }, [playAndWait]);
+  }, [playAndWait, autoClean]);
 
   // Gera o próximo filler dinâmico (BFF: modelo rápido → frase → TTS). Usado
   // no arm (contexto = pedido do usuário) e a cada evento de atividade ao vivo
@@ -465,6 +484,12 @@ export function useTextToSpeech() {
       setSpeaking(false);
       return;
     }
+    // Modo resumida: se a resposta terminou no meio de uma lista truncada, o
+    // marcador "e mais N itens." pendente entra no buffer antes do flush final.
+    if (getTtsConfig().readMode === "resumida") {
+      const tail = flushCondenseState(condenseRef.current);
+      if (tail) streamPendingRef.current += (streamPendingRef.current.trim() ? "\n" : "") + tail;
+    }
     void streamLoop(requestIdRef.current);
   }, [streamLoop]);
 
@@ -474,6 +499,7 @@ export function useTextToSpeech() {
     streamPendingRef.current = "";
     streamInFenceRef.current = false;
     streamEndedRef.current = false;
+    condenseRef.current = createCondenseState(); // resposta nova: dedupe/listas zerados
     fillerArmedRef.current = false;
     if (fillerTimerRef.current) { clearInterval(fillerTimerRef.current); fillerTimerRef.current = null; }
     if (fillerAudioRef.current) { fillerAudioRef.current.pause(); fillerAudioRef.current = null; }
@@ -487,7 +513,7 @@ export function useTextToSpeech() {
     stop();
     const requestId = requestIdRef.current;
     setSpeaking(true);
-    const clean = cleanForFullSpeech(text);
+    const clean = autoClean(text, { dedupe: false });
     if (requestId !== requestIdRef.current || !clean) {
       if (requestId === requestIdRef.current) stop();
       return;
@@ -510,7 +536,7 @@ export function useTextToSpeech() {
       console.error(err);
       if (requestId === requestIdRef.current) stop();
     }
-  }, [stop]);
+  }, [stop, autoClean]);
 
   // Fala manual pelo botão da mensagem: resumo por modelo (residente), fallback
   // heurístico local. Clique na mesma fala = parar.

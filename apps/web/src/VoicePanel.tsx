@@ -7,7 +7,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Alert, Box, Button, Chip, CircularProgress, Divider, MenuItem, Slider, Stack, TextField, Tooltip, Typography } from "@mui/material";
 import { PlayArrowRounded, RestartAltRounded, SaveRounded, StopRounded } from "@mui/icons-material";
 import { api } from "./api";
-import { defaultTtsConfig, engineDefaultVoice, getTtsConfig, saveTtsConfig, type TtsConfig, type TtsEngine } from "./ttsConfig";
+import { defaultTtsConfig, engineDefaultVoice, getTtsConfig, saveTtsConfig, type SpeechReadMode, type TtsConfig, type TtsEngine } from "./ttsConfig";
 
 const SPEED_MARKS = [{ value: 0.5, label: "0,5×" }, { value: 1, label: "1×" }, { value: 1.5, label: "1,5×" }, { value: 2, label: "2×" }];
 const SAMPLE_TEXT = "Oi! Aqui fala a voz que você escolheu. Se ficou boa, é só salvar que o console inteiro passa a ler assim.";
@@ -118,6 +118,20 @@ export function VoicePanel() {
         <Typography sx={{ fontWeight: 600, mb: .5 }}>Velocidade — {draft.speed.toFixed(2).replace(".", ",")}×</Typography>
         <Slider value={draft.speed} min={0.5} max={2} step={0.05} marks={SPEED_MARKS} valueLabelDisplay="auto"
           valueLabelFormat={(value) => `${value.toFixed(2).replace(".", ",")}×`} onChange={(_event, value) => set({ speed: typeof value === "number" ? value : 1 })} />
+      </Box>
+      <Box>
+        <Typography sx={{ fontWeight: 600, mb: 1 }}>Modo de leitura das respostas</Typography>
+        <Stack direction="row" spacing={1}>
+          <Tooltip title="Fala só o que importa: descarta código/caminhos/hashes, resume listas longas, pula cortesia e repetições">
+            <Button variant={draft.readMode === "resumida" ? "contained" : "outlined"} onClick={() => set({ readMode: "resumida" as SpeechReadMode })}>Resumida</Button>
+          </Tooltip>
+          <Tooltip title="Comportamento antigo: lê o texto inteiro (pulando apenas código, tabelas e comandos)">
+            <Button variant={draft.readMode === "completa" ? "contained" : "outlined"} onClick={() => set({ readMode: "completa" as SpeechReadMode })}>Completa</Button>
+          </Tooltip>
+        </Stack>
+        <Typography variant="caption" sx={{ color: "text.secondary", display: "block", mt: .5 }}>
+          Vale para a leitura automática (streaming e fala de resposta inteira). O botão de ouvir de cada mensagem continua usando o resumo por IA.
+        </Typography>
       </Box>
       {draft.engine === "chatterbox" && <Stack direction={{ xs: "column", md: "row" }} spacing={2}>
         <TextField size="small" type="number" label="Seed (entonação fixa)" placeholder="aleatório" sx={{ maxWidth: 220 }}

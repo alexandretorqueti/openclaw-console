@@ -15,5 +15,8 @@
     "noEmit": true,
     "jsx": "react-jsx"
   },
-  "include": ["src"]
+  "include": ["src"],
+  // testes do condensador rodam via node --test no módulo compilado (padrão do
+  // projeto 2026-12-09); ficam fora do build/typecheck do app (sem @types/node)
+  "exclude": ["src/**/*.test.ts"]
 }
