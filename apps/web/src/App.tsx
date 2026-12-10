@@ -29,6 +29,8 @@ import { MultiColumnStream, useColumnLayout, useMeasuredHeight, type MultiColumn
 import { AttachmentPreviews } from "./AttachmentPreviews";
 import { useAttachments, type AttachmentItem } from "./attachments";
 import { parseVoiceCommand, parseConfirmReply, normalizeText } from "./voiceCommands";
+import { getTtsConfig } from "./ttsConfig";
+import { startWaitingMusic, stopWaitingMusic } from "./waitingMusic";
 import { applyDictationTextTransforms, createWakeGate, createWhisperDictation, dictationSupported, playMicWarmupTone, playVoiceBeep, stripWakeKeyword, type DictationOutcome, type WakeGate, type WhisperDictation } from "./dictation";
 
 const colors = ["#7c6df2", "#24b47e", "#f0a23a", "#4c9ffe", "#e06c9f", "#27b4c8"];
@@ -703,6 +705,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   useEffect(() => {
     if (prevTtsSpeakingRef.current && !ttsSpeaking && sendConfirmUntilRef.current > 0) {
       armConfirmDeadline(14_000);
+      playVoiceBeep("await");
       // (2026-12-10 10:11) O beep fixo de 900ms saiu: o "pode responder" agora é
       // o pip natural do fim do tom de aquecimento, disparado no onReady do mic —
       // ou seja, exatamente quando a calibração termina e a fala passa a contar.
@@ -716,6 +719,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     const kind = parseConfirmReply(applyDictationTextTransforms(utterance).trim());
     if (kind === "ok") {
       clearSendConfirm();
+      playVoiceBeep("sent");
       void onSpeakDetachedRef.current?.("enviando a mensagem");
       void submitDraft({ viaVoiceConfirm: true });
       return;
@@ -940,6 +944,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     } else {
       // Mostra o que o Whisper ouviu: sem isso, um gatilho mal transcrito
       // ("O concel" etc.) é invisível para quem usa.
+      playVoiceBeep("reject");
       setSttError('Gatilho não reconhecido. O microfone ouviu: "' + trimmed.slice(0, 60) + '"');
       return;
     }
@@ -1029,12 +1034,21 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   useEffect(() => {
     const finished = wasProcessingRef.current && !processing;
     wasProcessingRef.current = processing;
+    if (finished) playVoiceBeep("arrived");
     if (finished && autoResumeRef.current && micEnabled && !dictationRef.current?.isActive()) {
       autoResumeRef.current = false;
       void startListening();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [processing]);
+  // Trilha de espera (acessibilidade 2026-12-10): "musiquinha de elevador"
+  // enquanto o agente processa; pausa quando a voz fala para não brigar com a
+  // leitura; config na tela de Voz (waitingMusic).
+  useEffect(() => {
+    if (getTtsConfig().waitingMusic && processing && !ttsSpeaking) startWaitingMusic();
+    else stopWaitingMusic();
+  }, [processing, ttsSpeaking]);
+  useEffect(() => () => stopWaitingMusic(), []);
   useEffect(() => () => { intentionalStopRef.current = true; dictationRef.current?.stop(); dictationRef.current = null; stopWakeCountdown(); if (pulseTimerRef.current !== undefined) window.clearTimeout(pulseTimerRef.current); }, []);
   // Auto-liga a escuta ao abrir o chat (quando ocioso): com o gate de wake,
   // nada vai para a caixa sem "ei, console" — ligar o mic não gera envio
@@ -1240,7 +1254,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
               {screenshotBusy ? <CircularProgress size={18} thickness={5} /> : <PhotoCameraRounded fontSize="small" />}
             </IconButton>
           </Tooltip>
-          {micEnabled && <Tooltip title={sttError ?? (transcribing ? "Transcrevendo no Whisper…" : !dictationSupported() ? "Ditado por voz não suportado neste navegador" : !listening ? 'Ditar por voz — diga "ei, console" para começar e "enviar" para eu reler e confirmar; corrija com "apaga tudo" ou "volta duas palavras"; a voz obedece: diga "repita" e, após o bip, emende o pedido (ex.: "a parte final sem resumir")' : speakingPulse ? (wakeRemainingMs !== null ? "Entendi… (transcrevendo a pausa)" : "Ouvindo o gatilho…") : wakeRemainingMs !== null ? `Ouvindo — "enviar" relê e pede seu "ok"; "apaga tudo"/"volta N palavras" corrigem; "repita" + bip + pedido controla a voz (fecha em ${Math.ceil(wakeRemainingMs / 1000)}s)` : 'Ouvindo o gatilho: diga "ei, console"')}><span><Box className="mic-wrap">
+          {micEnabled && <Tooltip title={sttError ?? (transcribing ? "Transcrevendo no Whisper…" : !dictationSupported() ? "Ditado por voz não suportado neste navegador" : !listening ? 'Ditar por voz — diga "ei, console" ou "Jarbas" para começar e "enviar" para eu reler e confirmar; corrija com "apaga tudo" ou "volta duas palavras"; a voz obedece: diga "repita" e, após o bip, emende o pedido (ex.: "a parte final sem resumir")' : speakingPulse ? (wakeRemainingMs !== null ? "Entendi… (transcrevendo a pausa)" : "Ouvindo o gatilho…") : wakeRemainingMs !== null ? `Ouvindo — "enviar" relê e pede seu "ok"; "apaga tudo"/"volta N palavras" corrigem; "repita" + bip + pedido controla a voz (fecha em ${Math.ceil(wakeRemainingMs / 1000)}s)` : 'Ouvindo o gatilho: diga "ei, console" ou "Jarbas"')}><span><Box className="mic-wrap">
           {listening && wakeRemainingMs !== null && <CircularProgress className={wakeRemainingMs <= 10_000 ? "mic-countdown urgent" : "mic-countdown"} variant="determinate" size={46} thickness={3} value={(wakeRemainingMs / WAKE_WINDOW_MS) * 100} />}
           <IconButton type="button" className={listening ? (speakingPulse ? "mic-button listening speaking" : "mic-button listening") : "mic-button"} onClick={toggleListening} disabled={!dictationSupported() || transcribing} aria-label={listening ? "Parar ditado" : "Ditar por voz (ei, console)"}>{transcribing ? <CircularProgress size={20} /> : listening ? <StopCircleRounded /> : <MicRounded />}</IconButton>
           </Box></span></Tooltip>}
@@ -1699,18 +1713,33 @@ function ConsoleApp() {
     void loadSessions(target.id);
   }, [agentsByRecent, agentId, loadSessions]);
   // "abrir <nome>" — pula direto para a conversa mais recente do agente.
-  const openAgentChat = useCallback((name: string) => {
+  const openAgentChat = useCallback(async (name: string) => {
     const normalized = normalizeText(name);
     if (!normalized) return;
     const target = agents.find((agent) => {
       const candidate = normalizeText(agent.name ?? agent.id);
-      return candidate.includes(normalized) || normalized.includes(candidate);
+      return candidate.includes(normalized) || normalized.includes(candidate)
+        || normalized.split(/\s+/).some((word) => word.length > 2 && candidate.includes(word));
     });
-    if (!target || target.id === agentId) return;
+    if (!target) { void tts.speakDetached(`Nao encontrei o agente ${name}`); return; }
+    // Regra do Alexandre (2026-12-10): cair na ÚLTIMA sessão de CHAT do agente —
+    // nunca em sessão de trabalho do motor (dev-/analysis-/[TAREFA]), grupos,
+    // subtarefas ou helpdesk.
+    let best: ApiSession | undefined;
+    try {
+      const page = await api.sessions(target.id, 0, 50, "");
+      const isChatName = (session: ApiSession) => { const n = (session.label ?? session.title ?? session.key).trim().toLowerCase(); return !n.startsWith("dev-") && !n.startsWith("analysis-") && !n.startsWith("[tarefa]") && !n.startsWith("helpdesk"); };
+      best = page.sessions
+        .filter((session) => sessionAgentId(session) === target.id && !session.archived && !isGroupSession(session) && !isSubSession(session) && isChatName(session))
+        .sort((a, b) => Math.max(b.lastActivityAt ?? 0, b.updatedAt ?? 0) - Math.max(a.lastActivityAt ?? 0, a.updatedAt ?? 0))[0];
+    } catch { /* sem lista: só troca de agente */ }
+    const same = target.id === agentId;
     setAgentId(target.id);
     setView("conversations");
     void loadSessions(target.id);
-  }, [agents, agentId, loadSessions]);
+    if (best) setSessionKey(best.key);
+    void tts.speakDetached(best ? `Abrindo ${target.name ?? target.id}` : same ? `${target.name ?? target.id} ainda nao tem conversa de chat` : `Abrindo ${target.name ?? target.id}, chat novo`);
+  }, [agents, agentId, loadSessions, tts]);
   const renameSession = async (session: ApiSession) => { const label = window.prompt("Novo nome da sessão:", session.label ?? session.title)?.trim(); if (!label || label === (session.label ?? session.title)) return; try { await api.patchSession({ key: session.key, agentId: sessionAgentId(session), label }); setSessions((current) => current.map((item) => item.key === session.key ? { ...item, label, title: label } : item)); } catch (e) { setError(e instanceof Error ? e.message : String(e)); } };
   // Loop do vigia global: captura → envia na sessão dedicada → espera a resposta
   // chegar no HISTÓRICO da sessão (robusto a eventos SSE perdidos e runs longos)

@@ -4,7 +4,7 @@
 // (respostas, vigia, botão de cada mensagem). Amostra antes de salvar.
 // (2026-12-06, pedido do Alexandre)
 import { useEffect, useMemo, useState } from "react";
-import { Alert, Box, Button, Chip, CircularProgress, Divider, MenuItem, Slider, Stack, TextField, Tooltip, Typography } from "@mui/material";
+import { Alert, Box, Button, Chip, CircularProgress, Divider, FormControlLabel, MenuItem, Slider, Stack, Switch, TextField, Tooltip, Typography } from "@mui/material";
 import { PlayArrowRounded, RestartAltRounded, SaveRounded, StopRounded } from "@mui/icons-material";
 import { api } from "./api";
 import { defaultTtsConfig, engineDefaultVoice, getTtsConfig, saveTtsConfig, type TtsConfig, type TtsEngine } from "./ttsConfig";
@@ -119,6 +119,16 @@ export function VoicePanel() {
         <Slider value={draft.speed} min={0.5} max={2} step={0.05} marks={SPEED_MARKS} valueLabelDisplay="auto"
           valueLabelFormat={(value) => `${value.toFixed(2).replace(".", ",")}×`} onChange={(_event, value) => set({ speed: typeof value === "number" ? value : 1 })} />
       </Box>
+      <Box sx={{ maxWidth: 420 }}>
+        <Typography sx={{ fontWeight: 600, mb: .5 }}>Volume dos avisos sonoros — {Math.round(draft.alertVolume * 100)}%</Typography>
+        <Slider value={draft.alertVolume} min={0.05} max={0.5} step={0.01} valueLabelDisplay="auto"
+          valueLabelFormat={(value) => `${Math.round(value * 100)}%`} onChange={(_event, value) => set({ alertVolume: typeof value === "number" ? value : 0.18 })} />
+        <Typography variant="caption" sx={{ color: "text.secondary", display: "block" }}>
+          bipes do microfone: gatilho, &quot;pode falar&quot;, esperando OK, enviado, resposta chegou, recusa e erro.
+        </Typography>
+      </Box>
+      <FormControlLabel sx={{ maxWidth: 520 }} control={<Switch checked={draft.waitingMusic} onChange={(event) => set({ waitingMusic: event.target.checked })} />}
+        label={<Typography variant="body2">Trilha suave enquanto o agente processa (pausa quando a voz fala)</Typography>} />
       {draft.engine === "chatterbox" && <Stack direction={{ xs: "column", md: "row" }} spacing={2}>
         <TextField size="small" type="number" label="Seed (entonação fixa)" placeholder="aleatório" sx={{ maxWidth: 220 }}
           value={draft.seed ?? ""} onChange={(event) => {

@@ -5,6 +5,7 @@
 // UX preservada: fala rearma o timer de silêncio do composer, tempo máximo de
 // ciclo não deixa perder fala longa, e transformações de pontuação/comandos
 // continuam as mesmas.
+import { getTtsConfig } from "./ttsConfig";
 
 export type DictationOutcome = "command" | "appended" | "empty";
 
@@ -354,7 +355,7 @@ export function playMicWarmupTone(): (opts?: { silent?: boolean }) => void {
     osc.type = "sine";
     osc.frequency.value = 294;
     gain.gain.setValueAtTime(0.0001, t0);
-    gain.gain.exponentialRampToValueAtTime(0.022, t0 + 0.15);
+    gain.gain.exponentialRampToValueAtTime(Math.min(0.05, getTtsConfig().alertVolume * 0.25), t0 + 0.15);
     lfo.type = "sine";
     lfo.frequency.value = 1.6;
     lfoGain.gain.value = 0.008;
@@ -381,7 +382,7 @@ export function playMicWarmupTone(): (opts?: { silent?: boolean }) => void {
         pip.type = "sine";
         pip.frequency.value = 990;
         pipGain.gain.setValueAtTime(0.0001, t);
-        pipGain.gain.exponentialRampToValueAtTime(0.06, t + 0.02);
+        pipGain.gain.exponentialRampToValueAtTime(Math.min(0.14, getTtsConfig().alertVolume * 0.75), t + 0.02);
         pipGain.gain.exponentialRampToValueAtTime(0.0001, t + 0.12);
         pip.connect(pipGain).connect(ctx.destination);
         pip.start(t);
@@ -393,25 +394,42 @@ export function playMicWarmupTone(): (opts?: { silent?: boolean }) => void {
   }
 }
 
-export function playVoiceBeep(kind: "wake" | "cmd" = "wake") {
+// Vocabulário de alertas sonoros (acessibilidade, 2026-12-10): cada etapa do
+// fluxo de voz tem UM som próprio e inconfundível — quem não vê a tela sabe em
+// que fase está só de ouvir. Volume segue alertVolume da tela de Voz.
+export type VoiceEarcon =
+  | "wake"      // gatilho reconhecido, janela de ditado aberta
+  | "cmd"       // comando de voz aceito (repetir/ler…)
+  | "await"     // "Está OK?" terminou de falar — espera a resposta
+  | "sent"      // mensagem enviada
+  | "arrived"   // resposta chegou (antes da leitura)
+  | "reject"    // ouviu fala SEM o gatilho (sutil: "não pegou")
+  | "error";    // falha (rota/mic/gateway)
+export function playVoiceBeep(kind: VoiceEarcon = "wake") {
   try {
     beepCtx = beepCtx ?? new AudioContext();
     if (beepCtx.state === "suspended") void beepCtx.resume();
+    const vol = getTtsConfig().alertVolume;
     const t0 = beepCtx.currentTime + 0.02;
-    const blip = (freq: number, start: number, dur: number, vol: number) => {
+    const blip = (freq: number, start: number, dur: number, scale: number) => {
       const osc = beepCtx!.createOscillator();
       const gain = beepCtx!.createGain();
       osc.type = "sine";
       osc.frequency.value = freq;
       gain.gain.setValueAtTime(0.0001, start);
-      gain.gain.exponentialRampToValueAtTime(vol, start + 0.015);
+      gain.gain.exponentialRampToValueAtTime(Math.max(0.01, vol * scale), start + 0.015);
       gain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
       osc.connect(gain).connect(beepCtx!.destination);
       osc.start(start);
       osc.stop(start + dur + 0.02);
     };
-    if (kind === "wake") { blip(880, t0, 0.09, 0.07); blip(1320, t0 + 0.11, 0.10, 0.07); }
-    else { blip(660, t0, 0.08, 0.07); blip(660, t0 + 0.13, 0.10, 0.07); }
+    if (kind === "wake") { blip(880, t0, 0.09, 1); blip(1320, t0 + 0.11, 0.10, 1); }
+    else if (kind === "cmd") { blip(660, t0, 0.08, 1); blip(660, t0 + 0.13, 0.10, 1); }
+    else if (kind === "await") { blip(740, t0, 0.10, 0.9); blip(560, t0 + 0.14, 0.13, 0.9); } // pergunta: desce
+    else if (kind === "sent") { blip(620, t0, 0.07, 0.9); blip(830, t0 + 0.09, 0.07, 0.9); blip(1040, t0 + 0.18, 0.11, 1); } // sobe em tríade
+    else if (kind === "arrived") { blip(1180, t0, 0.06, 0.8); blip(1180, t0 + 0.10, 0.06, 0.8); blip(1180, t0 + 0.20, 0.08, 0.9); } // tuc-tuc-tuc
+    else if (kind === "reject") { blip(300, t0, 0.11, 0.5); } // thunk baixo e curto (sutil de propósito)
+    else { blip(240, t0, 0.13, 1); blip(200, t0 + 0.16, 0.15, 1); }
   } catch { /* feedback audível é opcional */ }
 }
 
@@ -493,7 +511,11 @@ function wakeTokenKind(token: string): "long" | "short" | null {
   // Garbos reais do Whisper p/ "console": concel/consel/consolle/cosole/concole...
   if (/^conso[lnr][aeoiu]?$/.test(s) || /^con[scz][oei]?ll?[aeiou]?e?$/.test(s) || /^c[ou]n[scz][oei]?ll?[aeiou]?e?$/.test(s) || /^c[o]s[oei]?ll?[aeiou]?e?$/.test(s) || /^conco?l[aeo]?e?$/.test(s) || /^ko?nso?l[aeo]?$/.test(s)) return "long";
   if (/^(cola|cula|colhe|concha|conca|quola)$/.test(s)) return "short";
+  // "Jarbas" (2026-12-10, acessibilidade): segundo gatilho. Garbos plausíveis do
+  // Whisper: jarbas/jalbas/xarbas/djarbas + "jarba" sem s final.
+  if (/^(?:j|x|dj|tch)[i]?ar[bvfh]?as?$/.test(s) && s.length >= 4) return "long";
+  if (/^(?:j|x)a?l[bv]?as$/.test(s) && s.length >= 5) return "long";
   return null;
 }
 
-const WAKE_EMBEDDED_RE = /\b(?:ei+|a[ií]+|ê|eh+|oi|ol[aá]|opa|hey|hai|tchau|ent[aã]o)\s*[,.:!?]*\s*(?:(?:o|a|os|as)\s*[,.:!?]*\s*)?(?:console|conso[ln][aeo]?|con[scz][oei]?ll?[aeo]?e?|c[oa]s[oei]?ll?[aeo]?e?|conco?l[aeo]?|cola)\b/iu;
+const WAKE_EMBEDDED_RE = /\b(?:ei+|a[ií]+|ê|eh+|oi|ol[aá]|opa|hey|hai|tchau|ent[aã]o)\s*[,.:!?]*\s*(?:(?:o|a|os|as)\s*[,.:!?]*\s*)?(?:console|conso[ln][aeo]?|con[scz][oei]?ll?[aeo]?e?|c[oa]s[oei]?ll?[aeo]?e?|conco?l[aeo]?|cola|jar(?:b|v)[aeo]s?|xarbas|jalbas)\b/iu;

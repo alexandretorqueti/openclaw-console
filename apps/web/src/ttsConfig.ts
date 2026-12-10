@@ -11,14 +11,19 @@ export interface TtsConfig {
   speed: number; // aplicado no player (playbackRate) — vale para qualquer motor
   seed?: number; // chatterbox: reproduz a mesma entonação
   language?: string; // chatterbox: código ISO 2 letras ("pt")
+  alertVolume: number; // 2026-12-10 acessibilidade: pico dos bipes/alertas sonoros (0,05–0,5)
+  waitingMusic: boolean; // 2026-12-10 acessibilidade: trilha suave enquanto o agente processa
 }
 
 const STORAGE_KEY = "openclaw-console.tts-config-v1";
 
-export const defaultTtsConfig = (): TtsConfig => ({ engine: "chatterbox", voice: "kaua.wav", speed: 1 });
+export const defaultTtsConfig = (): TtsConfig => ({ engine: "chatterbox", voice: "kaua.wav", speed: 1, alertVolume: 0.18, waitingMusic: true });
 
 export const clampSpeed = (value: number): number =>
   Number.isFinite(value) ? Math.min(2, Math.max(0.5, value)) : 1;
+
+export const clampAlertVolume = (value: number): number =>
+  Number.isFinite(value) ? Math.min(0.5, Math.max(0.05, value)) : 0.18;
 
 function normalize(raw: unknown): TtsConfig {
   const base = defaultTtsConfig();
@@ -28,7 +33,7 @@ function normalize(raw: unknown): TtsConfig {
   const voice = typeof r.voice === "string" && r.voice.trim() ? r.voice.trim() : base.voice;
   const seed = typeof r.seed === "number" && Number.isInteger(r.seed) && r.seed >= 0 ? r.seed : undefined;
   const language = typeof r.language === "string" && /^[a-z]{2}$/i.test(r.language.trim()) ? r.language.trim().toLowerCase() : undefined;
-  return { engine, voice, speed: clampSpeed(typeof r.speed === "number" ? r.speed : 1), ...(seed !== undefined ? { seed } : {}), ...(language ? { language } : {}) };
+  return { engine, voice, speed: clampSpeed(typeof r.speed === "number" ? r.speed : 1), alertVolume: clampAlertVolume(typeof r.alertVolume === "number" ? r.alertVolume : 0.18), waitingMusic: typeof r.waitingMusic === "boolean" ? r.waitingMusic : true, ...(seed !== undefined ? { seed } : {}), ...(language ? { language } : {}) };
 }
 
 // Voz padrão por motor quando a config não define (Débora só existe no Phonon).

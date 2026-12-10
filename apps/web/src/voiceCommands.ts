@@ -58,8 +58,11 @@ export function parseVoiceCommand(utterance: string): VoiceCommand {
   if (/^(?:volta|desfaz(?:e)?|defaz(?:e)?)$/.test(t)) return { type: "undoWords", count: 1 };
   if (/^(proximo|proxima|avancar|seguinte)\s+(chat|conversa)$/.test(t)) return { type: "nextChat" };
   if (/^(chat|conversa)\s+(anterior|voltar)$/.test(t)) return { type: "previousChat" };
-  const open = t.match(/^(abrir|abra|ir para|vai para|conversar com|trocar para|mudar para)\s+(.+)$/);
-  if (open) return { type: "openAgent", name: open[2].trim() };
+  // Troca de agente por voz (acessibilidade 2026-12-10): mais imperativos
+  // naturais ("abre", "troca para", "entra no") e no máximo 4 palavras de nome —
+  // fala longa começando com esses verbos continua sendo ditado normal.
+  const open = t.match(/^(abrir|abra|abre|acesse|acessa|conversar com|ir para|vai para|trocar? para|mudar? para|entra(?:[rs]? (?:no|na))?)\s+(?:o\s+|a\s+|no\s+|na\s+|em\s+)?(.+)$/);
+  if (open && open[2].trim().split(/\s+/).length <= 4) return { type: "openAgent", name: open[2].trim() };
   const speech = parseSpeechCommand(t);
   if (speech) return speech;
   return null;
@@ -133,3 +136,4 @@ export function parseConfirmReply(utterance: string): ConfirmReply {
   if (CONFIRM_OK_RE.test(t)) return "ok";
   return "edit";
 }
+
