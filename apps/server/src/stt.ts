@@ -16,6 +16,9 @@ export interface SttOptions {
   url?: string;
   /** Código de linguagem forçado na transcrição. Default: env OPENCLAW_STT_LANGUAGE ou "pt". */
   language?: string;
+  /** Hotwords p/ enviesar a decodificação em recortes curtos (gatilho isolado).
+   * Default: env OPENCLAW_STT_PROMPT ou HOTWORDS_DEFAULT; "" desliga. */
+  initialPrompt?: string;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
 }
@@ -44,6 +47,17 @@ export function sttExtensionFor(contentType: string | undefined): string {
   return EXTENSION_BY_MIME[mime] ?? "webm";
 }
 
+// (2026-12-10, acessibilidade) O Whisper, em recorte curto e sem contexto, troca
+// nome próprio raro por palavra comum — "Jarbas" virou "já rapazes" no gatilho.
+// initial_prompt é o mecanismo nativo de viés (hotwords) do faster-whisper; o
+// sentinel-whisper aceita o campo. Strings curtas e no estilo da frase real.
+export const STT_HOTWORDS_DEFAULT = "Vocabulário do sistema: ei, console; ei, Jarbas; enviar; remeter; repita; abre; técnico; DevOps; ok; está.";
+
+export function sttHotwords(explicit?: string): string {
+  const raw = explicit !== undefined ? explicit : process.env.OPENCLAW_STT_PROMPT;
+  return (raw ?? STT_HOTWORDS_DEFAULT).trim();
+}
+
 export function createSttTranscriber(options: SttOptions = {}) {
   const language = options.language?.trim() || process.env.OPENCLAW_STT_LANGUAGE?.trim() || "pt";
   const timeoutMs = options.timeoutMs ?? 30_000;
@@ -57,6 +71,8 @@ export function createSttTranscriber(options: SttOptions = {}) {
     const form = new FormData();
     form.append("file", new Blob([new Uint8Array(audio)], { type: contentType?.split(";")[0]?.trim() || "application/octet-stream" }), `ditado.${sttExtensionFor(contentType)}`);
     form.append("language", language);
+    const hotwords = sttHotwords(options.initialPrompt);
+    if (hotwords) form.append("initial_prompt", hotwords);
     let response: Response;
     try {
       response = await doFetch(`${baseUrl}/v1/audio/transcriptions`, {

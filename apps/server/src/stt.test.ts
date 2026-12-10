@@ -45,6 +45,30 @@ test("transcribe envia multipart com file+language e devolve texto limpo", async
   assert.equal(capturedForm?.get("language"), "pt");
 });
 
+test("transcribe envia hotwords via initial_prompt (gatilho em recorte curto)", async () => {
+  let capturedForm: FormData | undefined;
+  const transcribe = createSttTranscriber({
+    url: "http://whisper.test",
+    fetchImpl: async (_url, init) => {
+      capturedForm = init?.body as FormData;
+      return new Response(JSON.stringify({ text: "ok" }), { status: 200 });
+    },
+  });
+  await transcribe(Buffer.from("x"), "audio/webm");
+  assert.ok(String(capturedForm?.get("initial_prompt") ?? "").includes("Jarbas"));
+  // override por env/option e desligamento com ""
+  const off = createSttTranscriber({
+    url: "http://whisper.test",
+    initialPrompt: "",
+    fetchImpl: async (_url, init) => {
+      capturedForm = init?.body as FormData;
+      return new Response(JSON.stringify({ text: "ok" }), { status: 200 });
+    },
+  });
+  await off(Buffer.from("x"), "audio/webm");
+  assert.equal(capturedForm?.get("initial_prompt"), null);
+});
+
 test("transcribe propaga erro do upstream com status", async () => {
   const transcribe = createSttTranscriber({
     url: "http://whisper.test",
