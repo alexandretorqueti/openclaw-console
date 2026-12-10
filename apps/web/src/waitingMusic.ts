@@ -19,6 +19,23 @@ export const WAITING_TRACKS: ReadonlyArray<{ file: string; title: string }> = [
   { file: "/music/mozart-sonata14.mp3", title: "Mozart — Sonata No. 14" },
 ];
 
+export type WaitingMusicState = "playing" | "paused" | "stopped";
+let musicState: WaitingMusicState = "stopped";
+const stateListeners = new Set<(s: WaitingMusicState) => void>();
+function setMusicState(next: WaitingMusicState) {
+  if (musicState === next) return;
+  musicState = next;
+  for (const cb of stateListeners) { try { cb(next); } catch { /* ouvinte teimoso */ } }
+}
+export function waitingMusicState(): WaitingMusicState { return musicState; }
+// (16:01) A bailarinha do rodapé escuta aqui: dança quando toca, congela na
+// pose quando a voz fala por cima, sai de cena quando a trilha acaba.
+export function subscribeWaitingMusic(cb: (s: WaitingMusicState) => void): () => void {
+  stateListeners.add(cb);
+  cb(musicState);
+  return () => stateListeners.delete(cb);
+}
+
 let el: HTMLAudioElement | null = null;
 let currentIndex = -1;
 let synthTimer: number | null = null; // fallback (lote 1)
@@ -85,17 +102,20 @@ export function startWaitingMusic(force = false): void {
   const audio = el;
   audio.addEventListener("error", () => { if (el === audio) startSynthFallback(); });
   audio.play().catch(() => { if (el === audio) startSynthFallback(); });
+  setMusicState("playing");
 }
 
 // pausa (voz foi falar por cima) — mantém posição
-export function pauseWaitingMusic(): void { if (el) el.pause(); stopSynthFallback(); }
+export function pauseWaitingMusic(): void { if (el) el.pause(); stopSynthFallback(); setMusicState("paused"); }
 export function resumeWaitingMusic(): void {
-  if (el) { el.volume = musicGainScale(); void el.play().catch(() => startSynthFallback()); return; }
+  if (el) { el.volume = musicGainScale(); void el.play().catch(() => startSynthFallback()); setMusicState("playing"); return; }
   if (synthTimer === null) startSynthFallback();
+  setMusicState("playing");
 }
 export function stopWaitingMusic(): void {
   if (el) { el.pause(); el.src = ""; el = null; }
   currentIndex = -1;
   stopSynthFallback();
+  setMusicState("stopped");
 }
 export function waitingMusicPlaying(): boolean { return el !== null || synthTimer !== null; }

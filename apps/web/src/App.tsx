@@ -31,6 +31,7 @@ import { useAttachments, type AttachmentItem } from "./attachments";
 import { parseVoiceCommand, parseConfirmReply, normalizeText, hasRealWords } from "./voiceCommands";
 import { getTtsConfig } from "./ttsConfig";
 import { startWaitingMusic, stopWaitingMusic, pauseWaitingMusic, resumeWaitingMusic } from "./waitingMusic";
+import { Bailarina } from "./Bailarina";
 import { applyDictationTextTransforms, createWakeGate, createWhisperDictation, dictationSupported, playMicWarmupTone, playVoiceBeep, stripWakeKeyword, type DictationOutcome, type WakeGate, type WhisperDictation } from "./dictation";
 
 const colors = ["#7c6df2", "#24b47e", "#f0a23a", "#4c9ffe", "#e06c9f", "#27b4c8"];
@@ -2383,6 +2384,7 @@ function ConsoleApp() {
         ? `Liberando memória no servidor local para carregar ${modelPrep.modelId}…${modelPrep.detail ? ` (${modelPrep.detail})` : ""}`
         : `Carregando o modelo ${modelPrep.modelId} no servidor local… isso pode levar alguns minutos.`}
     </Alert>}
+    <Bailarina />
     <Tooltip title={themeName === "escuro" ? "Tema claro" : "Tema escuro"}><IconButton className="theme-toggle" onClick={() => setThemeName(themeName === "escuro" ? "claro" : "escuro")}>{themeName === "escuro" ? <LightModeRounded /> : <DarkModeRounded />}</IconButton></Tooltip>
   </Box></MessageSpeechContext.Provider>;
 }

@@ -566,3 +566,37 @@ body:has(.MuiCssBaseline-root), body { background: #0b1020; }
 .provider-log-line { display: inline; color: #cfe0f1; }
 .provider-log-stderr { color: #ff9b8a; }
 .provider-log-ts { color: #6a7f96; }
+
+/* ── Bailarinha do rodapé (trilha de espera, 2026-12-10) ───────────────────
+   Aparece só quando a musiquinha de espera existe: atravessa o rodapé dançando
+   (ida espelhada p/ frente, volta no sentido natural do emoji), congela na pose
+   quando a voz fala por cima e sai de cena com fade quando a trilha acaba. */
+.bailarina {
+  position: fixed; left: 0; bottom: 10px; z-index: 45; pointer-events: none;
+  font-size: 30px; line-height: 1; filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.45));
+  opacity: 0; transition: opacity 0.45s ease;
+  animation: bailarina-passeio 15s linear infinite;
+}
+.bailarina.tocando { opacity: 1; }
+.bailarina.pausada { opacity: 0.9; animation-play-state: paused; }
+.bailarina.pausada .bailarina-corpo, .bailarina.pausada .bailarina-nota { animation-play-state: paused; }
+.bailarina.fora { opacity: 0; animation-play-state: paused; }
+.bailarina-corpo { display: inline-block; transform-origin: 50% 90%; animation: bailarina-danca 0.62s ease-in-out infinite alternate; }
+.bailarina-nota { position: absolute; left: 55%; bottom: 72%; font-size: 14px; opacity: 0; animation: bailarina-nota 1.9s ease-out infinite; }
+@keyframes bailarina-passeio {
+  0% { transform: translateX(12px) scaleX(-1); }
+  49.9% { transform: translateX(calc(100vw - 58px)) scaleX(-1); }
+  50% { transform: translateX(calc(100vw - 58px)) scaleX(1); }
+  99.9% { transform: translateX(12px) scaleX(1); }
+  100% { transform: translateX(12px) scaleX(-1); }
+}
+@keyframes bailarina-danca {
+  from { transform: rotate(-10deg) translateY(0); }
+  to { transform: rotate(10deg) translateY(-4px); }
+}
+@keyframes bailarina-nota {
+  0% { opacity: 0; transform: translate(0, 0) scale(0.6); }
+  15% { opacity: 0.85; }
+  100% { opacity: 0; transform: translate(14px, -26px) scale(1.1); }
+}
+@media (prefers-reduced-motion: reduce) { .bailarina { display: none; } }
