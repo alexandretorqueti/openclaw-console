@@ -53,3 +53,33 @@ test("variants homofônicas do gatilho", () => {
   assert.equal(speech("outra vez")?.type, "speech");
   assert.equal(speech("leia na integra")?.type, "speech");
 });
+
+// Confirmação de envio por voz (Alexandre, 2026-12-09, 22:53): depois do
+// "enviar", a voz pergunta "Está OK?" — ok envia, leia relê, não cancela,
+// qualquer outra coisa corrige o rascunho.
+import { parseConfirmReply } from "./voiceCommands.js";
+
+test("confirmação: variações de sim", () => {
+  for (const u of ["Ok.", "tá ok", "ta bom", "pode", "pode mandar", "sim", "manda", "envia", "claro", "é isso", "bora"]) {
+    assert.equal(parseConfirmReply(u), "ok", u);
+  }
+});
+
+test("confirmação: LEIA relê e re-pergunta", () => {
+  for (const u of ["leia", "Leia.", "lê de novo", "le de novo", "de novo", "pode ler", "repita", "fala outra vez"]) {
+    assert.equal(parseConfirmReply(u), "read", u);
+  }
+});
+
+test("confirmação: não/cancela desiste sem enviar", () => {
+  for (const u of ["não", "nao", "não envia", "cancela", "deixa pra lá", "esquece"]) {
+    assert.equal(parseConfirmReply(u), "cancel", u);
+  }
+});
+
+test("confirmação: o resto é correção do rascunho", () => {
+  assert.equal(parseConfirmReply("troca cinco por seis"), "edit");
+  assert.equal(parseConfirmReply("menciona o prazo também"), "edit");
+  assert.equal(parseConfirmReply("sim mas fala do orçamento"), "edit"); // "sim" + contexto = correção
+  assert.equal(parseConfirmReply(""), "edit");
+});

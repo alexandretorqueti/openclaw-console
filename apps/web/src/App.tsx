@@ -28,7 +28,7 @@ import { MessageSpeechButton, MessageSpeechContext } from "./MessageSpeech";
 import { MultiColumnStream, useColumnLayout, useMeasuredHeight, type MultiColumnStreamHandle } from "./MultiColumnStream";
 import { AttachmentPreviews } from "./AttachmentPreviews";
 import { useAttachments, type AttachmentItem } from "./attachments";
-import { parseVoiceCommand, normalizeText } from "./voiceCommands";
+import { parseVoiceCommand, parseConfirmReply, normalizeText } from "./voiceCommands";
 import { applyDictationTextTransforms, createWakeGate, createWhisperDictation, dictationSupported, playVoiceBeep, stripWakeKeyword, type DictationOutcome, type WakeGate, type WhisperDictation } from "./dictation";
 
 const colors = ["#7c6df2", "#24b47e", "#f0a23a", "#4c9ffe", "#e06c9f", "#27b4c8"];
@@ -604,10 +604,13 @@ async function resetSessionContext(key: string): Promise<void> {
   } catch { /* rede caiu? próximo ciclo tenta de novo */ }
 }
 
-function ChatPane({ agent, session, messages, loading, processing, streamText, sendShortcut, models, initialDraft = "", onDraftChange, mobile = false, onToggleChats, onShortcutChange, onSend, onModelChange, onAbort, onFork, onShowDetails, ttsEnabled = false, ttsSpeaking = false, ttsSupported = false, onToggleTts, micEnabled = true, onToggleMic, vramVisible = false, vramEnabled = true, onToggleVram, onVoiceNavigate, onVoiceOpenAgent, onVoiceSpeech }: {
+function ChatPane({ agent, session, messages, loading, processing, streamText, sendShortcut, models, initialDraft = "", onDraftChange, mobile = false, onToggleChats, onShortcutChange, onSend, onModelChange, onAbort, onFork, onShowDetails, ttsEnabled = false, ttsSpeaking = false, ttsSupported = false, onToggleTts, micEnabled = true, onToggleMic, vramVisible = false, vramEnabled = true, onToggleVram, onSpeakText, onSpeakDetached, onVoiceNavigate, onVoiceOpenAgent, onVoiceSpeech }: {
   agent?: ApiAgent; session?: ApiSession; messages: ApiMessage[]; loading: boolean; processing: boolean; streamText: string; sendShortcut: SendShortcut;
-  models: ApiModel[]; initialDraft?: string; onDraftChange: (text: string) => void; mobile?: boolean; onToggleChats: () => void; onShortcutChange: (shortcut: SendShortcut) => void; onSend: (message: string, attachments?: AttachmentItem[]) => Promise<void>; onModelChange: (modelRef: string) => Promise<void>; onAbort: () => Promise<void>; onFork: () => void; onShowDetails: () => void;
+  models: ApiModel[]; initialDraft?: string; onDraftChange: (text: string) => void; mobile?: boolean; onToggleChats: () => void; onShortcutChange: (shortcut: SendShortcut) => void; onSend: (message: string, attachments?: AttachmentItem[], opts?: { viaVoiceConfirm?: boolean }) => Promise<void>; onModelChange: (modelRef: string) => Promise<void>; onAbort: () => Promise<void>; onFork: () => void; onShowDetails: () => void;
   ttsEnabled?: boolean; ttsSpeaking?: boolean; ttsSupported?: boolean; onToggleTts?: () => void;
+  // Fala com cancelamento pelo hook (pergunta "Está OK?") e fala transitória de
+  // cortesia ("enviando a mensagem") — confirmação de envio por voz, 2026-12-09.
+  onSpeakText?: (text: string) => void; onSpeakDetached?: (text: string) => void;
   micEnabled?: boolean; onToggleMic?: () => void;
   vramVisible?: boolean; vramEnabled?: boolean; onToggleVram?: () => void;
   onVoiceNavigate?: (direction: "next" | "previous") => void;
@@ -663,6 +666,55 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   const clearSpeechFollow = () => {
     speechFollowUntilRef.current = 0;
     if (speechFollowTimerRef.current !== undefined) { window.clearTimeout(speechFollowTimerRef.current); speechFollowTimerRef.current = undefined; }
+  };
+  // Confirmação de envio em dois tempos (Alexandre, 2026-12-09, 22:53): "enviar"
+  // não manda mais direto — a voz relê o rascunho e pergunta "Está OK?", e a
+  // próxima fala é a RESPOSTA: "ok/manda/pode" envia; "leia/de novo" relê e
+  // re-pergunta; "não/cancela" desiste (rascunho fica); qualquer outra coisa é
+  // instrução de correção (4B via /api/voice-quick "edit"). Silêncio até a
+  // janela expirar = cancela — nada sai sem um "sim" falado.
+  const onSpeakTextRef = useRef(onSpeakText);
+  onSpeakTextRef.current = onSpeakText;
+  const onSpeakDetachedRef = useRef(onSpeakDetached);
+  onSpeakDetachedRef.current = onSpeakDetached;
+  const sendConfirmUntilRef = useRef(0);
+  const sendConfirmTimerRef = useRef<number | undefined>(undefined);
+  const clearSendConfirm = () => {
+    sendConfirmUntilRef.current = 0;
+    if (sendConfirmTimerRef.current !== undefined) { window.clearTimeout(sendConfirmTimerRef.current); sendConfirmTimerRef.current = undefined; }
+  };
+  const askSendConfirm = (text: string) => {
+    const toRead = text.length > 500 ? `${text.slice(0, 500)} …o resto não vou ler` : text;
+    // janela conta a LEITURA também: ~90ms por caractere + 12s para responder.
+    const windowMs = 12_000 + Math.min(90 * toRead.length, 60_000);
+    sendConfirmUntilRef.current = Date.now() + windowMs;
+    if (sendConfirmTimerRef.current !== undefined) window.clearTimeout(sendConfirmTimerRef.current);
+    sendConfirmTimerRef.current = window.setTimeout(() => { sendConfirmUntilRef.current = 0; sendConfirmTimerRef.current = undefined; }, windowMs);
+    void onSpeakTextRef.current?.(`${toRead} Está OK?`);
+  };
+  const handleSendConfirmReply = async (utterance: string): Promise<void> => {
+    const text = (draftRef.current || "").trim();
+    if (!text) { clearSendConfirm(); return; }
+    const kind = parseConfirmReply(applyDictationTextTransforms(utterance).trim());
+    if (kind === "ok") {
+      clearSendConfirm();
+      void onSpeakDetachedRef.current?.("enviando a mensagem");
+      void submitDraft({ viaVoiceConfirm: true });
+      return;
+    }
+    if (kind === "read") { playVoiceBeep("cmd"); askSendConfirm(text); return; }
+    if (kind === "cancel") {
+      clearSendConfirm();
+      void onSpeakDetachedRef.current?.("deixei aqui na caixa");
+      return;
+    }
+    // Correção: o 4B reescreve o rascunho com o ditado; re-leio e re-pergunto.
+    const fixed = await api.voiceQuick("edit", { texto: text, fala: utterance.slice(0, 1200) });
+    if (!sendConfirmUntilRef.current) return; // janela fechou enquanto o 4B pensava
+    const next = fixed && fixed !== text && fixed.length <= text.length * 2 + 300 ? fixed : text;
+    draftRef.current = next;
+    updateDraft(next);
+    askSendConfirm(next || text);
   };
   // Timer do "Enter com debounce": no modo ctrl-enter, Enter quebra linha; se o
   // usuário não digitar mais nada em 1s, a mensagem é enviada automaticamente.
@@ -763,7 +815,13 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
       if (voiceCommand.type === "send") {
         wakeGateRef.current?.close(); // próximo ditado pede novo "ei, console"
         const currentText = (draftRef.current || "").trim();
-        if (currentText) void submitDraft();
+        if (currentText && ttsEnabled && onSpeakTextRef.current) {
+          // Confirmar por voz antes de mandar (2026-12-09): sem TTS ligado,
+          // continua o envio direto de sempre.
+          playVoiceBeep("cmd");
+          clearSpeechFollow();
+          askSendConfirm(currentText);
+        } else if (currentText) void submitDraft();
       } else if (voiceCommand.type === "nextChat") {
         onVoiceNavigateRef.current?.("next");
       } else if (voiceCommand.type === "previousChat") {
@@ -817,6 +875,12 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     const trimmed = raw.trim();
     if (!trimmed) {
       setSttError("O microfone gravou, mas nenhuma fala foi detectada — verifique o volume/dispositivo de entrada do microfone.");
+      return;
+    }
+    // Janela de confirmação de envio (2026-12-09): se a voz perguntou "Está OK?",
+    // a fala seguinte é a RESPOSTA — vale "enviar" de novo (vira "ok").
+    if (sendConfirmUntilRef.current && Date.now() < sendConfirmUntilRef.current) {
+      void handleSendConfirmReply(trimmed);
       return;
     }
     // Comandos PUROS ("enviar"/"envio", "apaga tudo", "volta duas palavras")
@@ -888,7 +952,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     setListening(true);
     startWakeCountdown();
   };
-  const stopListening = () => { intentionalStopRef.current = true; clearSpeechFollow(); wakeGateRef.current?.close(); stopWakeCountdown(); autoResumeRef.current = false; dictationRef.current?.stop(); dictationRef.current = null; setListening(false); };
+  const stopListening = () => { intentionalStopRef.current = true; clearSpeechFollow(); clearSendConfirm(); wakeGateRef.current?.close(); stopWakeCountdown(); autoResumeRef.current = false; dictationRef.current?.stop(); dictationRef.current = null; setListening(false); };
   const toggleListening = () => { if (dictationRef.current?.isActive()) stopListening(); else void startListening(); };
   // Mic desativado no topo da página: interrompe o ditado em andamento imediatamente.
   useEffect(() => {
@@ -952,8 +1016,9 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [busy, loading, session, micEnabled]);
 
-  const submitDraft = async () => {
+  const submitDraft = async (opts?: { viaVoiceConfirm?: boolean }) => {
     clearEnterDebounce();
+    clearSendConfirm();
     // Enviar fecha a janela de ditado; o mic continua armado (próximo texto
     // pede o gatilho "ei, console" de novo).
     wakeGateRef.current?.close();
@@ -967,7 +1032,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     onDraftChange("");
     streamRef.current?.stickToEnd();
     try {
-      await onSend(text || "(anexo)", pendingAttachments.length > 0 ? pendingAttachments : undefined);
+      await onSend(text || "(anexo)", pendingAttachments.length > 0 ? pendingAttachments : undefined, opts?.viaVoiceConfirm ? { viaVoiceConfirm: true } : undefined);
       attachments.clear(); // só libera as previews (e os objectURLs) após o envio terminar
     } catch (e) {
       // Falha de envio: devolve o rascunho e mantém os anexos para nova tentativa.
@@ -1060,7 +1125,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
           {attachments.error && <Typography variant="caption" color="error" role="alert" className="attachment-error">{attachments.error}</Typography>}
         </Box>
       )}
-      <TextField inputRef={textareaInputRef} multiline maxRows={5} fullWidth onPaste={handleComposerPaste} placeholder={loading ? "Carregando histórico…" : busy ? `Escreva aqui (o envio só habilita quando ${agent.name} terminar)…` : `Conversar com ${agent.name} nesta sessão…`} disabled={false} value={draft} onChange={(e) => updateDraft(e.target.value)} minRows={1} variant="standard" InputProps={{ disableUnderline: true }} onFocus={() => { /* mic pode continuar armado: sem auto-envio, digitar é seguro */ }} onKeyDown={(event) => {
+      <TextField inputRef={textareaInputRef} multiline maxRows={5} fullWidth onPaste={handleComposerPaste} placeholder={loading ? "Carregando histórico…" : busy ? `Escreva aqui (o envio só habilita quando ${agent.name} terminar)…` : `Conversar com ${agent.name} nesta sessão…`} disabled={false} value={draft} onChange={(e) => { clearSendConfirm(); updateDraft(e.target.value); }} minRows={1} variant="standard" InputProps={{ disableUnderline: true }} onFocus={() => { /* mic pode continuar armado: sem auto-envio, digitar é seguro */ }} onKeyDown={(event) => {
       // Regra única de envio, fiel ao atalho configurado:
       //  - "enter": Enter envia; Shift+Enter quebra linha.
       //  - "ctrl-enter": Ctrl/Cmd+Enter envia; Enter quebra linha.
@@ -1130,7 +1195,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
               {screenshotBusy ? <CircularProgress size={18} thickness={5} /> : <PhotoCameraRounded fontSize="small" />}
             </IconButton>
           </Tooltip>
-          {micEnabled && <Tooltip title={sttError ?? (transcribing ? "Transcrevendo no Whisper…" : !dictationSupported() ? "Ditado por voz não suportado neste navegador" : !listening ? 'Ditar por voz — diga "ei, console" para começar e "enviar" para mandar; corrija com "apaga tudo" ou "volta duas palavras"; a voz obedece: diga "repita" e, após o bip, emende o pedido (ex.: "a parte final sem resumir")' : speakingPulse ? (wakeRemainingMs !== null ? "Entendi… (transcrevendo a pausa)" : "Ouvindo o gatilho…") : wakeRemainingMs !== null ? `Ouvindo — "enviar" manda; "apaga tudo"/"volta N palavras" corrigem; "repita" + bip + pedido controla a voz (fecha em ${Math.ceil(wakeRemainingMs / 1000)}s)` : 'Ouvindo o gatilho: diga "ei, console"')}><span><Box className="mic-wrap">
+          {micEnabled && <Tooltip title={sttError ?? (transcribing ? "Transcrevendo no Whisper…" : !dictationSupported() ? "Ditado por voz não suportado neste navegador" : !listening ? 'Ditar por voz — diga "ei, console" para começar e "enviar" para eu reler e confirmar; corrija com "apaga tudo" ou "volta duas palavras"; a voz obedece: diga "repita" e, após o bip, emende o pedido (ex.: "a parte final sem resumir")' : speakingPulse ? (wakeRemainingMs !== null ? "Entendi… (transcrevendo a pausa)" : "Ouvindo o gatilho…") : wakeRemainingMs !== null ? `Ouvindo — "enviar" relê e pede seu "ok"; "apaga tudo"/"volta N palavras" corrigem; "repita" + bip + pedido controla a voz (fecha em ${Math.ceil(wakeRemainingMs / 1000)}s)` : 'Ouvindo o gatilho: diga "ei, console"')}><span><Box className="mic-wrap">
           {listening && wakeRemainingMs !== null && <CircularProgress className={wakeRemainingMs <= 10_000 ? "mic-countdown urgent" : "mic-countdown"} variant="determinate" size={46} thickness={3} value={(wakeRemainingMs / WAKE_WINDOW_MS) * 100} />}
           <IconButton type="button" className={listening ? (speakingPulse ? "mic-button listening speaking" : "mic-button listening") : "mic-button"} onClick={toggleListening} disabled={!dictationSupported() || transcribing} aria-label={listening ? "Parar ditado" : "Ditar por voz (ei, console)"}>{transcribing ? <CircularProgress size={20} /> : listening ? <StopCircleRounded /> : <MicRounded />}</IconButton>
           </Box></span></Tooltip>}
@@ -1292,8 +1357,8 @@ function ConsoleApp() {
   ttsFlushRef.current = tts.flushStream;
   const ttsResetRef = useRef(tts.resetStream);
   ttsResetRef.current = tts.resetStream;
-  const ttsArmRef = useRef(tts.armFiller);
-  ttsArmRef.current = tts.armFiller;
+  const ttsGetTextRef = useRef(tts.getStreamText);
+  ttsGetTextRef.current = tts.getStreamText;
   // Valor do contexto de fala por mensagem (botão em cada bolha de resposta).
   const speechValue = useMemo(() => ({ activity: tts.activity, speakMessage: tts.speakMessage }), [tts.activity, tts.speakMessage]);
   const [micEnabled, setMicEnabled] = useState<boolean>(loadMicEnabled);
@@ -1524,7 +1589,7 @@ function ConsoleApp() {
     if (agentId) void loadSessions(agentId);
   }, [agentId, loadSessions]);
   useEffect(() => { initialRestoreRef.current = false; }, []);
-  useEffect(() => { if (sessionKey && selectedSessionAgentId) lastSessionByAgentRef.current.set(selectedSessionAgentId, sessionKey); setMessages(optimisticMessagesRef.current.get(sessionKey) ?? []); setSessionId(undefined); setStreamText(""); setRunId(undefined); ttsResetRef.current(); const active = processingBySessionRef.current.get(sessionKey) ?? Boolean(selectedSession?.hasActiveRun); setProcessing(active); if (sessionKey && selectedSessionAgentId) void loadHistory(sessionKey, selectedSessionAgentId); }, [sessionKey, selectedSessionAgentId, loadHistory]);
+  useEffect(() => { if (sessionKey && selectedSessionAgentId) lastSessionByAgentRef.current.set(selectedSessionAgentId, sessionKey); setMessages(optimisticMessagesRef.current.get(sessionKey) ?? []); setSessionId(undefined); setStreamText(""); setRunId(undefined); ttsResetRef.current(); stopRunMonitor(); const active = processingBySessionRef.current.get(sessionKey) ?? Boolean(selectedSession?.hasActiveRun); setProcessing(active); if (sessionKey && selectedSessionAgentId) void loadHistory(sessionKey, selectedSessionAgentId); }, [sessionKey, selectedSessionAgentId, loadHistory]);
   // Ao abrir uma sessão, marcar como lida (o Gateway seta lastReadAt; novas respostas voltam a notificar)
   useEffect(() => { const item = notificationsRef.current.find((n) => n.session.key === sessionKey); if (item) void markNotificationsRead([item.session]); }, [sessionKey, markNotificationsRead]);
   // Reconciliação periódica das notificações (fonte da verdade é o Gateway)
@@ -1532,11 +1597,45 @@ function ConsoleApp() {
   const recoverGatewayStatus = useCallback(() => { if (statusProbeRef.current) return statusProbeRef.current; const probe = (async () => { try { const nextStatus = await api.status(); const reconnected = !gatewayConnectedRef.current && nextStatus.connected; gatewayConnectedRef.current = nextStatus.connected; setStatus(nextStatus); if (reconnected) await loadRoot(); return nextStatus.connected; } catch { gatewayConnectedRef.current = false; return false; } finally { statusProbeRef.current = undefined; } })(); statusProbeRef.current = probe; return probe; }, [loadRoot]);
   useEffect(() => { let cancelled = false; let timer: ReturnType<typeof setTimeout> | undefined; const probe = async () => { const online = await recoverGatewayStatus(); if (!cancelled) timer = setTimeout(() => void probe(), online ? 30_000 : 4_000); }; timer = setTimeout(() => void probe(), 4_000); const wake = () => { if (document.visibilityState === "visible") void recoverGatewayStatus(); }; window.addEventListener("online", wake); document.addEventListener("visibilitychange", wake); return () => { cancelled = true; if (timer) clearTimeout(timer); window.removeEventListener("online", wake); document.removeEventListener("visibilitychange", wake); }; }, [recoverGatewayStatus]);
   useEffect(() => api.events({ onOpen: () => { void recoverGatewayStatus(); }, onError: () => { void recoverGatewayStatus(); }, onModel: (event) => { setModelPrep(event.stage === "ready" || event.stage === "failed" ? null : { modelId: event.modelId, stage: event.stage, ...(event.detail ? { detail: event.detail } : {}) }); }, onStatus: (nextStatus) => { const reconnected = !gatewayConnectedRef.current && nextStatus.connected; gatewayConnectedRef.current = nextStatus.connected; setStatus(nextStatus); if (reconnected) void loadRoot(); }, onSessions: (event) => { const key = event.sessionKey ?? event.session?.key; if (!key) return; if (key === vigiaSessionKeyRef.current) vigiaWakeup(); if (event.reason === "delete") { pendingNotificationsRef.current.delete(key); setSessions((current) => current.filter((session) => session.key !== key)); processingBySessionRef.current.delete(key); refreshProcessingAgents(); if (currentSessionKeyRef.current === key) { setSessionKey(""); void loadSessions(agentId); } return; } if (!event.session) return; const session = event.session; if (session.hasActiveRun) { /* agente (ainda) processando: esconde a notificação visível, mas NÃO descarta a pendência — o broadcast pós-persistência do Gateway pode chegar com hasActiveRun=true mesmo após o final; a promoção é confirmada via API (promotePendingWhenStopped) */ setNotifications((current) => current.filter((item) => item.session.key !== key)); } else if (session.unread && !session.archived && currentSessionKeyRef.current !== key) { /* (a)(c)(d) parou, não lida, sessão não aberta: promove a pendência (texto final real) ou cria com preview do servidor */ const pending = pendingNotificationsRef.current.get(key); pendingNotificationsRef.current.delete(key); if (pending) { pushNotification(pending); } else { const preview = (session.lastMessagePreview ?? "").trim(); if (preview) { const agent = agentsRef.current.find((a) => a.id === session.agentId); pushNotification({ session: { ...session, unread: true }, agent: agent ?? { id: session.agentId, name: session.agentId, isDefault: false, status: "unknown" as const } }); } } } else { pendingNotificationsRef.current.delete(key); setNotifications((current) => current.filter((item) => item.session.key !== key)); } processingBySessionRef.current.set(key, session.hasActiveRun); refreshProcessingAgents(); const sessionActivity = Math.max(typeof event.session.lastActivityAt === "number" ? event.session.lastActivityAt : 0, typeof event.session.updatedAt === "number" ? event.session.updatedAt : 0); if (sessionActivity > 0) { const activityAgentId = event.session.agentId; setAgentLastActivity((current) => (current[activityAgentId] ?? 0) < sessionActivity ? { ...current, [activityAgentId]: sessionActivity } : current); } if (event.session.agentId !== agentId) return; setSessions((current) => { const index = current.findIndex((session) => session.key === key); if (index < 0) return [event.session!, ...current]; const next = [...current]; next[index] = { ...current[index], ...event.session! }; return next; }); if (currentSessionKeyRef.current === key) setProcessing(event.session.hasActiveRun); }, onActivity: (event) => { if (event.sessionKey !== sessionKey) return; setProcessing(true); const { createdAt, ...rest } = event.message; const live: ApiMessage = { ...rest, ...(createdAt !== undefined ? { timestamp: createdAt } : {}) }; /* fillers: desativados durante a atividade (Alexandre 2026-12-09: "chega de voz tagarelando" — só o filler inicial toca, no armFiller do envio). */ /* Atividade ao vivo (ferramentas/pensamento vindos dos eventos `agent` do Gateway via BFF): upsert por id `live-*` na lista; no terminal o loadHistory substitui tudo pela versão persistida, sem duplicar. */ setMessages((current) => { const index = current.findIndex((item) => item.id === live.id); if (index < 0) return [...current, live]; const previous = current[index]; if (previous && previous.content === live.content && previous.status === live.status && previous.thinking === live.thinking) return current; const next = [...current]; next[index] = live; return next; }); }, onChat: (event) => { if (event.sessionKey === vigiaSessionKeyRef.current) vigiaWakeup(); const isTerminal = event.state === "final" || event.state === "aborted" || event.state === "error"; setSessionProcessing(event.sessionKey, !isTerminal); const chatOwner = agentIdFromSessionKey(event.sessionKey, event.agentId ?? agentId) ?? agentId; if (chatOwner) setAgentLastActivity((current) => (current[chatOwner] ?? 0) < Date.now() ? { ...current, [chatOwner]: Date.now() } : current); if (event.sessionKey !== sessionKey) { if (event.state === "final") { /* (c) só mensagem de texto real do assistant (exclui tool/thinking/system/comando) */ const message = event.message; const content = message && message.role === "assistant" ? (message.content ?? "").trim() : ""; if (content && !isSilentReply(content)) { const owner = agentIdFromSessionKey(event.sessionKey, event.agentId ?? agentId) ?? agentId; const agent = agentsRef.current.find((a) => a.id === owner); const session: ApiSession = { key: event.sessionKey, agentId: owner, title: event.sessionKey, state: "idle", archived: false, pinned: false, unread: true, hasActiveRun: false, lastActivityAt: Date.now(), updatedAt: Date.now(), lastMessagePreview: content }; /* (d) só exibe quando o Gateway confirmar hasActiveRun=false (verificação via API em promotePendingWhenStopped) */ pendingNotificationsRef.current.set(event.sessionKey, { session, agent: agent ?? { id: owner, name: owner, isDefault: false, status: "unknown" as const } }); void promotePendingWhenStopped(event.sessionKey, owner); } } return; } if (event.state === "delta") { setProcessing(true); const nextText = event.replace ? event.deltaText ?? "" : (terminalTextRef.current ?? "") + (event.deltaText ?? ""); terminalTextRef.current = nextText; setStreamText(nextText); if (event.replace) { /* reconexão/redo: reinicia o buffer de fala com o texto completo */ ttsResetRef.current(); } if (event.deltaText && event.sessionKey === vigiaSessionKeyRef.current) { /* vigia fala sozinho pelo loop (force) — evita dupla leitura na tela aberta */ } else if (event.deltaText) ttsAppendRef.current(event.deltaText); }
-    if (isTerminal) { const owner = agentIdFromSessionKey(sessionKey, event.agentId ?? agentId) ?? agentId; setProcessing(false); setRunId(undefined); if (event.state === "final" && terminalTextRef.current) { if (isSilentReply(terminalTextRef.current)) ttsResetRef.current(); else void ttsFlushRef.current(); } void markNotificationsRead([{ key: sessionKey, agentId: owner }]); void Promise.all([loadHistory(sessionKey, owner, { silent: true }), refreshSessionMetadata(sessionKey, owner)]).catch(() => { setStreamText(""); terminalTextRef.current = undefined; }); window.setTimeout(() => void refreshSessionMetadata(sessionKey, owner), 800); if ("errorMessage" in event && event.errorMessage) console.warn("O Gateway encerrou o processamento com aviso:", event.errorMessage); if (event.state === "error" && (event.errorKind === "context_length" || event.errorKind === "rate_limit")) { const errorText = event.errorKind === "context_length" ? "⚠️ A conversa atingiu o limite de tokens do modelo. Crie um novo chat ou troque o modelo para continuar." : "⚠️ Limite de requisições do modelo atingido. Aguarde alguns instantes e tente novamente."; setMessages((current) => [...current, { id: `error-${Date.now()}`, role: "system", content: errorText, timestamp: Date.now() }]); } }
+    if (isTerminal) { stopRunMonitor(); const owner = agentIdFromSessionKey(sessionKey, event.agentId ?? agentId) ?? agentId; setProcessing(false); setRunId(undefined); if (event.state === "final" && terminalTextRef.current) { if (isSilentReply(terminalTextRef.current)) ttsResetRef.current(); else void ttsFlushRef.current(); } void markNotificationsRead([{ key: sessionKey, agentId: owner }]); void Promise.all([loadHistory(sessionKey, owner, { silent: true }), refreshSessionMetadata(sessionKey, owner)]).catch(() => { setStreamText(""); terminalTextRef.current = undefined; }); window.setTimeout(() => void refreshSessionMetadata(sessionKey, owner), 800); if ("errorMessage" in event && event.errorMessage) console.warn("O Gateway encerrou o processamento com aviso:", event.errorMessage); if (event.state === "error" && (event.errorKind === "context_length" || event.errorKind === "rate_limit")) { const errorText = event.errorKind === "context_length" ? "⚠️ A conversa atingiu o limite de tokens do modelo. Crie um novo chat ou troque o modelo para continuar." : "⚠️ Limite de requisições do modelo atingido. Aguarde alguns instantes e tente novamente."; setMessages((current) => [...current, { id: `error-${Date.now()}`, role: "system", content: errorText, timestamp: Date.now() }]); } }
   } }), [sessionKey, agentId, loadHistory, loadRoot, loadSessions, recoverGatewayStatus, refreshProcessingAgents, refreshSessionMetadata, setSessionProcessing, markNotificationsRead, pushNotification, promotePendingWhenStopped, vigiaWakeup]);
   useEffect(() => { if (!processing || !sessionKey || !selectedSessionAgentId) return; let cancelled = false; let inactiveChecks = 0; let timer: ReturnType<typeof setTimeout> | undefined; const reconcile = async () => { try { const page = await api.sessions(selectedSessionAgentId, 0, 200); const current = page.sessions.find((session) => session.key === sessionKey); if (current?.hasActiveRun) inactiveChecks = 0; else if (current && ++inactiveChecks >= 2) { cancelled = true; setSessionProcessing(sessionKey, false); if (currentSessionKeyRef.current === sessionKey) { setProcessing(false); setRunId(undefined); await Promise.all([loadHistory(sessionKey, selectedSessionAgentId), refreshSessionMetadata(sessionKey, selectedSessionAgentId)]); } } } catch { /* SSE remains authoritative while reconciliation is unavailable. */ } finally { if (!cancelled) timer = setTimeout(() => void reconcile(), 5_000); } }; timer = setTimeout(() => void reconcile(), 4_000); return () => { cancelled = true; if (timer) clearTimeout(timer); }; }, [processing, sessionKey, selectedSessionAgentId, loadHistory, refreshSessionMetadata, setSessionProcessing]);
   const loadMoreSessions = useCallback(() => { if (agentId && sessionsHasMore && !sessionsLoading && !sessionsLoadingMore) void loadSessions(agentId, sessionsNextOffset, true); }, [agentId, sessionsHasMore, sessionsLoading, sessionsLoadingMore, sessionsNextOffset, loadSessions]);
-  const send = async (message: string, pendingAttachments?: AttachmentItem[]) => { if (!selectedAgent || !selectedSession) return; ttsResetRef.current(); ttsArmRef.current(message); const targetSessionKey = selectedSession.key; const targetAgentId = sessionAgentId(selectedSession); const effectiveModelRef = modelRefForVram(selectedSession, selectedAgent); const trimmedMessage = message.trim(); if (/^\/model(?:\s|$)/i.test(trimmedMessage)) { const ref = trimmedMessage.replace(/^\/model\s*/i, "").trim(); const targetModel = models.find((model) => `${model.provider}/${model.id}` === ref || model.alias === ref || model.name === ref); const blockedReason = modelSwitchBlockReason(targetModel, selectedSession); if (blockedReason) { setError(blockedReason); return; } } const wasAutoNamed = /^Chat \d+$/i.test(selectedSession.label ?? selectedSession.title ?? ""); const optimistic = { id: clientId(), role: "user" as const, author: "Alexandre", timestamp: Date.now(), content: message }; optimisticMessagesRef.current.set(targetSessionKey, [...(optimisticMessagesRef.current.get(targetSessionKey) ?? []), optimistic]); terminalTextRef.current = undefined; flushSync(() => { setError(""); setSessionProcessing(targetSessionKey, true); setProcessing(true); setMessages((current) => [...current, optimistic]); }); try { const result = await api.send({ sessionKey: targetSessionKey, agentId: targetAgentId, sessionId, message, ...(pendingAttachments && pendingAttachments.length > 0 ? { attachments: pendingAttachments.map((item) => ({ name: item.name, mimeType: item.mimeType, content: item.base64 })) } : {}), ...(effectiveModelRef ? { modelRef: effectiveModelRef, ...(vramModelRef ? { vram: vramEnabled } : {}) } : {}) }); if (currentSessionKeyRef.current === targetSessionKey && processingBySessionRef.current.get(targetSessionKey)) setRunId(result.runId); if (/^\/model(?:\s|$)/i.test(message.trim())) { window.setTimeout(() => void refreshSessionMetadata(targetSessionKey, targetAgentId), 300); window.setTimeout(() => void refreshSessionMetadata(targetSessionKey, targetAgentId), 1_200); } else if (wasAutoNamed && !/^\/(?:model|new|fork|abort)/i.test(message.trim())) { const suggested = suggestSessionName(message); if (suggested && suggested !== (selectedSession.label ?? selectedSession.title)) { try { await api.patchSession({ key: targetSessionKey, agentId: targetAgentId, label: suggested }); setSessions((current) => current.map((item) => item.key === targetSessionKey ? { ...item, label: suggested, title: suggested } : item)); } catch { /* renomeio não crítico */ } } } } catch (e) { optimisticMessagesRef.current.set(targetSessionKey, (optimisticMessagesRef.current.get(targetSessionKey) ?? []).filter((item) => item.id !== optimistic.id)); setSessionProcessing(targetSessionKey, false); if (currentSessionKeyRef.current === targetSessionKey) { setProcessing(false); setRunId(undefined); setError(e instanceof Error ? e.message : String(e)); await loadHistory(targetSessionKey, targetAgentId); } } };
+  // ---- Ajuda de voz no despacho (Alexandre, 2026-12-09, 22:53) ----
+  // (1) enviou → o 4B local confirma NA HORA o que vai fazer (substitui o
+  //     filler de 3,5s; via "confirmar por voz" o "enviando a mensagem" já é
+  //     a confirmação, então não empilho ack);
+  // (2) run com mais de 5 min → a cada 5 min comenta em poucas palavras o que a
+  //     saída parcial já mostrou e que segue monitorando;
+  // As duas falam pelo hook (respeitam a voz configurada, a trava cross-tab e o
+  // botão de parar); monitor nunca fala em sessão que terminou/trocou.
+  const runMonitorTimerRef = useRef<number | null>(null);
+  const runMonitorLastRef = useRef("");
+  const stopRunMonitor = useCallback(() => {
+    if (runMonitorTimerRef.current !== null) { window.clearInterval(runMonitorTimerRef.current); runMonitorTimerRef.current = null; }
+    runMonitorLastRef.current = "";
+  }, []);
+  const startRunMonitor = useCallback((key: string) => {
+    stopRunMonitor();
+    runMonitorTimerRef.current = window.setInterval(() => {
+      if (!processingBySessionRef.current.get(key) || currentSessionKeyRef.current !== key) { stopRunMonitor(); return; }
+      const ultima = runMonitorLastRef.current;
+      void api.voiceQuick("progress", { parcial: ttsGetTextRef.current().slice(0, 12000), ...(ultima ? { ultima } : {}) }).then((phrase) => {
+        if (!phrase || phrase === runMonitorLastRef.current) return;
+        if (!processingBySessionRef.current.get(key) || currentSessionKeyRef.current !== key) return;
+        runMonitorLastRef.current = phrase;
+        void ttsSpeakRef.current(phrase);
+      });
+    }, 300_000);
+  }, [stopRunMonitor]);
+  useEffect(() => stopRunMonitor, [stopRunMonitor]);
+  const voiceAck = async (message: string, key: string): Promise<void> => {
+    const phrase = await api.voiceQuick("ack", { texto: message.slice(0, 1200) });
+    if (!phrase || currentSessionKeyRef.current !== key) return;
+    void ttsSpeakRef.current(phrase);
+  };
+
+  const send = async (message: string, pendingAttachments?: AttachmentItem[], opts?: { viaVoiceConfirm?: boolean }) => { if (!selectedAgent || !selectedSession) return; ttsResetRef.current(); const targetSessionKey = selectedSession.key; if (!opts?.viaVoiceConfirm) void voiceAck(message, targetSessionKey); startRunMonitor(targetSessionKey); const targetAgentId = sessionAgentId(selectedSession); const effectiveModelRef = modelRefForVram(selectedSession, selectedAgent); const trimmedMessage = message.trim(); if (/^\/model(?:\s|$)/i.test(trimmedMessage)) { const ref = trimmedMessage.replace(/^\/model\s*/i, "").trim(); const targetModel = models.find((model) => `${model.provider}/${model.id}` === ref || model.alias === ref || model.name === ref); const blockedReason = modelSwitchBlockReason(targetModel, selectedSession); if (blockedReason) { setError(blockedReason); return; } } const wasAutoNamed = /^Chat \d+$/i.test(selectedSession.label ?? selectedSession.title ?? ""); const optimistic = { id: clientId(), role: "user" as const, author: "Alexandre", timestamp: Date.now(), content: message }; optimisticMessagesRef.current.set(targetSessionKey, [...(optimisticMessagesRef.current.get(targetSessionKey) ?? []), optimistic]); terminalTextRef.current = undefined; flushSync(() => { setError(""); setSessionProcessing(targetSessionKey, true); setProcessing(true); setMessages((current) => [...current, optimistic]); }); try { const result = await api.send({ sessionKey: targetSessionKey, agentId: targetAgentId, sessionId, message, ...(pendingAttachments && pendingAttachments.length > 0 ? { attachments: pendingAttachments.map((item) => ({ name: item.name, mimeType: item.mimeType, content: item.base64 })) } : {}), ...(effectiveModelRef ? { modelRef: effectiveModelRef, ...(vramModelRef ? { vram: vramEnabled } : {}) } : {}) }); if (currentSessionKeyRef.current === targetSessionKey && processingBySessionRef.current.get(targetSessionKey)) setRunId(result.runId); if (/^\/model(?:\s|$)/i.test(message.trim())) { window.setTimeout(() => void refreshSessionMetadata(targetSessionKey, targetAgentId), 300); window.setTimeout(() => void refreshSessionMetadata(targetSessionKey, targetAgentId), 1_200); } else if (wasAutoNamed && !/^\/(?:model|new|fork|abort)/i.test(message.trim())) { const suggested = suggestSessionName(message); if (suggested && suggested !== (selectedSession.label ?? selectedSession.title)) { try { await api.patchSession({ key: targetSessionKey, agentId: targetAgentId, label: suggested }); setSessions((current) => current.map((item) => item.key === targetSessionKey ? { ...item, label: suggested, title: suggested } : item)); } catch { /* renomeio não crítico */ } } } } catch (e) { optimisticMessagesRef.current.set(targetSessionKey, (optimisticMessagesRef.current.get(targetSessionKey) ?? []).filter((item) => item.id !== optimistic.id)); setSessionProcessing(targetSessionKey, false); if (currentSessionKeyRef.current === targetSessionKey) { setProcessing(false); setRunId(undefined); setError(e instanceof Error ? e.message : String(e)); await loadHistory(targetSessionKey, targetAgentId); } } };
   const abort = async () => { if (!selectedSession) return; await api.abort({ sessionKey: selectedSession.key, agentId: sessionAgentId(selectedSession), runId }); };
   const nextChatNumber = (targetAgentId: string) => { const existing = sessions.filter((session) => sessionAgentId(session) === targetAgentId && /^Chat \d+$/i.test(session.label ?? session.title ?? "")); const used = new Set(existing.map((session) => Number((session.label ?? session.title ?? "").match(/\d+/)?.[0] ?? 0))); let n = 1; while (used.has(n)) n += 1; return n; };
   const create = async (targetAgentId?: string) => { const target = agents.find((agent) => agent.id === (targetAgentId ?? agentId)); if (!target) return; const label = `Chat ${String(nextChatNumber(target.id)).padStart(2, "0")}`; try { const result = await api.createSession({ agentId: target.id, label }); await loadSessions(target.id); setSessionKey(result.key); } catch (e) { setError(e instanceof Error ? e.message : String(e)); } };
@@ -2143,7 +2242,7 @@ function ConsoleApp() {
             {chatsVisible && <Box className="chats-overlay" onClick={(event) => { if (event.target === event.currentTarget) setChatsVisible(false); }}><ChatsPanel agents={agentsByRecent} selectedAgentId={agentId} onAgentSelect={setAgentId} sessions={sessions} summary={sessionSummaries[agentId]} selected={selectedSession} search={sessionSearchInput} onSearchChange={setSessionSearchInput} loading={sessionsLoading} loadingMore={sessionsLoadingMore} hasMore={sessionsHasMore}
               onSelect={(s) => { setSessionKey(s.key); setChatsVisible(false); }} onCreate={() => void create(agentId)} onLoadMore={loadMoreSessions}
               onRename={(s) => void renameSession(s)} onDelete={(s) => void deleteSession(s)} onToggleHidden={(s) => void toggleHiddenSession(s)} onShowDetails={(s) => { setDetailsForSession(s); setDetailsModalOpen(true); }} onClose={() => setChatsVisible(false)} /></Box>}
-            <ChatPane key={selectedSession?.key ?? "empty-chat"} agent={selectedAgent} session={selectedSession} mobile onToggleChats={() => setChatsVisible((v) => !v)} onVoiceNavigate={voiceNavigateAgent} onVoiceOpenAgent={openAgentChat} onVoiceSpeech={(cmd) => void tts.runSpeechCommand(cmd)} messages={messages} loading={historyLoading} processing={processing} streamText={streamText} sendShortcut={sendShortcut} models={models} initialDraft={draftsRef.current.get(sessionKey) ?? ""} onDraftChange={(text) => { if (sessionKey) draftsRef.current.set(sessionKey, text); }} onShortcutChange={setSendShortcut} onSend={send} onModelChange={(ref) => selectedSession ? changeSessionModel(selectedSession, ref) : Promise.resolve()} onAbort={abort} onFork={() => void fork()} onShowDetails={() => { setChatsVisible(false); setDetailsModalOpen(true); }} ttsEnabled={tts.enabled} ttsSpeaking={tts.speaking} ttsSupported={tts.supported} onToggleTts={tts.toggle} micEnabled={micEnabled} onToggleMic={toggleMic} vramVisible={Boolean(vramModelRef)} vramEnabled={vramEnabled} onToggleVram={toggleVram} />
+            <ChatPane key={selectedSession?.key ?? "empty-chat"} agent={selectedAgent} session={selectedSession} mobile onToggleChats={() => setChatsVisible((v) => !v)} onVoiceNavigate={voiceNavigateAgent} onVoiceOpenAgent={openAgentChat} onVoiceSpeech={(cmd) => void tts.runSpeechCommand(cmd)} onSpeakText={(t) => void tts.speak(t)} onSpeakDetached={(t) => void tts.speakDetached(t)} messages={messages} loading={historyLoading} processing={processing} streamText={streamText} sendShortcut={sendShortcut} models={models} initialDraft={draftsRef.current.get(sessionKey) ?? ""} onDraftChange={(text) => { if (sessionKey) draftsRef.current.set(sessionKey, text); }} onShortcutChange={setSendShortcut} onSend={send} onModelChange={(ref) => selectedSession ? changeSessionModel(selectedSession, ref) : Promise.resolve()} onAbort={abort} onFork={() => void fork()} onShowDetails={() => { setChatsVisible(false); setDetailsModalOpen(true); }} ttsEnabled={tts.enabled} ttsSpeaking={tts.speaking} ttsSupported={tts.supported} onToggleTts={tts.toggle} micEnabled={micEnabled} onToggleMic={toggleMic} vramVisible={Boolean(vramModelRef)} vramEnabled={vramEnabled} onToggleVram={toggleVram} />
           </>
         ) : (
           <>
@@ -2153,7 +2252,7 @@ function ConsoleApp() {
             {chatsColumnVisible ? <ChatsPanel agents={agentsByRecent} selectedAgentId={agentId} onAgentSelect={setAgentId} sessions={sessions} summary={sessionSummaries[agentId]} selected={selectedSession} search={sessionSearchInput} onSearchChange={setSessionSearchInput} loading={sessionsLoading} loadingMore={sessionsLoadingMore} hasMore={sessionsHasMore}
               onSelect={(s) => setSessionKey(s.key)} onCreate={() => void create(agentId)} onLoadMore={loadMoreSessions}
               onRename={(s) => void renameSession(s)} onDelete={(s) => void deleteSession(s)} onToggleHidden={(s) => void toggleHiddenSession(s)} onShowDetails={(s) => { setDetailsForSession(s); setDetailsModalOpen(true); }} /> : <Box className="chats-panel-placeholder" />}
-            <ChatPane key={selectedSession?.key ?? "empty-chat"} agent={selectedAgent} session={selectedSession} messages={messages} loading={historyLoading} processing={processing} streamText={streamText} sendShortcut={sendShortcut} models={models} initialDraft={draftsRef.current.get(sessionKey) ?? ""} onDraftChange={(text) => { if (sessionKey) draftsRef.current.set(sessionKey, text); }} onShortcutChange={setSendShortcut} onSend={send} onModelChange={(ref) => selectedSession ? changeSessionModel(selectedSession, ref) : Promise.resolve()} onAbort={abort} onFork={() => void fork()} onShowDetails={() => setDetailsModalOpen(true)} onToggleChats={() => setChatsColumnVisible((v) => !v)} onVoiceNavigate={voiceNavigateAgent} onVoiceOpenAgent={openAgentChat} onVoiceSpeech={(cmd) => void tts.runSpeechCommand(cmd)} ttsEnabled={tts.enabled} ttsSpeaking={tts.speaking} ttsSupported={tts.supported} onToggleTts={tts.toggle} micEnabled={micEnabled} onToggleMic={toggleMic} vramVisible={Boolean(vramModelRef)} vramEnabled={vramEnabled} onToggleVram={toggleVram} />
+            <ChatPane key={selectedSession?.key ?? "empty-chat"} agent={selectedAgent} session={selectedSession} messages={messages} loading={historyLoading} processing={processing} streamText={streamText} sendShortcut={sendShortcut} models={models} initialDraft={draftsRef.current.get(sessionKey) ?? ""} onDraftChange={(text) => { if (sessionKey) draftsRef.current.set(sessionKey, text); }} onShortcutChange={setSendShortcut} onSend={send} onModelChange={(ref) => selectedSession ? changeSessionModel(selectedSession, ref) : Promise.resolve()} onAbort={abort} onFork={() => void fork()} onShowDetails={() => setDetailsModalOpen(true)} onToggleChats={() => setChatsColumnVisible((v) => !v)} onVoiceNavigate={voiceNavigateAgent} onVoiceOpenAgent={openAgentChat} onVoiceSpeech={(cmd) => void tts.runSpeechCommand(cmd)} onSpeakText={(t) => void tts.speak(t)} onSpeakDetached={(t) => void tts.speakDetached(t)} ttsEnabled={tts.enabled} ttsSpeaking={tts.speaking} ttsSupported={tts.supported} onToggleTts={tts.toggle} micEnabled={micEnabled} onToggleMic={toggleMic} vramVisible={Boolean(vramModelRef)} vramEnabled={vramEnabled} onToggleVram={toggleVram} />
           </>
         )}
         <SessionDetailsModal agent={selectedAgent} session={detailsForSession ?? selectedSession} open={detailsModalOpen} onClose={() => setDetailsModalOpen(false)} />

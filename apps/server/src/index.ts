@@ -720,6 +720,94 @@ app.post("/api/filler", async (request, reply) => {
     return reply.code(502).send({ error: { code: "UPSTREAM_ERROR", message: "TTS do filler indisponível" } });
   }
 });
+// Assistente de voz com a IA rápida (Alexandre, 2026-12-09, 22:47): três usos,
+// todos com frases de poucas palavras na voz configurada (a síntese é /api/tts,
+// o front faz):
+//  - "ack": enviado o pedido, a voz confirma IMEDIATAMENTE que vai fazer;
+//  - "progress": run longo (>5 min) — resume em poucas palavras o que a saída
+//    parcial já mostrou e diz que segue monitorando;
+//  - "edit": confirmação de envio por voz — o dito depois de "enviar" vira
+//    correção do rascunho (devolve a mensagem nova).
+// Modelo: llama-cpu 4B local (thinking desligado — senão o CPU fica preso no
+// raciocínio e estoura o tempo; medido 2026-12-09: ~0,6s por frase). Cascata:
+// 4B → LM Studio pequeno → compactação (35B residente). Nunca segura a UI:
+// timeout curto e 503 franco — o front trata como silêncio.
+const quickUrl = (process.env.OPENCLAW_QUICK_URL?.trim() || "http://172.17.0.1:1237").replace(/\/$/, "");
+const quickApiKey = process.env.OPENCLAW_QUICK_API_KEY?.trim() || "";
+const quickModel = process.env.OPENCLAW_QUICK_MODEL?.trim() || "qwen3.5-4b";
+const QuickRequestSchema = z.object({
+  modo: z.enum(["ack", "progress", "edit"]),
+  texto: z.string().max(4000).optional(),
+  parcial: z.string().max(20000).optional(),
+  ultima: z.string().max(300).optional(),
+  fala: z.string().trim().max(1200).optional(),
+}).strict();
+app.post("/api/voice-quick", async (request, reply) => {
+  const body = parse(QuickRequestSchema, request.body);
+  const systemPrompt =
+    body.modo === "ack"
+      ? [
+          "Você é a voz de um console que despacha agentes de IA.",
+          "O usuário ACABOU de enviar um pedido; a resposta real ainda vai demorar.",
+          "Confirme em UMA frase curta (no máximo 8 palavras) em português brasileiro, primeira pessoa, futuro, mostrando que entendeu O QUE ele pediu (ex.: 'vou revisar o contrato agora').",
+          "Sem aspas, sem markdown, sem emoji, sem explicação — só a frase, que será falada.",
+        ].join("\n")
+      : body.modo === "progress"
+        ? [
+            "Você é a voz de um console que despacha agentes de IA. A tarefa ainda ESTÁ rodando.",
+            "Das saídas parciais abaixo, diga em poucas palavras (máximo 10) o que já foi feito e termine dizendo que segue monitorando (ex.: 'rodei os testes, falta o deploy — sigo monitorando').",
+            "Se as parciais não mostram nada concreto, diga só que continua acompanhando, em poucas palavras.",
+            "Nunca repita o comentário anterior. Sem aspas, sem markdown, sem emoji — só a frase falada, em português brasileiro.",
+          ].join("\n")
+        : [
+            "Você edita mensagens de WhatsApp/chat ditadas por voz, em português brasileiro.",
+            "Você recebe o RASCUNHO de uma mensagem e uma INSTRUÇÃO falada de correção.",
+            "Devolva SOMENTE a mensagem final completa, com a correção aplicada, mantendo o tom e o resto do rascunho. Sem aspas, sem explicações, sem markdown.",
+            "Se a instrução não se aplicar ao rascunho, devolva o rascunho como veio.",
+          ].join("\n");
+  const userPrompt =
+    body.modo === "ack"
+      ? `Pedido: ${(body.texto ?? "").slice(0, 1200) || "(sem texto)"}`
+      : body.modo === "progress"
+        ? `Saídas parciais:\n${(body.parcial ?? "").slice(0, 6000) || "(nenhuma)"}${body.ultima ? `\nComentário anterior (não repetir): ${body.ultima}` : ""}`
+        : `Rascunho:\n${(body.texto ?? "").slice(0, 3000)}\n\nInstrução de correção: ${(body.fala ?? "").slice(0, 1200)}`;
+  const maxTokens = body.modo === "edit" ? 700 : 70;
+  const candidates: { baseUrl: string; apiKey?: string; model: string; thinkingOff?: boolean }[] = [
+    { baseUrl: quickUrl, ...(quickApiKey ? { apiKey: quickApiKey } : {}), model: quickModel, thinkingOff: true },
+    { baseUrl: lmstudioUrl, ...(lmstudioApiKey ? { apiKey: lmstudioApiKey } : {}), model: speechSummaryModel, thinkingOff: true },
+  ];
+  const compaction = await resolveCompactionEndpoint();
+  if (compaction) candidates.push(compaction);
+  for (const candidate of candidates) {
+    try {
+      const upstream = await fetch(completionsUrl(candidate.baseUrl), {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(candidate.apiKey ? { Authorization: `Bearer ${candidate.apiKey}` } : {}) },
+        body: JSON.stringify({
+          model: candidate.model,
+          temperature: body.modo === "edit" ? 0.2 : 0.7,
+          max_tokens: maxTokens,
+          messages: [{ role: "system", content: systemPrompt }, { role: "user", content: userPrompt }],
+          ...(candidate.thinkingOff ? { chat_template_kwargs: { enable_thinking: false } } : {}),
+        }),
+        signal: AbortSignal.timeout(body.modo === "edit" ? 15_000 : 8_000),
+      });
+      if (!upstream.ok) continue;
+      const payload = record(await upstream.json());
+      const choices = Array.isArray(payload.choices) ? payload.choices : [];
+      const message = choices.length > 0 ? record(record(choices[0]).message) : {};
+      const content = typeof message.content === "string"
+        ? message.content.trim().replace(/^["'“”‘’`]+|["'“”‘’`]+$/g, "").trim()
+        : "";
+      if (!content) continue; // modelo gastou os tokens em raciocínio — tenta o próximo
+      app.log.info({ modo: body.modo, model: candidate.model }, "voz rápida: frase gerada");
+      return { phrase: content.slice(0, body.modo === "edit" ? 3000 : 200) };
+    } catch (error: unknown) {
+      app.log.warn({ err: error, model: candidate.model, modo: body.modo }, "voz rápida: candidato falhou");
+    }
+  }
+  return reply.code(503).send({ error: { code: "QUICK_UNAVAILABLE", message: "Nenhum modelo rápido disponível" } });
+});
 const TTS_MAX_INPUT = 4000; // folga de chunking por requisição (aceito pelo backend TTS; mantido conservador para qualquer backend)
 const TTS_SAMPLE_RATE = 24000; // WAV 16-bit mono 24 kHz gerado pelo Phonon
 const TtsRequestSchema = z.object({

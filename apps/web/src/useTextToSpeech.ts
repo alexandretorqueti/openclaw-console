@@ -155,6 +155,7 @@ export function useTextToSpeech() {
   // Streaming: texto completo da resposta em curso (acumulado em appendStream,
   // falado como resumo por IA no flushStream). Cercas de código ficam de fora.
   const streamPendingRef = useRef("");
+  const detachedAudioRef = useRef<HTMLAudioElement | null>(null); // fala de cortesia fora do stream
   const streamInFenceRef = useRef(false);
   // Fillers: um único áudio dinâmico (voz configurada) armado no envio; o tick
   // toca quando o silêncio passa do limiar e desarma (nunca repete).
@@ -194,16 +195,14 @@ export function useTextToSpeech() {
     } catch { /* storage unavailable */ }
   }, [enabled]);
 
-  const stop = useCallback(() => {
+  // Para só o AUDIO (falas em andamento, trava cross-tab, timers de flush) —
+  // diferente do stop() completo, que também zera o buffer do stream. O
+  // monitor de progresso (2026-12-09) fala por cima da resposta sem poder
+  // apagar o texto parcial acumulado, então quase toda fala interna usa esta.
+  const stopAudio = useCallback(() => {
     requestIdRef.current += 1; // invalida falas e resumos em andamento
     if (flushTimerRef.current !== null) { window.clearTimeout(flushTimerRef.current); flushTimerRef.current = null; }
     if (releaseVoiceLockRef.current) { releaseVoiceLockRef.current(); releaseVoiceLockRef.current = null; }
-    streamPendingRef.current = "";
-    streamInFenceRef.current = false;
-    fillerArmedRef.current = false;
-    if (fillerTimerRef.current) { clearInterval(fillerTimerRef.current); fillerTimerRef.current = null; }
-    if (fillerAudioRef.current) { fillerAudioRef.current.pause(); fillerAudioRef.current = null; }
-    if (fillerDynamicRef.current) { URL.revokeObjectURL(fillerDynamicRef.current); fillerDynamicRef.current = null; }
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current = null;
@@ -215,6 +214,16 @@ export function useTextToSpeech() {
     setSpeaking(false);
     setActivity(null);
   }, []);
+
+  const stop = useCallback(() => {
+    stopAudio();
+    streamPendingRef.current = "";
+    streamInFenceRef.current = false;
+    fillerArmedRef.current = false;
+    if (fillerTimerRef.current) { clearInterval(fillerTimerRef.current); fillerTimerRef.current = null; }
+    if (fillerAudioRef.current) { fillerAudioRef.current.pause(); fillerAudioRef.current = null; }
+    if (fillerDynamicRef.current) { URL.revokeObjectURL(fillerDynamicRef.current); fillerDynamicRef.current = null; }
+  }, [stopAudio]);
 
   const disarmFiller = useCallback(() => {
     fillerArmedRef.current = false;
@@ -249,7 +258,7 @@ export function useTextToSpeech() {
       });
       if (!(await gate)) {
         // Outra aba já está falando isto: não duplica, e não deixa o estado preso.
-        if (requestId === requestIdRef.current) stop();
+        if (requestId === requestIdRef.current) stopAudio();
         return;
       }
       if (requestId !== requestIdRef.current) { releaseVoiceLockRef.current?.(); return; }
@@ -259,7 +268,7 @@ export function useTextToSpeech() {
     const audio = new Audio(url);
     audio.playbackRate = getTtsConfig().speed;
     audioRef.current = audio;
-    const finish = () => { if (requestId === requestIdRef.current) stop(); };
+    const finish = () => { if (requestId === requestIdRef.current) stopAudio(); };
     audio.onended = finish;
     audio.onerror = () => {
       console.error("Erro ao reproduzir áudio do TTS local (Phonon/Chatterbox)");
@@ -269,7 +278,7 @@ export function useTextToSpeech() {
     // nunca segura a voz do navegador por mais de 3 min.
     window.setTimeout(() => { if (audioRef.current === audio) releaseVoiceLockRef.current?.(); }, 180_000);
     await audio.play();
-  }, [stop]);
+  }, [stopAudio]);
 
   // Arma o ÚNICO filler da mensagem (chamado no envio). Gera a frase contextual
   // no BFF (/api/filler) sintetizada na voz configurada (ttsSpeechOpts viaja no
@@ -360,7 +369,7 @@ export function useTextToSpeech() {
       // reler a mesma resposta do zero é o bug "lê 2x, 3x" — ignora.
       if (text === lastFlushTextRef.current) return;
       lastFlushTextRef.current = text;
-      stop(); // derruba cadeia anterior atrasada e qualquer áudio tocando
+      stopAudio(); // derruba cadeia anterior atrasada e qualquer áudio tocando
       const requestId = requestIdRef.current;
       lastFullRef.current = text; // comando de voz "repita" depois usa isso
       setSpeaking(true);
@@ -368,7 +377,7 @@ export function useTextToSpeech() {
         try {
           const summary = await prepareSpeechText(text.slice(0, SPEECH_SUMMARY_MAX), "message");
           if (requestId !== requestIdRef.current || !summary) {
-            if (requestId === requestIdRef.current) stop();
+            if (requestId === requestIdRef.current) stopAudio();
             return;
           }
           lastSummaryRef.current = summary; // "repita"/pedido comparam com o que foi lido
@@ -377,11 +386,11 @@ export function useTextToSpeech() {
           await playBlob(requestId, blob);
         } catch (err) {
           console.error(err);
-          if (requestId === requestIdRef.current) stop();
+          if (requestId === requestIdRef.current) stopAudio();
         }
       })();
     }, 700);
-  }, [disarmFiller, playBlob, stop]);
+  }, [disarmFiller, playBlob, stopAudio]);
 
   // Nova mensagem do usuário / troca de sessão: cancela a voz da resposta
   // anterior (nada de resumo atrasado por cima da nova conversa) e o flush
@@ -397,12 +406,12 @@ export function useTextToSpeech() {
     // force: usado pelo vigia global — a voz do vigia é sempre ativa, mesmo com
     // o TTS do console desligado (opts.force ignora o enabledRef).
     if (!enabledRef.current && !opts?.force) return;
-    stop();
+    stopAudio();
     const requestId = requestIdRef.current;
     setSpeaking(true);
     const clean = cleanForFullSpeech(text);
     if (requestId !== requestIdRef.current || !clean) {
-      if (requestId === requestIdRef.current) stop();
+      if (requestId === requestIdRef.current) stopAudio();
       return;
     }
     try {
@@ -410,15 +419,36 @@ export function useTextToSpeech() {
       await playBlob(requestId, blob);
     } catch (err) {
       console.error(err);
-      if (requestId === requestIdRef.current) stop();
+      if (requestId === requestIdRef.current) stopAudio();
     }
-  }, [stop, playBlob]);
+  }, [stopAudio, playBlob]);
+
+  // Fala transitória "fora do sistema" (confirmação de envio por voz,
+  // 2026-12-09): toca em um elemento próprio, imune ao stop()/reset do stream —
+  // o clique em enviar zera o hook, mas "enviando a mensagem" precisa acabar.
+  const speakDetached = useCallback(async (text: string): Promise<void> => {
+    if (!enabledRef.current) return;
+    try {
+      if (detachedAudioRef.current) {
+        detachedAudioRef.current.pause();
+        detachedAudioRef.current = null;
+      }
+      const blob = await api.speechAudio(cleanForFullSpeech(text), ttsSpeechOpts());
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      audio.playbackRate = getTtsConfig().speed;
+      detachedAudioRef.current = audio;
+      audio.onended = () => { URL.revokeObjectURL(url); if (detachedAudioRef.current === audio) detachedAudioRef.current = null; };
+      audio.onerror = () => { URL.revokeObjectURL(url); if (detachedAudioRef.current === audio) detachedAudioRef.current = null; };
+      await audio.play().catch(() => { URL.revokeObjectURL(url); });
+    } catch { /* fala de cortesia: nunca bloqueia o envio */ }
+  }, []);
 
   // Fala manual pelo botão da mensagem: resumo por modelo (residente), fallback
   // heurístico local. Clique na mesma fala = parar.
   const speakMessage = useCallback((id: string, text: string) => {
-    if (activityRef.current?.id === id) { stop(); return; }
-    stop(); // cancela qualquer outra fala (uma ativa por vez)
+    if (activityRef.current?.id === id) { stopAudio(); return; }
+    stopAudio(); // cancela qualquer outra fala (uma ativa por vez), mas preserva o stream
     const requestId = requestIdRef.current;
     lastFullRef.current = text; // botão também alimenta o "repita" por voz
     setSpeaking(true);
@@ -426,7 +456,7 @@ export function useTextToSpeech() {
     void (async () => {
       const clean = await prepareSpeechText(text, "message");
       if (requestId !== requestIdRef.current || !clean) {
-        if (requestId === requestIdRef.current) stop();
+        if (requestId === requestIdRef.current) stopAudio();
         return;
       }
       lastSummaryRef.current = clean;
@@ -439,10 +469,10 @@ export function useTextToSpeech() {
         setActivity({ id, phase: "playing" });
       } catch (err) {
         console.error(err);
-        if (requestId === requestIdRef.current) stop();
+        if (requestId === requestIdRef.current) stopAudio();
       }
     })();
-  }, [stop, playBlob]);
+  }, [stopAudio, playBlob]);
 
   // Comando de voz sobre a leitura (Alexandre, 2026-12-09): o gatilho é
   // "repita/repete/de novo"; sem pedido = replay instantâneo do áudio em cache;
@@ -454,12 +484,12 @@ export function useTextToSpeech() {
     if (!cmd.pedido) {
       const blob = lastBlobRef.current;
       if (blob) {
-        stop();
+        stopAudio();
         const requestId = requestIdRef.current;
         setSpeaking(true);
         try { await playBlob(requestId, blob); } catch (err) {
           console.error(err);
-          if (requestId === requestIdRef.current) stop();
+          if (requestId === requestIdRef.current) stopAudio();
         }
         return;
       }
@@ -472,7 +502,7 @@ export function useTextToSpeech() {
       void speak("Não tenho uma resposta recente para aplicar esse pedido.");
       return;
     }
-    stop();
+    stopAudio();
     const requestId = requestIdRef.current;
     setSpeaking(true);
     try {
@@ -485,7 +515,7 @@ export function useTextToSpeech() {
       } catch { toSpeak = ""; }
       if (!toSpeak) toSpeak = localSpeechFallback(full, cmd.pedido);
       if (requestId !== requestIdRef.current) return;
-      if (!toSpeak) { stop(); return; }
+      if (!toSpeak) { stopAudio(); return; }
       const blob = await api.speechAudio(toSpeak, ttsSpeechOpts());
       if (requestId !== requestIdRef.current) return;
       lastSummaryRef.current = toSpeak;
@@ -493,9 +523,9 @@ export function useTextToSpeech() {
       await playBlob(requestId, blob);
     } catch (err) {
       console.error(err);
-      if (requestId === requestIdRef.current) stop();
+      if (requestId === requestIdRef.current) stopAudio();
     }
-  }, [stop, playBlob, speak]);
+  }, [stopAudio, playBlob, speak]);
 
   const toggle = useCallback(() => {
     setEnabled((prev) => {
@@ -509,6 +539,7 @@ export function useTextToSpeech() {
   return {
     enabled, speaking, supported, activity,
     speak, appendStream, flushStream, resetStream, armFiller, runSpeechCommand,
-    speakMessage, stop, toggle,
+    speakMessage, stop, toggle, speakDetached,
+    getStreamText: () => streamPendingRef.current,
   };
 }

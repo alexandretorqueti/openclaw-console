@@ -36,6 +36,7 @@ async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 let polishDisabled = false; // rota nova só existe após rebuild do BFF; 404 desliga as tentativas seguintes
+let quickDisabled = false; // /api/voice-quick idem (container velho): 404 desliga a sessão
 let faceDisabled = false; // idem p/ /api/face/* — 404 no BFF velho desliga a sessão
 let faceUnavailableUntil = 0; // 503 (sentinel-face fora) → não martelar por 5min
 const client = new OpenClawConsoleClient({ baseUrl: API_BASE_URL, authToken: getStoredToken() });
@@ -105,6 +106,26 @@ export const api = {
       if (payload.changed === true && typeof payload.text === "string" && payload.text.trim()) return payload.text.trim();
       return null;
     } catch { return null; }
+  },
+  // IA rápida de voz (2026-12-09): confirmação ao enviar ("ack"), comentário de
+  // progresso a cada 5 min ("progress") e correção do rascunho na confirmação de
+  // envio por voz ("edit"). "" = silencioso (rota ausente, modelo fora, timeout)
+  // — nenhuma dessas falas trava nada.
+  voiceQuick: async (modo: "ack" | "progress" | "edit", payload: { texto?: string; parcial?: string; ultima?: string; fala?: string }): Promise<string> => {
+    if (quickDisabled) return "";
+    const token = getStoredToken();
+    try {
+      const response = await fetch(`${API_BASE_URL}/voice-quick`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify({ modo, ...payload }),
+        signal: AbortSignal.timeout(modo === "edit" ? 18_000 : 10_000),
+      });
+      if (response.status === 404) { quickDisabled = true; return ""; }
+      if (!response.ok) return "";
+      const payloadJson = await response.json() as { phrase?: unknown };
+      return typeof payloadJson.phrase === "string" ? payloadJson.phrase.trim() : "";
+    } catch { return ""; }
   },
   // Vigia facial: veredito do sentinel-face p/ um frame (base64). null = sem
   // informação (rota ausente, serviço fora, erro) — o loop segue como antes.
