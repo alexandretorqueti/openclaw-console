@@ -121,7 +121,7 @@ export function VoicePanel() {
       </Box>
       <Box sx={{ maxWidth: 420 }}>
         <Typography sx={{ fontWeight: 600, mb: .5 }}>Volume dos avisos sonoros — {Math.round(draft.alertVolume * 100)}%</Typography>
-        <Slider value={draft.alertVolume} min={0.05} max={0.5} step={0.01} valueLabelDisplay="auto"
+        <Slider value={draft.alertVolume} min={0.05} max={0.6} step={0.01} valueLabelDisplay="auto"
           valueLabelFormat={(value) => `${Math.round(value * 100)}%`} onChange={(_event, value) => set({ alertVolume: typeof value === "number" ? value : 0.18 })} />
         <Typography variant="caption" sx={{ color: "text.secondary", display: "block" }}>
           bipes do microfone: gatilho, &quot;pode falar&quot;, esperando OK, enviado, resposta chegou, recusa e erro.

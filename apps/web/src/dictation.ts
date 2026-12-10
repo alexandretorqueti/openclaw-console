@@ -355,7 +355,7 @@ export function playMicWarmupTone(): (opts?: { silent?: boolean }) => void {
     osc.type = "sine";
     osc.frequency.value = 294;
     gain.gain.setValueAtTime(0.0001, t0);
-    gain.gain.exponentialRampToValueAtTime(Math.min(0.05, getTtsConfig().alertVolume * 0.25), t0 + 0.15);
+    gain.gain.exponentialRampToValueAtTime(Math.min(0.09, getTtsConfig().alertVolume * 0.3), t0 + 0.15);
     lfo.type = "sine";
     lfo.frequency.value = 1.6;
     lfoGain.gain.value = 0.008;
@@ -382,7 +382,7 @@ export function playMicWarmupTone(): (opts?: { silent?: boolean }) => void {
         pip.type = "sine";
         pip.frequency.value = 990;
         pipGain.gain.setValueAtTime(0.0001, t);
-        pipGain.gain.exponentialRampToValueAtTime(Math.min(0.14, getTtsConfig().alertVolume * 0.75), t + 0.02);
+        pipGain.gain.exponentialRampToValueAtTime(Math.min(0.28, getTtsConfig().alertVolume * 0.8), t + 0.02);
         pipGain.gain.exponentialRampToValueAtTime(0.0001, t + 0.12);
         pip.connect(pipGain).connect(ctx.destination);
         pip.start(t);
@@ -417,7 +417,7 @@ export function playVoiceBeep(kind: VoiceEarcon = "wake") {
       osc.type = "sine";
       osc.frequency.value = freq;
       gain.gain.setValueAtTime(0.0001, start);
-      gain.gain.exponentialRampToValueAtTime(Math.max(0.01, vol * scale), start + 0.015);
+      gain.gain.exponentialRampToValueAtTime(Math.max(0.015, Math.min(0.6, vol * scale)), start + 0.015);
       gain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
       osc.connect(gain).connect(beepCtx!.destination);
       osc.start(start);
@@ -428,7 +428,7 @@ export function playVoiceBeep(kind: VoiceEarcon = "wake") {
     else if (kind === "await") { blip(740, t0, 0.10, 0.9); blip(560, t0 + 0.14, 0.13, 0.9); } // pergunta: desce
     else if (kind === "sent") { blip(620, t0, 0.07, 0.9); blip(830, t0 + 0.09, 0.07, 0.9); blip(1040, t0 + 0.18, 0.11, 1); } // sobe em tríade
     else if (kind === "arrived") { blip(1180, t0, 0.06, 0.8); blip(1180, t0 + 0.10, 0.06, 0.8); blip(1180, t0 + 0.20, 0.08, 0.9); } // tuc-tuc-tuc
-    else if (kind === "reject") { blip(300, t0, 0.11, 0.5); } // thunk baixo e curto (sutil de propósito)
+    else if (kind === "reject") { blip(320, t0, 0.14, 0.85); blip(240, t0 + 0.05, 0.12, 0.5); } // thunk gordo: grave + sub-harmônica (queixa 11:34: inaudível)
     else { blip(240, t0, 0.13, 1); blip(200, t0 + 0.16, 0.15, 1); }
   } catch { /* feedback audível é opcional */ }
 }
