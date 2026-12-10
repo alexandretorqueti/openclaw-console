@@ -701,7 +701,16 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   };
   const prevTtsSpeakingRef = useRef(false);
   useEffect(() => {
-    if (prevTtsSpeakingRef.current && !ttsSpeaking && sendConfirmUntilRef.current > 0) armConfirmDeadline(12_000);
+    if (prevTtsSpeakingRef.current && !ttsSpeaking && sendConfirmUntilRef.current > 0) {
+      armConfirmDeadline(14_000);
+      // Dúvida do Alexandre (00:43): ele fala "ok" durante o religar do mic
+      // (~1-2s de getUserMedia) e o primeiro "ok" se perde — por isso só
+      // pega na segunda vez. O bip agudo avisa "agora pode responder", ~0,9s
+      // depois do fim do áudio, quando o mic tipicamente já está ao vivo.
+      window.setTimeout(() => {
+        if (sendConfirmUntilRef.current > Date.now()) playVoiceBeep("wake");
+      }, 900);
+    }
     prevTtsSpeakingRef.current = ttsSpeaking;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ttsSpeaking]);
