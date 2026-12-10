@@ -1054,6 +1054,12 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   // A música segura até a leitura efetivamente começar (pausa ao falar, para de
   // vez ~2,5s depois que a leitura termina) ou até a janela de tolerância expirar.
   const musicActiveRef = useRef(false);
+  // (20:36) Teto de segurança: run pendurado no servidor (ex.: modelo travado num
+  // GPU em pane) mantém processing=true para sempre e a trilha infinita. 5 min
+  // seguidos de música = chega; silencia e só religa quando o run fechar e outro
+  // começar (processing=false limpa o teto).
+  const musicSinceRef = useRef(0);
+  const musicCappedRef = useRef(false);
   const musicReadSeenRef = useRef(false);
   const musicGraceTimerRef = useRef<number | null>(null);
   const musicSettleTimerRef = useRef<number | null>(null);
@@ -1068,10 +1074,18 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
       clearMusicTimers();
       musicReadSeenRef.current = false;
       if (ttsSpeaking) { pauseWaitingMusic(); return; } // voz fala por cima: pausa, mantém posição
-      if (!musicActiveRef.current) { startWaitingMusic(); musicActiveRef.current = true; }
-      else resumeWaitingMusic();
+      if (!musicActiveRef.current) {
+        if (musicCappedRef.current) return; // run atual já levou sua dose de trilha
+        startWaitingMusic(); musicActiveRef.current = true; musicSinceRef.current = Date.now();
+      }
+      else {
+        if (musicCappedRef.current) return;
+        if (Date.now() - musicSinceRef.current > 300_000) { stopMusicAndReset(); musicCappedRef.current = true; return; }
+        resumeWaitingMusic();
+      }
       return;
     }
+    musicCappedRef.current = false; // run fechou: teto vale só por run
     if (!musicActiveRef.current) return; // trilha nem estava tocando neste ciclo
     if (ttsSpeaking) {
       // a leitura COMEÇOU de fato: pausa a trilha (mantém posição) e cancela grace
