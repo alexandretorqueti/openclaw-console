@@ -11,11 +11,13 @@ let timer: number | undefined;
 let playing = false;
 
 // Am (A2·C3·E3) → F (F2·A2·C3) → C (C3·E3·G3) → G (G2·B2·D3); ~4,5s por acorde.
+// (11:37) Uma oitava acima: 87–165 Hz quase não sai em caixa de notebook/
+// monitor — a "musiquinha inaudível". 175–392 Hz é ouvido em qualquer alto-falante.
 const CHORDS: number[][] = [
-  [110.0, 130.81, 164.81],
-  [87.31, 110.0, 130.81],
-  [130.81, 164.81, 196.0],
-  [98.0, 123.47, 146.83],
+  [220.0, 261.63, 329.63],
+  [174.61, 220.0, 261.63],
+  [261.63, 329.63, 392.0],
+  [196.0, 246.94, 293.66],
 ];
 const STEP_MS = 4500;
 
@@ -50,7 +52,7 @@ export function startWaitingMusic(): void {
         master.connect(ctx.destination);
       }
       const now = ctx.currentTime;
-      playChord(CHORDS[index % CHORDS.length], now, STEP_MS / 1000 + 0.6, 0.035 * musicScale());
+      playChord(CHORDS[index % CHORDS.length], now, STEP_MS / 1000 + 0.6, 0.07 * musicScale());
       index += 1;
     } catch {
       playing = false; // autoplay bloqueado ou sem WebAudio: silêncio, nunca erro

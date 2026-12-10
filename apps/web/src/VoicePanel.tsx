@@ -8,6 +8,8 @@ import { Alert, Box, Button, Chip, CircularProgress, Divider, FormControlLabel, 
 import { PlayArrowRounded, RestartAltRounded, SaveRounded, StopRounded } from "@mui/icons-material";
 import { api } from "./api";
 import { defaultTtsConfig, engineDefaultVoice, getTtsConfig, saveTtsConfig, type TtsConfig, type TtsEngine } from "./ttsConfig";
+import { playVoiceBeep } from "./dictation";
+import { startWaitingMusic, stopWaitingMusic } from "./waitingMusic";
 
 const SPEED_MARKS = [{ value: 0.5, label: "0,5×" }, { value: 1, label: "1×" }, { value: 1.5, label: "1,5×" }, { value: 2, label: "2×" }];
 const SAMPLE_TEXT = "Oi! Aqui fala a voz que você escolheu. Se ficou boa, é só salvar que o console inteiro passa a ler assim.";
@@ -127,6 +129,14 @@ export function VoicePanel() {
           bipes do microfone: gatilho, &quot;pode falar&quot;, esperando OK, enviado, resposta chegou, recusa e erro.
         </Typography>
       </Box>
+      <Button size="small" variant="outlined" sx={{ alignSelf: "flex-start", mb: 1 }} onClick={() => {
+        // Demo de calibração (11:37): toca a sequência completa de avisos e depois
+        // ~10s da trilha de espera — ajusta o slider de ouvido, sem depender do mic.
+        const seq = ["wake", "await", "sent", "arrived", "reject", "error"] as const;
+        seq.forEach((kind, i) => window.setTimeout(() => playVoiceBeep(kind), i * 900));
+        window.setTimeout(() => startWaitingMusic(), seq.length * 900);
+        window.setTimeout(() => stopWaitingMusic(), seq.length * 900 + 10_000);
+      }}>Ouvir avisos + trilha</Button>
       <FormControlLabel sx={{ maxWidth: 520 }} control={<Switch checked={draft.waitingMusic} onChange={(event) => set({ waitingMusic: event.target.checked })} />}
         label={<Typography variant="body2">Trilha suave enquanto o agente processa (pausa quando a voz fala)</Typography>} />
       {draft.engine === "chatterbox" && <Stack direction={{ xs: "column", md: "row" }} spacing={2}>
