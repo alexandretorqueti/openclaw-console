@@ -137,3 +137,12 @@ export function parseConfirmReply(utterance: string): ConfirmReply {
   return "edit";
 }
 
+
+// Ruído virou "palavra" pro Whisper ("Oh.", "Hã?", "thank you" de alucinação).
+// O aviso de "não pegou o gatilho" só deve tocar quando há conteúdo real —
+// barulho de fundo morre aqui, sem som e sem tooltip (pedido 2026-12-10 11:39).
+const NOISE_TOKENS = new Set(["uh", "um", "oh", "hm", "hmm", "hmmmm", "huh", "ah", "aha", "eh", "ai", "ay", "oi", "ola", "la", "na", "da", "se", "os", "as", "o", "a", "e", "is", "it", "the", "to", "so", "you", "your", "thanks", "thank", "arigato", "sim", "nao", "nao.", "obrigado", "obrigada", "tchau", "valeu", "ok", "haha", "hehe", "huu", "iii", "eee", "aaa"]);
+export function hasRealWords(value: string): boolean {
+  const tokens = value.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").split(/[^a-z0-9]+/).filter(Boolean);
+  return tokens.some((token) => !NOISE_TOKENS.has(token) && (token.length >= 3 || /\d/.test(token)));
+}

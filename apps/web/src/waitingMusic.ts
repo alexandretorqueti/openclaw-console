@@ -1,80 +1,101 @@
-// "Musiquinha de elevador" enquanto o agente processa (acessibilidade,
-// 2026-12-10). Gerada por WebAudio — sem asset, sem rede: acorde suave em
-// triangle waves com ataque/longo release, progressão i–VI–III–VII_loop.
-// Volume bem baixo (padrão 0,035): é presença, não anúncio. Pausa quando a voz
-// fala (chamada do App) e para no fim do run.
+// Trilha de espera "musiquinha de elevador" (acessibilidade 2026-12-10).
+// Lote 2 (mesmo dia): o Alexandre pediu MÚSICA DE VERDADE — agora sorteamos
+// gravações clássicas de domínio público/CC0 servidas do próprio app
+// (apps/web/public/music/, ver scripts/fetch-waiting-music.sh). O sintetizador
+// de acordes (lote 1) continua como FALLBACK se o áudio falhar/offline.
+//
+// Comportamento: start sorteya uma faixa ≠ anterior e toca em loop; pause/resume
+// preservam a posição (voz que fala por cima não recomeça a música); stop zera.
+// Volume segue alertVolume da tela de Voz (a trilha fica ~45% do nível dos bipes
+// porque toca por muito mais tempo).
 import { getTtsConfig } from "./ttsConfig";
 
-let ctx: AudioContext | null = null;
-let master: GainNode | null = null;
-let timer: number | undefined;
-let playing = false;
-
-// Am (A2·C3·E3) → F (F2·A2·C3) → C (C3·E3·G3) → G (G2·B2·D3); ~4,5s por acorde.
-// (11:37) Uma oitava acima: 87–165 Hz quase não sai em caixa de notebook/
-// monitor — a "musiquinha inaudível". 175–392 Hz é ouvido em qualquer alto-falante.
-const CHORDS: number[][] = [
-  [220.0, 261.63, 329.63],
-  [174.61, 220.0, 261.63],
-  [261.63, 329.63, 392.0],
-  [196.0, 246.94, 293.66],
+export const WAITING_TRACKS: ReadonlyArray<{ file: string; title: string }> = [
+  { file: "/music/clair-de-lune.mp3", title: "Debussy — Clair de Lune" },
+  { file: "/music/chopin-nocturne.mp3", title: "Chopin — Nocturne Op. 9 No. 2" },
+  { file: "/music/air-bach.mp3", title: "Bach — Air" },
+  { file: "/music/air-strings.mp3", title: "Bach — Air (cordas)" },
+  { file: "/music/goldberg-aria.mp3", title: "Bach — Aria Goldberg (Musopen)" },
+  { file: "/music/mozart-sonata14.mp3", title: "Mozart — Sonata No. 14" },
 ];
-const STEP_MS = 4500;
 
-function playChord(freqs: number[], t0: number, dur: number, peak: number) {
-  if (!ctx || !master) return;
-  for (const f of freqs) {
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = "triangle";
-    osc.frequency.value = f;
-    gain.gain.setValueAtTime(0.0001, t0);
-    gain.gain.exponentialRampToValueAtTime(peak, t0 + 0.9); // ataque lento: sem "toc"
-    gain.gain.setValueAtTime(peak, t0 + dur - 1.1);
-    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-    osc.connect(gain).connect(master);
-    osc.start(t0);
-    osc.stop(t0 + dur + 0.05);
-  }
-}
+let el: HTMLAudioElement | null = null;
+let currentIndex = -1;
+let synthTimer: number | null = null; // fallback (lote 1)
+let synthNodes: AudioNode[] = [];
 
-export function startWaitingMusic(): void {
-  if (playing) return;
-  playing = true;
-  let index = 0;
-  const kick = () => {
-    try {
-      ctx = ctx ?? new AudioContext();
-      if (ctx.state === "suspended") void ctx.resume();
-      if (!master) {
-        master = ctx.createGain();
-        master.gain.value = 1;
-        master.connect(ctx.destination);
-      }
+const musicGainScale = () => {
+  const vol = getTtsConfig().alertVolume;
+  return Math.min(0.3, Math.max(0.03, vol * 0.45));
+};
+
+function startSynthFallback() {
+  if (typeof window === "undefined" || synthTimer !== null) return;
+  const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!Ctx) return;
+  try {
+    const ctx = new Ctx();
+    const master = ctx.createGain();
+    master.gain.value = musicGainScale() * 0.5;
+    master.connect(ctx.destination);
+    const chords = [
+      [220.0, 261.63, 329.63], [174.61, 220.0, 261.63], [261.63, 329.63, 392.0], [196.0, 246.94, 293.66],
+    ];
+    let i = 0;
+    const step = () => {
       const now = ctx.currentTime;
-      playChord(CHORDS[index % CHORDS.length], now, STEP_MS / 1000 + 0.6, 0.07 * musicScale());
-      index += 1;
-    } catch {
-      playing = false; // autoplay bloqueado ou sem WebAudio: silêncio, nunca erro
-    }
-  };
-  kick();
-  timer = window.setInterval(kick, STEP_MS);
+      for (const freq of chords[i % chords.length]) {
+        const osc = ctx.createOscillator(); osc.type = "triangle"; osc.frequency.value = freq;
+        const g = ctx.createGain(); g.gain.value = 0.0001;
+        osc.connect(g); g.connect(master); osc.start(now); osc.stop(now + 5.4);
+        g.gain.setValueAtTime(0.0001, now);
+        g.gain.exponentialRampToValueAtTime(0.5, now + 1.2);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + 4.9);
+        synthNodes.push(osc);
+        osc.onended = () => { synthNodes = synthNodes.filter((n) => n !== osc); };
+      }
+      i += 1;
+    };
+    step();
+    synthTimer = window.setInterval(step, 4500);
+  } catch { /* sem áudio */ }
 }
 
+function stopSynthFallback() {
+  if (synthTimer !== null) { window.clearInterval(synthTimer); synthTimer = null; }
+  for (const n of synthNodes) { try { (n as OscillatorNode).stop(); } catch { /* já parado */ } }
+  synthNodes = [];
+}
+
+export function waitingMusicTrack(): string | null {
+  if (currentIndex < 0) return null;
+  return WAITING_TRACKS[currentIndex]?.title ?? "trilha";
+}
+
+export function startWaitingMusic(force = false): void {
+  if (typeof window === "undefined" || (!force && !getTtsConfig().waitingMusic)) return;
+  stopWaitingMusic();
+  let pick = Math.floor(Math.random() * WAITING_TRACKS.length);
+  if (WAITING_TRACKS.length > 1 && pick === currentIndex) pick = (pick + 1) % WAITING_TRACKS.length;
+  currentIndex = pick;
+  el = new window.Audio(WAITING_TRACKS[pick].file);
+  el.loop = true;
+  el.volume = musicGainScale();
+  el.preload = "auto";
+  const audio = el;
+  audio.addEventListener("error", () => { if (el === audio) startSynthFallback(); });
+  audio.play().catch(() => { if (el === audio) startSynthFallback(); });
+}
+
+// pausa (voz foi falar por cima) — mantém posição
+export function pauseWaitingMusic(): void { if (el) el.pause(); stopSynthFallback(); }
+export function resumeWaitingMusic(): void {
+  if (el) { el.volume = musicGainScale(); void el.play().catch(() => startSynthFallback()); return; }
+  if (synthTimer === null) startSynthFallback();
+}
 export function stopWaitingMusic(): void {
-  if (!playing) return;
-  playing = false;
-  if (timer !== undefined) { window.clearInterval(timer); timer = undefined; }
-  // Nota em andamento: sem fade global (each voice has its own release) — só
-  // paramos de agendar. O master sobrevive para o próximo start.
+  if (el) { el.pause(); el.src = ""; el = null; }
+  currentIndex = -1;
+  stopSynthFallback();
 }
-
-export function waitingMusicPlaying(): boolean { return playing; }
-
-// Trilha é fundo: escala relativa ao volume dos alertas mas com teto próprio,
-// para nunca brigar com a fala (alertVolume 0,18 → 1,0; 0,5 → ~1,1).
-function musicScale(): number {
-  const v = getTtsConfig().alertVolume;
-  return Math.min(1.2, Math.max(0.6, v / 0.18));
-}
+export function waitingMusicPlaying(): boolean { return el !== null || synthTimer !== null; }

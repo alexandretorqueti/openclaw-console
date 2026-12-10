@@ -134,7 +134,7 @@ export function VoicePanel() {
         // ~10s da trilha de espera — ajusta o slider de ouvido, sem depender do mic.
         const seq = ["wake", "await", "sent", "arrived", "reject", "error"] as const;
         seq.forEach((kind, i) => window.setTimeout(() => playVoiceBeep(kind), i * 900));
-        window.setTimeout(() => startWaitingMusic(), seq.length * 900);
+        window.setTimeout(() => startWaitingMusic(true), seq.length * 900);
         window.setTimeout(() => stopWaitingMusic(), seq.length * 900 + 10_000);
       }}>Ouvir avisos + trilha</Button>
       <FormControlLabel sx={{ maxWidth: 520 }} control={<Switch checked={draft.waitingMusic} onChange={(event) => set({ waitingMusic: event.target.checked })} />}

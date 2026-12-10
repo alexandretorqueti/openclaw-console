@@ -28,9 +28,9 @@ import { MessageSpeechButton, MessageSpeechContext } from "./MessageSpeech";
 import { MultiColumnStream, useColumnLayout, useMeasuredHeight, type MultiColumnStreamHandle } from "./MultiColumnStream";
 import { AttachmentPreviews } from "./AttachmentPreviews";
 import { useAttachments, type AttachmentItem } from "./attachments";
-import { parseVoiceCommand, parseConfirmReply, normalizeText } from "./voiceCommands";
+import { parseVoiceCommand, parseConfirmReply, normalizeText, hasRealWords } from "./voiceCommands";
 import { getTtsConfig } from "./ttsConfig";
-import { startWaitingMusic, stopWaitingMusic } from "./waitingMusic";
+import { startWaitingMusic, stopWaitingMusic, pauseWaitingMusic, resumeWaitingMusic } from "./waitingMusic";
 import { applyDictationTextTransforms, createWakeGate, createWhisperDictation, dictationSupported, playMicWarmupTone, playVoiceBeep, stripWakeKeyword, type DictationOutcome, type WakeGate, type WhisperDictation } from "./dictation";
 
 const colors = ["#7c6df2", "#24b47e", "#f0a23a", "#4c9ffe", "#e06c9f", "#27b4c8"];
@@ -908,6 +908,10 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
       setSttError("O microfone gravou, mas nenhuma fala foi detectada — verifique o volume/dispositivo de entrada do microfone.");
       return;
     }
+    // (11:39) Barulho que o Whisper converte em interjeição vazia ("Oh.", "Hã",
+    // alucinações "thank you") NÃO dispara o thunk de recusa nem o tooltip —
+    // só fala com palavra real.
+    if (!hasRealWords(trimmed)) return;
     // Janela de confirmação de envio (2026-12-09): se a voz perguntou "Está OK?",
     // a fala seguinte é a RESPOSTA — vale "enviar" de novo (vira "ok").
     if (sendConfirmUntilRef.current && Date.now() < sendConfirmUntilRef.current) {
@@ -1044,9 +1048,12 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   // Trilha de espera (acessibilidade 2026-12-10): "musiquinha de elevador"
   // enquanto o agente processa; pausa quando a voz fala para não brigar com a
   // leitura; config na tela de Voz (waitingMusic).
+  const musicActiveRef = useRef(false);
   useEffect(() => {
-    if (getTtsConfig().waitingMusic && processing && !ttsSpeaking) startWaitingMusic();
-    else stopWaitingMusic();
+    if (!getTtsConfig().waitingMusic || !processing) { stopWaitingMusic(); musicActiveRef.current = false; return; }
+    if (ttsSpeaking) { pauseWaitingMusic(); return; } // voz fala por cima: pausa, mantém posição
+    if (!musicActiveRef.current) { startWaitingMusic(); musicActiveRef.current = true; }
+    else resumeWaitingMusic();
   }, [processing, ttsSpeaking]);
   useEffect(() => () => stopWaitingMusic(), []);
   useEffect(() => () => { intentionalStopRef.current = true; dictationRef.current?.stop(); dictationRef.current = null; stopWakeCountdown(); if (pulseTimerRef.current !== undefined) window.clearTimeout(pulseTimerRef.current); }, []);
