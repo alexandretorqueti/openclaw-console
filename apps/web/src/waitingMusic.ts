@@ -40,6 +40,7 @@ let el: HTMLAudioElement | null = null;
 let currentIndex = -1;
 let synthTimer: number | null = null; // fallback (lote 1)
 let synthNodes: AudioNode[] = [];
+let synthCtx: AudioContext | null = null;
 
 const musicGainScale = () => {
   const vol = getTtsConfig().alertVolume;
@@ -51,7 +52,24 @@ function startSynthFallback() {
   const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   if (!Ctx) return;
   try {
-    const ctx = new Ctx();
+    // (19:21 vazamento) Sem gesto do usuário o AudioContext nasce SUSPENSO: o
+    // relógio congela e cada step() agenda acordes no MESMO instante futuro que
+    // nunca tocam — até alguém clicar em algo e o contexto retomar: aí tudo
+    // despeja junto e vira a "frequênciazinha o tempo todo" que o Alexandre ouviu.
+    // Agora: só agendamos com o relógio rodando; se suspenso, resume e tenta de
+    // novo (sem timer ativo no meio tempo, sem pilha de acordes).
+    if (synthCtx && synthCtx.state === "suspended") void synthCtx.resume();
+    const ctx = synthCtx && synthCtx.state !== "closed" ? synthCtx : new Ctx();
+    synthCtx = ctx;
+    if (ctx.state !== "running") {
+      const t = window.setTimeout(() => {
+        if (synthCtx === ctx && ctx.state === "running" && synthTimer === null && (el !== null || forceSynthPending)) startSynthFallback();
+      }, 400);
+      if (ctx.state === "suspended") void ctx.resume().finally(() => window.clearTimeout(t));
+      forceSynthPending = true;
+      return;
+    }
+    forceSynthPending = false;
     const master = ctx.createGain();
     master.gain.value = musicGainScale() * 0.5;
     master.connect(ctx.destination);
@@ -74,14 +92,19 @@ function startSynthFallback() {
       i += 1;
     };
     step();
-    synthTimer = window.setInterval(step, 4500);
+    synthTimer = window.setInterval(() => { if (ctx.state === "running") step(); }, 4500);
   } catch { /* sem áudio */ }
 }
 
+let forceSynthPending = false;
 function stopSynthFallback() {
   if (synthTimer !== null) { window.clearInterval(synthTimer); synthTimer = null; }
   for (const n of synthNodes) { try { (n as OscillatorNode).stop(); } catch { /* já parado */ } }
   synthNodes = [];
+  // fechar o contexto derruba QUALQUER agendamento pendente (os acordes congelados
+  // que explodiriam no próximo resume). Recriamos na volta.
+  if (synthCtx) { const dying = synthCtx; synthCtx = null; if (dying.state !== "closed") void dying.close().catch(() => {}); }
+  forceSynthPending = false;
 }
 
 export function waitingMusicTrack(): string | null {

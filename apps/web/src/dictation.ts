@@ -345,25 +345,33 @@ let beepCtx: AudioContext | undefined;
 export function playMicWarmupTone(): (opts?: { silent?: boolean }) => void {
   try {
     beepCtx = beepCtx ?? new AudioContext();
-    if (beepCtx.state === "suspended") void beepCtx.resume();
     const ctx = beepCtx;
-    const t0 = ctx.currentTime;
+    if (ctx.state === "suspended") void ctx.resume();
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     const lfo = ctx.createOscillator();
     const lfoGain = ctx.createGain();
     osc.type = "sine";
     osc.frequency.value = 294;
-    gain.gain.setValueAtTime(0.0001, t0);
-    gain.gain.exponentialRampToValueAtTime(Math.min(0.09, getTtsConfig().alertVolume * 0.3), t0 + 0.15);
     lfo.type = "sine";
     lfo.frequency.value = 1.6;
     lfoGain.gain.value = 0.008;
     lfo.connect(lfoGain).connect(gain.gain);
     osc.connect(gain).connect(ctx.destination);
-    osc.start(t0);
-    lfo.start(t0);
     let stopped = false;
+    // (19:21) Com o AudioContext SUSPENSO (sem gesto ainda), start/stop agendam
+    // num relógio congelado e o tom explode depois, quando alguém clica — uma das
+    // fontes da "frequênciazinha" fantasma. Só ligamos o tom com o relógio rodando.
+    const fire = () => {
+      if (stopped || ctx.state !== "running") return;
+      const t0 = ctx.currentTime;
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.exponentialRampToValueAtTime(Math.min(0.09, getTtsConfig().alertVolume * 0.3), t0 + 0.15);
+      osc.start(t0);
+      lfo.start(t0);
+    };
+    if (ctx.state === "running") fire();
+    else void ctx.resume().then(fire).catch(() => {});
     return (opts) => {
       if (stopped) return;
       stopped = true;
