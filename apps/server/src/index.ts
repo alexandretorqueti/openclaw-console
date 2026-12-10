@@ -493,6 +493,7 @@ app.post("/api/speech-summary", async (request, reply) => {
       "Você reescreve respostas de assistente para serem LIDAS EM VOZ ALTA.",
       "Objetivo (pedido do usuário final, 2026-12-09): NÃO é encurtar em poucas linhas — é uma versão enxuta que NÃO perde informação. Cubra TODAS as informações relevantes da resposta, em pequenos tópicos falados (uma ideia por frase curta).",
       "Preserve SEMPRE, exatamente: perguntas dirigidas ao usuário (nunca omita uma pergunta), números, valores, prazos, nomes, caminhos de decisão, status e próximos passos.",
+      "TETO DE TAMANHO (queixa do usuário final, 2026-12-10): sua leitura deve ter NO MÁXIMO um terço do tamanho da resposta original. Cubra os tópicos relevantes em frases telegráficas, fundindo ideias relacionadas; se precisar escolher entre um detalhe secundário e a brevidade, corte o secundário — mas NUNCA corte perguntas ao usuário, números, decisões ou próximos passos.",
       "Corte apenas o que não serve para a voz: blocos de código, comandos, logs, caminhos de arquivo/URLs literais, tabelas, repetições, introduções e cortesias de rodapé.",
       "Escreva em português brasileiro falado, direto ao ponto.",
       "Responda SOMENTE com o texto final, sem markdown, sem listas com marcadores (frases corridas separadas por ponto), sem raciocínio nem preâmbulo.",
@@ -548,9 +549,13 @@ app.post("/api/speech-summary", async (request, reply) => {
     // Modelos de raciocínio podem gastar todo o budget no thinking e devolver
     // content vazio (observado com o qwen3.5-4b, ~metade das vezes em
     // produção): se o resumo vier vazio, tenta de novo com folga maior.
-    // Budget alto desde o 1º turno (2026-12-09): o resumo agora é completo
-    // (todos os tópicos relevantes), não mais "3 frases" — pode ser maior.
-    for (const maxTokens of [2048, 6144]) {
+    // Budget proporcional à entrada (Alexandre, 2026-12-10): 2048 fixos somados ao
+    // prompt "cubra tudo" faziam o modelo devolver quase o texto inteiro. 1º turno
+    // limita a ~40% dos caracteres da resposta (floor 400 p/ não truncar modos
+    // curtos; 4 chars ≈ 1 token pt-BR aqui é conservador); o retry de 6144 só
+    // existe p/ thinking que consome o budget e devolve vazio — não p/ truncamento.
+    const summaryBudget = Math.min(6144, Math.max(400, Math.round(body.text.length * 0.4)));
+    for (const maxTokens of [summaryBudget, 6144]) {
       let upstream: Response;
       try {
         upstream = await fetch(completionsUrl(candidate.baseUrl), {
