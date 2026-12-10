@@ -560,13 +560,27 @@ app.post("/api/speech-summary", async (request, reply) => {
     const summaryBudget = tightBudget
       ? Math.min(6144, Math.max(220, Math.round(body.text.length * 0.18)))
       : 2048;
-    for (const maxTokens of [summaryBudget, 6144]) {
+    // Retry com régua mais dura (E2E 2026-12-10): dando só mais tokens, o 35B "voltava"
+    // ao comprimento natural (1104→981 chars) ignorando o teto de 1/3. A 2ª tentativa
+    // repete o pedido com instrução explícita de que a anterior estourou o teto.
+    const strictRetryMessages = tightBudget
+      ? [
+          { role: "system", content: [...summaryRulesByModo[body.modo ?? "resumo"], "A TENTATIVA ANTERIOR IGNOROU O TETO e foi cortada no meio. Nesta refaça: cumpra risca o limite de ~um terço do original, fundindo fatos correlatos em uma única frase e eliminando redundâncias entre parágrafos. Perguntas ao usuário, números, decisões e próximos passos continuam obrigatórios."].join("\n") },
+          { role: "user", content: body.text },
+        ]
+      : summaryMessages;
+    const attempts: { maxTokens: number; messages: { role: string; content: string }[] }[] = [
+      { maxTokens: summaryBudget, messages: summaryMessages },
+      { maxTokens: 6144, messages: strictRetryMessages },
+    ];
+    for (const attempt of attempts) {
+      const maxTokens = attempt.maxTokens;
       let upstream: Response;
       try {
         upstream = await fetch(completionsUrl(candidate.baseUrl), {
           method: "POST",
           headers: { "Content-Type": "application/json", ...(candidate.apiKey ? { Authorization: `Bearer ${candidate.apiKey}` } : {}) },
-          body: JSON.stringify({ model: candidate.model, temperature: 0.2, max_tokens: maxTokens, messages: summaryMessages }),
+          body: JSON.stringify({ model: candidate.model, temperature: 0.2, max_tokens: maxTokens, messages: attempt.messages }),
           signal: AbortSignal.timeout(120_000),
         });
       } catch (error: unknown) {
