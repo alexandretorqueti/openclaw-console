@@ -1048,14 +1048,52 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   // Trilha de espera (acessibilidade 2026-12-10): "musiquinha de elevador"
   // enquanto o agente processa; pausa quando a voz fala para não brigar com a
   // leitura; config na tela de Voz (waitingMusic).
+  // Refino (12:11): com leitura ativada, o fim do processamento NÃO para a
+  // trilha — entre o fim do run e a voz começar há o resumo + síntese (segundos).
+  // A música segura até a leitura efetivamente começar (pausa ao falar, para de
+  // vez ~2,5s depois que a leitura termina) ou até a janela de tolerância expirar.
   const musicActiveRef = useRef(false);
+  const musicReadSeenRef = useRef(false);
+  const musicGraceTimerRef = useRef<number | null>(null);
+  const musicSettleTimerRef = useRef<number | null>(null);
+  const clearMusicTimers = () => {
+    if (musicGraceTimerRef.current !== null) { window.clearTimeout(musicGraceTimerRef.current); musicGraceTimerRef.current = null; }
+    if (musicSettleTimerRef.current !== null) { window.clearTimeout(musicSettleTimerRef.current); musicSettleTimerRef.current = null; }
+  };
+  const stopMusicAndReset = () => { stopWaitingMusic(); musicActiveRef.current = false; musicReadSeenRef.current = false; };
   useEffect(() => {
-    if (!getTtsConfig().waitingMusic || !processing) { stopWaitingMusic(); musicActiveRef.current = false; return; }
-    if (ttsSpeaking) { pauseWaitingMusic(); return; } // voz fala por cima: pausa, mantém posição
-    if (!musicActiveRef.current) { startWaitingMusic(); musicActiveRef.current = true; }
-    else resumeWaitingMusic();
-  }, [processing, ttsSpeaking]);
-  useEffect(() => () => stopWaitingMusic(), []);
+    if (!getTtsConfig().waitingMusic) { clearMusicTimers(); stopMusicAndReset(); return; }
+    if (processing) {
+      clearMusicTimers();
+      musicReadSeenRef.current = false;
+      if (ttsSpeaking) { pauseWaitingMusic(); return; } // voz fala por cima: pausa, mantém posição
+      if (!musicActiveRef.current) { startWaitingMusic(); musicActiveRef.current = true; }
+      else resumeWaitingMusic();
+      return;
+    }
+    if (!musicActiveRef.current) return; // trilha nem estava tocando neste ciclo
+    if (ttsSpeaking) {
+      // a leitura COMEÇOU de fato: pausa a trilha (mantém posição) e cancela grace
+      clearMusicTimers();
+      musicReadSeenRef.current = true;
+      pauseWaitingMusic();
+      return;
+    }
+    if (musicReadSeenRef.current) {
+      // leitura terminou: assenta janelas entre chunks (2,5s) e derruba a trilha
+      if (musicSettleTimerRef.current === null) {
+        musicSettleTimerRef.current = window.setTimeout(() => { musicSettleTimerRef.current = null; stopMusicAndReset(); }, 2500);
+      }
+      return;
+    }
+    if (!ttsEnabled) { clearMusicTimers(); stopMusicAndReset(); return; } // sem leitura: fim = fim
+    // run acabou e a leitura ainda não começou: música continua segurando
+    resumeWaitingMusic();
+    if (musicGraceTimerRef.current === null) {
+      musicGraceTimerRef.current = window.setTimeout(() => { musicGraceTimerRef.current = null; clearMusicTimers(); stopMusicAndReset(); }, 45_000);
+    }
+  }, [processing, ttsSpeaking, ttsEnabled]);
+  useEffect(() => () => { clearMusicTimers(); stopWaitingMusic(); }, []);
   useEffect(() => () => { intentionalStopRef.current = true; dictationRef.current?.stop(); dictationRef.current = null; stopWakeCountdown(); if (pulseTimerRef.current !== undefined) window.clearTimeout(pulseTimerRef.current); }, []);
   // Auto-liga a escuta ao abrir o chat (quando ocioso): com o gate de wake,
   // nada vai para a caixa sem "ei, console" — ligar o mic não gera envio
