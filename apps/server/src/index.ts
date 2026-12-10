@@ -541,7 +541,9 @@ app.post("/api/speech-summary", async (request, reply) => {
     { role: "user", content: body.text },
   ];
   let failure: { kind: "network" | "upstream" | "empty"; status?: number; detail?: string } | null = null;
+  let truncatedFallback = "";
   for (const candidate of candidates) {
+    truncatedFallback = "";
     if (candidate.source === "fallback" && candidate.local && !loadedIds.has(candidate.model.toLowerCase()) && activeRuns.size > 0) {
       const idle = await waitForNoActiveRuns(60_000);
       app.log.info({ idle, activeRuns: activeRuns.size, model: candidate.model }, "speech summary waited for the local server to be free before loading the fallback model");
@@ -550,11 +552,14 @@ app.post("/api/speech-summary", async (request, reply) => {
     // content vazio (observado com o qwen3.5-4b, ~metade das vezes em
     // produção): se o resumo vier vazio, tenta de novo com folga maior.
     // Budget proporcional à entrada (Alexandre, 2026-12-10): 1 token ≈ 3,5 chars
-    // em pt-BR, então "um terço do texto" ≈ 0,12 × caracteres da entrada (a
-    // primeira tentativa de 0,4×chars saiu ~1,4× o original — sem limite real).
-    // Floor 180 tokens p/ modos curtos (curto/trecho/pedido) não truncarem; o
-    // retry de 6144 só existe p/ thinking que consome o budget e devolve vazio.
-    const summaryBudget = Math.min(6144, Math.max(180, Math.round(body.text.length * 0.12)));
+    // em pt-BR, então "um terço do texto" pede budget agressivo; floor 220 p/ não
+    // truncar modos curtos. Se o 1º turno bater no teto (finish_reason=length), o
+    // loop sube para 6144 — leitura truncada no meio da frase é pior que resumo
+    // longo; se ainda assim truncar, devolve o truncado (com aviso no log).
+    const tightBudget = !body.pedido && body.modo !== "detalhado";
+    const summaryBudget = tightBudget
+      ? Math.min(6144, Math.max(220, Math.round(body.text.length * 0.18)))
+      : 2048;
     for (const maxTokens of [summaryBudget, 6144]) {
       let upstream: Response;
       try {
@@ -577,14 +582,27 @@ app.post("/api/speech-summary", async (request, reply) => {
       }
       const payload = record(await upstream.json());
       const choices = Array.isArray(payload.choices) ? payload.choices : [];
-      const message = choices.length > 0 ? record(record(choices[0]).message) : {};
+      const choice = choices.length > 0 ? record(choices[0]) : {};
+      const message = record(choice.message);
       const summary = typeof message.content === "string" ? message.content.trim() : "";
-      if (summary) {
+      const truncated = choice.finish_reason === "length";
+      if (summary && !truncated) {
         app.log.info({ model: candidate.model, source: candidate.source }, "resumo por voz: modelo usado");
         return { summary, model: candidate.model, source: candidate.source };
       }
+      if (summary && truncated) {
+        // cortou no teto de tokens: guarda como último recurso e tenta com folga
+        app.log.warn({ model: candidate.model, maxTokens, chars: summary.length }, "resumo por voz: truncado por max_tokens; tentando com budget maior");
+        if (!truncatedFallback || summary.length > truncatedFallback.length) truncatedFallback = summary;
+        failure = null;
+        continue;
+      }
       app.log.warn({ model: candidate.model, maxTokens }, "resumo vazio (thinking consumiu o budget); tentando com mais tokens");
       failure = { kind: "empty" };
+    }
+    if (truncatedFallback) {
+      app.log.warn({ chars: truncatedFallback.length, model: candidate.model }, "resumo por voz: devolvendo truncado (acabaram os budgets)");
+      return { summary: truncatedFallback, model: candidate.model, source: candidate.source };
     }
   }
   if (failure?.kind === "network") throw Object.assign(new Error("Nenhum servidor disponível para o resumo por voz"), { code: "UNAVAILABLE" });
