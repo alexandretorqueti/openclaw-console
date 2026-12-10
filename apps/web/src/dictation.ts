@@ -479,6 +479,18 @@ export function stripWakeKeyword(text: string): string | null {
     const token = parts[index];
     const bare = token.replace(/^[^\p{L}]+|[^\p{L}]+$/gu, "");
     const kind = wakeTokenKind(bare);
+    if (!kind && index + 1 < parts.length) {
+      // "Jarbas" partido pelo Whisper em "jar bas": junta o token atual com o
+      // próximo e re-testa; consumindo os dois quando bate.
+      const next = parts[index + 1].replace(/^[^\p{L}]+|[^\p{L}]+$/gu, "");
+      if (next && wakeTokenKind(bare + next)) {
+        const prefixes = parts.slice(0, index).map((p) => p.replace(/^[^\p{L}]+|[^\p{L}]+$/gu, "").length);
+        if (prefixes.every((l) => l <= 4)) {
+          const at = text.indexOf(parts[index + 1]) + parts[index + 1].length;
+          return text.slice(at).replace(/^\s*|^[\s,.:;!?]+/, "").replace(/^[\s,.:;!?]+/, "");
+        }
+      }
+    }
     if (kind) {
       const prefixes = parts.slice(0, index).map((p) => p.replace(/^[^\p{L}]+|[^\p{L}]+$/gu, "").length);
       if (prefixes.length === 2 && prefixes.some((l) => l > 3)) return embeddedFallback(text);
@@ -501,6 +513,33 @@ function embeddedFallback(text: string): string | null {
 }
 
 // "long" = forma com "con-"; "short" = redução ("cola", "cula").
+
+// Distância de edição limitada (fuzzy fonético p/ gatilhos). Retorna max+1 se
+// passar do teto — chamadores usam teto 2.
+function editDistanceUpTo(a: string, b: string, max: number): number {
+  if (Math.abs(a.length - b.length) > max) return max + 1;
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i += 1) {
+    const cur = [i];
+    let rowMin = i;
+    for (let j = 1; j <= b.length; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      cur[j] = Math.min(cur[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost);
+      rowMin = Math.min(rowMin, cur[j]);
+    }
+    if (rowMin > max) return max + 1;
+    prev = cur;
+  }
+  return prev[b.length];
+}
+
+// (11:54) "Jarbas" vago: o Whisper corta a palavra em dois tokens ("jar bas") ou
+// troca vogal/consoante que a regex não cobre (iarbas, yarbas, darvas, jorbas...).
+// Fuzzy até distância 2, com lista negra de palavras reais próximas (barras,
+// barbas, ervas...) para não acordar com conteúdo legítimo.
+const JARBAS_CANONS = ["jarbas", "jalbas", "xarbas"];
+const WAKE_NEAR_DENY = new Set(["barbas", "barras", "barra", "ervas", "erva", "verbas", "verba", "cervas", "reservas", "obras", "orbais", "corais", "gerais", "janelas"]);
+
 function wakeTokenKind(token: string): "long" | "short" | null {
   const s = token
     .toLowerCase()
@@ -515,6 +554,15 @@ function wakeTokenKind(token: string): "long" | "short" | null {
   // Whisper: jarbas/jalbas/xarbas/djarbas + "jarba" sem s final.
   if (/^(?:j|x|dj|tch)[i]?ar[bvfh]?as?$/.test(s) && s.length >= 4) return "long";
   if (/^(?:j|x)a?l[bv]?as$/.test(s) && s.length >= 5) return "long";
+  const t = s.replace(/tch/g, "tx").replace(/dj/g, "j").replace(/y/g, "i").replace(/^ch/, "x");
+  if (t.length >= 5 && t.length <= 9 && !WAKE_NEAR_DENY.has(t) && /[rbv]/.test(t)) {
+    for (const canon of JARBAS_CANONS) {
+      if (editDistanceUpTo(t, canon, 2) <= (t.length >= 7 ? 2 : 1) || (t.length >= 6 && editDistanceUpTo(t, canon, 2) === 2 && /rb|rv|lb|lv|rbas?/.test(t + canon.slice(0, 0)))) return "long";
+    }
+    for (const canon of JARBAS_CANONS) {
+      if (t.length >= 6 && editDistanceUpTo(t, canon, 2) <= 2 && /[jbvfl][aeo]?s?$/.test(t)) return "long";
+    }
+  }
   return null;
 }
 
