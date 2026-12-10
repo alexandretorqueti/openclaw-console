@@ -575,14 +575,14 @@ body:has(.MuiCssBaseline-root), body { background: #0b1020; }
   position: fixed; left: 0; bottom: 10px; z-index: 45; pointer-events: none;
   font-size: 30px; line-height: 1; filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.45));
   opacity: 0; transition: opacity 0.45s ease;
-  animation: bailarina-passeio 15s linear infinite;
+  animation: bailarina-passeio 40s linear infinite;
 }
 .bailarina.tocando { opacity: 1; }
 .bailarina.pausada { opacity: 0.9; animation-play-state: paused; }
 .bailarina.pausada .bailarina-corpo, .bailarina.pausada .bailarina-nota { animation-play-state: paused; }
 .bailarina.fora { opacity: 0; animation-play-state: paused; }
-.bailarina-corpo { display: inline-block; transform-origin: 50% 90%; animation: bailarina-danca 0.62s ease-in-out infinite alternate; }
-.bailarina-nota { position: absolute; left: 55%; bottom: 72%; font-size: 14px; opacity: 0; animation: bailarina-nota 1.9s ease-out infinite; }
+.bailarina-corpo { display: inline-block; transform-origin: 50% 90%; animation: bailarina-danca 1.05s ease-in-out infinite alternate; }
+.bailarina-nota { position: absolute; left: 55%; bottom: 72%; font-size: 14px; opacity: 0; animation: bailarina-nota 2.8s ease-out infinite; }
 @keyframes bailarina-passeio {
   0% { transform: translateX(12px) scaleX(-1); }
   49.9% { transform: translateX(calc(100vw - 58px)) scaleX(-1); }

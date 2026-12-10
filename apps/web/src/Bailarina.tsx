@@ -8,7 +8,19 @@ import { subscribeWaitingMusic, waitingMusicState, type WaitingMusicState } from
 
 export function Bailarina() {
   const [state, setState] = useState<WaitingMusicState>(waitingMusicState());
-  useEffect(() => subscribeWaitingMusic(setState), []);
+  const [montada, setMontada] = useState(() => waitingMusicState() !== "stopped");
+  useEffect(() => {
+    let t: number | undefined;
+    // "acabou a música = sumiu": sai do DOM depois do fade (16:22); se a trilha
+    // voltar antes do fade acabar, ela emenda e continua dançando.
+    const unsub = subscribeWaitingMusic((next) => {
+      setState(next);
+      if (next === "stopped") t = window.setTimeout(() => setMontada(false), 500);
+      else { if (t !== undefined) window.clearTimeout(t); setMontada(true); }
+    });
+    return () => { if (t !== undefined) window.clearTimeout(t); unsub(); };
+  }, []);
+  if (!montada) return null;
   const cls = state === "playing" ? "tocando" : state === "paused" ? "pausada" : "fora";
   return (
     <div className={`bailarina ${cls}`} aria-hidden="true">
