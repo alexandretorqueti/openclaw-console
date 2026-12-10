@@ -17,6 +17,11 @@ export const WAITING_TRACKS: ReadonlyArray<{ file: string; title: string }> = [
   { file: "/music/air-strings.mp3", title: "Bach — Air (cordas)" },
   { file: "/music/goldberg-aria.mp3", title: "Bach — Aria Goldberg (Musopen)" },
   { file: "/music/mozart-sonata14.mp3", title: "Mozart — Sonata No. 14" },
+  // lote 3 (19:57, mais variação):
+  { file: "/music/gymnopedie-1.mp3", title: "Satie — Gymnopédie No. 1" },
+  { file: "/music/gymnopedie-3.mp3", title: "Satie — Gymnopédie No. 3" },
+  { file: "/music/valsa-flores.mp3", title: "Tchaikovsky — Valsa das Flores" },
+  { file: "/music/adagio-albinoni.mp3", title: "Albinoni — Adágio" },
 ];
 
 export type WaitingMusicState = "playing" | "paused" | "stopped";
@@ -47,7 +52,17 @@ const musicGainScale = () => {
   return Math.min(0.3, Math.max(0.03, vol * 0.45));
 };
 
-function startSynthFallback() {
+function startSynthFallback(): void {
+  // (19:57 APOSENTADO por pedido do Alexandre) — os acordes sintetizados eram a
+  // "musiquinha de tons". Com as faixas reais servindo em produção, toda recusa
+  // de play() era política de autoplay (sem gesto), não falta de áudio: agora a
+  // tentativa extra é NO PRÓXIMO GESTO, e erro real de carregamento = silêncio.
+  // A máquina de timer/contexto abaixo ficou morta de propósito p/ o stop/pause
+  // existentes continuarem válidos.
+}
+void 0;
+function startSynthFallbackRetired() {
+
   if (typeof window === "undefined" || synthTimer !== null) return;
   const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   if (!Ctx) return;
@@ -123,16 +138,21 @@ export function startWaitingMusic(force = false): void {
   el.volume = musicGainScale();
   el.preload = "auto";
   const audio = el;
-  audio.addEventListener("error", () => { if (el === audio) startSynthFallback(); });
-  audio.play().catch(() => { if (el === audio) startSynthFallback(); });
+  audio.addEventListener("error", () => { if (el === audio) { el = null; setMusicState("stopped"); } });
+  audio.play().catch(() => {
+    if (el !== audio) return;
+    // autoplay bloqueado sem gesto: UMA retomada no primeiro toque/tecla.
+    const retry = () => { if (el === audio) void audio.play().catch(() => { el = null; setMusicState("stopped"); }); };
+    window.addEventListener("pointerdown", retry, { once: true, passive: true });
+    window.addEventListener("keydown", retry, { once: true });
+  });
   setMusicState("playing");
 }
 
 // pausa (voz foi falar por cima) — mantém posição
 export function pauseWaitingMusic(): void { if (el) el.pause(); stopSynthFallback(); setMusicState("paused"); }
 export function resumeWaitingMusic(): void {
-  if (el) { el.volume = musicGainScale(); void el.play().catch(() => startSynthFallback()); setMusicState("playing"); return; }
-  if (synthTimer === null) startSynthFallback();
+  if (el) { el.volume = musicGainScale(); void el.play().catch(() => setMusicState("paused")); return; }
   setMusicState("playing");
 }
 export function stopWaitingMusic(): void {
