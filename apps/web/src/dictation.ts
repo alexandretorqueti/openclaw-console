@@ -15,6 +15,8 @@ export interface DictationEvents {
   onSpeechActivity?: () => void;
   /** Ciclo de gravação atingiu o tempo máximo tendo fala: hora de finalizar. */
   onSegmentEnd?: (blob: Blob, reason: SegmentReason) => void;
+  /** Calibração de ruído terminou: o VAD está ao vivo (fim do bip de espera). */
+  onReady?: () => void;
   /** Permissão negada, microfone desconectado ou gravador indisponível. */
   onError?: (message: string) => void;
 }
@@ -80,7 +82,8 @@ const SPEECH_STOP_RMS = 0.015; // histerese: abaixo disso: silêncio
 // Os limiares reais são calibrados nos primeiros ~2s de captura (ruído de
 // fundo do mic): start = média + 3·desvio, clampada em [0,008 .. 0,03].
 // Sem isso, microfone baixo nunca "fala" e o ditado não começa nunca.
-const CALIB_FRAMES = 20;
+const CALIB_FRAMES = 12; // ~1,2s de ruído de fundo (20→12 em 2026-12-10: menos gap
+// entre religar o mic e ouvir fala; média+3·desvio continua robusto na prática)
 const POLL_INTERVAL_MS = 100;
 const MIN_SEGMENT_BYTES = 1_000; // header + nada útil ≈ descarta
 const DEFAULT_MAX_SEGMENT_MS = 120_000; // 2 min: Whisper ficaria lento além disso
@@ -201,6 +204,8 @@ export function createWhisperDictation(
         const sd = Math.sqrt(Math.max(0, calibSq / CALIB_FRAMES - mean * mean));
         startThr = Math.min(SPEECH_START_RMS, Math.max(0.008, mean + 3 * sd + 0.004));
         stopThr = Math.max(0.004, startThr * 0.5);
+        // Mic ao vivo: o chamador encerra aqui o bip longo de "esquentando".
+        events.onReady?.();
       }
       return;
     }
@@ -329,6 +334,65 @@ export function createWhisperDictation(
 // ou comando de leitura tipo "repita" (grave duplo, "estou pronto"). WebAudio
 // puro (sem asset); falha de áudio nunca interrompe o ditado.
 let beepCtx: AudioContext | undefined;
+
+// Tom de "esquentando o microfone" (pedido do Alexandre, 2026-12-10 10:11): ao LIGAR
+// o mic toca um bip contínuo e baixinho com tremolo lento; quando ele ACABA (no
+// evento onReady, fim da calibração de ruído) o microfone já está ouvindo fala de
+// verdade — o pip agudo final fecha o aviso. Devolve um stop(): fade de ~80ms e,
+// se não for silenciado, o "pip" de "pode falar". Ganho baixo (0,022) para não
+// inflar a própria calibração do VAD que roda em paralelo.
+export function playMicWarmupTone(): (opts?: { silent?: boolean }) => void {
+  try {
+    beepCtx = beepCtx ?? new AudioContext();
+    if (beepCtx.state === "suspended") void beepCtx.resume();
+    const ctx = beepCtx;
+    const t0 = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    const lfo = ctx.createOscillator();
+    const lfoGain = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.value = 294;
+    gain.gain.setValueAtTime(0.0001, t0);
+    gain.gain.exponentialRampToValueAtTime(0.022, t0 + 0.15);
+    lfo.type = "sine";
+    lfo.frequency.value = 1.6;
+    lfoGain.gain.value = 0.008;
+    lfo.connect(lfoGain).connect(gain.gain);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(t0);
+    lfo.start(t0);
+    let stopped = false;
+    return (opts) => {
+      if (stopped) return;
+      stopped = true;
+      try {
+        const t = ctx.currentTime;
+        gain.gain.cancelScheduledValues(t);
+        gain.gain.setTargetAtTime(0.0001, t, 0.03);
+        osc.stop(t + 0.12);
+        lfo.stop(t + 0.12);
+      } catch { /* tom já encerrado */ }
+      if (opts?.silent) return;
+      try {
+        const t = ctx.currentTime + 0.1;
+        const pip = ctx.createOscillator();
+        const pipGain = ctx.createGain();
+        pip.type = "sine";
+        pip.frequency.value = 990;
+        pipGain.gain.setValueAtTime(0.0001, t);
+        pipGain.gain.exponentialRampToValueAtTime(0.06, t + 0.02);
+        pipGain.gain.exponentialRampToValueAtTime(0.0001, t + 0.12);
+        pip.connect(pipGain).connect(ctx.destination);
+        pip.start(t);
+        pip.stop(t + 0.16);
+      } catch { /* pip é opcional */ }
+    };
+  } catch {
+    return () => {};
+  }
+}
+
 export function playVoiceBeep(kind: "wake" | "cmd" = "wake") {
   try {
     beepCtx = beepCtx ?? new AudioContext();

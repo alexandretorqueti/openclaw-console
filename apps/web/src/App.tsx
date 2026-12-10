@@ -29,7 +29,7 @@ import { MultiColumnStream, useColumnLayout, useMeasuredHeight, type MultiColumn
 import { AttachmentPreviews } from "./AttachmentPreviews";
 import { useAttachments, type AttachmentItem } from "./attachments";
 import { parseVoiceCommand, parseConfirmReply, normalizeText } from "./voiceCommands";
-import { applyDictationTextTransforms, createWakeGate, createWhisperDictation, dictationSupported, playVoiceBeep, stripWakeKeyword, type DictationOutcome, type WakeGate, type WhisperDictation } from "./dictation";
+import { applyDictationTextTransforms, createWakeGate, createWhisperDictation, dictationSupported, playMicWarmupTone, playVoiceBeep, stripWakeKeyword, type DictationOutcome, type WakeGate, type WhisperDictation } from "./dictation";
 
 const colors = ["#7c6df2", "#24b47e", "#f0a23a", "#4c9ffe", "#e06c9f", "#27b4c8"];
 type ConsoleView = "conversations" | "agents" | "groups" | "providers" | "vigia";
@@ -703,13 +703,9 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   useEffect(() => {
     if (prevTtsSpeakingRef.current && !ttsSpeaking && sendConfirmUntilRef.current > 0) {
       armConfirmDeadline(14_000);
-      // Dúvida do Alexandre (00:43): ele fala "ok" durante o religar do mic
-      // (~1-2s de getUserMedia) e o primeiro "ok" se perde — por isso só
-      // pega na segunda vez. O bip agudo avisa "agora pode responder", ~0,9s
-      // depois do fim do áudio, quando o mic tipicamente já está ao vivo.
-      window.setTimeout(() => {
-        if (sendConfirmUntilRef.current > Date.now()) playVoiceBeep("wake");
-      }, 900);
+      // (2026-12-10 10:11) O beep fixo de 900ms saiu: o "pode responder" agora é
+      // o pip natural do fim do tom de aquecimento, disparado no onReady do mic —
+      // ou seja, exatamente quando a calibração termina e a fala passa a contar.
     }
     prevTtsSpeakingRef.current = ttsSpeaking;
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -797,6 +793,15 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   const pausedForTtsRef = useRef(false);
   // Parada intencional (botão, clique/digitação, envio) → não religa sozinho.
   const intentionalStopRef = useRef(false);
+  // Bip longo de "esquentando o mic" (pedido 2026-12-10 10:11): começa quando o
+  // microfone liga e termina NO onReady (calibração de ruído concluída) com um
+  // pip agudo — quando o som para, o microfone já está ouvindo de verdade.
+  const micToneStopRef = useRef<((opts?: { silent?: boolean }) => void) | null>(null);
+  const stopMicTone = (opts?: { silent?: boolean }) => {
+    const stop = micToneStopRef.current;
+    micToneStopRef.current = null;
+    stop?.(opts);
+  };
   // Gate de wake: nada vai para a caixa sem antes dizer "ei, console"; a janela
   // renova a cada fala aceita e fecha por expiração, "enviar" ou mic desligado.
   if (!wakeGateRef.current) wakeGateRef.current = createWakeGate({ windowMs: WAKE_WINDOW_MS });
@@ -943,6 +948,11 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     if (!micEnabled) return;
     if (dictationRef.current?.isActive()) return;
     if (!dictationSupported()) return;
+    // O tom cobre o tempo real de setup (getUserMedia + calibração): em vez de
+    // um beep em tempo fixo que avisava "pode falar" antes do mic estar vivo,
+    // o usuário ouve um bip contínuo que ACABA quando o VAD passa a detectar.
+    stopMicTone({ silent: true });
+    micToneStopRef.current = playMicWarmupTone();
     const dictation = createWhisperDictation({
       // Feedback visual de "o microfone te ouviu": o botão pisca verde a cada
       // fala detectada pelo VAD (sem isso, o usuário não tem como distinguir
@@ -953,7 +963,9 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
         pulseTimerRef.current = window.setTimeout(() => setSpeakingPulse(false), 700);
       },
       onSegmentEnd: (blob) => { void handleDictationSegment(blob); },
+      onReady: () => { stopMicTone(); },
       onError: (message) => {
+        stopMicTone({ silent: true });
         setSttError(message);
         if (dictationRef.current === dictation) {
           dictationRef.current = null;
@@ -965,6 +977,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     intentionalStopRef.current = false;
     await dictation.start();
     if (!dictation.isActive()) {
+      stopMicTone({ silent: true });
       if (dictationRef.current === dictation) {
         dictationRef.current = null;
         setListening(false);
@@ -982,6 +995,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     // fala do agente mantém as janelas de voz vivas; só o desligamento
     // intencional do mic (botão/comando) cancela.
     if (!opts?.keepVoiceFlows) { clearSpeechFollow(); clearSendConfirm(); }
+    stopMicTone({ silent: true });
     wakeGateRef.current?.close(); stopWakeCountdown(); autoResumeRef.current = false; dictationRef.current?.stop(); dictationRef.current = null; setListening(false);
   };
   const toggleListening = () => { if (dictationRef.current?.isActive()) stopListening(); else void startListening(); };

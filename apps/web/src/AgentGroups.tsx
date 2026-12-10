@@ -14,7 +14,7 @@ import type { ApiAgent, ApiMessage } from "./api";
 import { api } from "./api";
 import { MessageSpeechButton } from "./MessageSpeech";
 import { MultiColumnStream, useColumnLayout, useMeasuredHeight } from "./MultiColumnStream";
-import { applyDictationTextTransforms, createWakeGate, createWhisperDictation, dictationSupported, type WakeGate, type WhisperDictation } from "./dictation";
+import { applyDictationTextTransforms, createWakeGate, createWhisperDictation, dictationSupported, playMicWarmupTone, type WakeGate, type WhisperDictation } from "./dictation";
 import { parseVoiceCommand } from "./voiceCommands";
 
 type SendShortcut = "enter" | "ctrl-enter";
@@ -442,6 +442,8 @@ export function GroupChatPane({
   const [transcribing, setTranscribing] = useState(false);
   const [sttError, setSttError] = useState<string | null>(null);
   const dictationRef = useRef<WhisperDictation | null>(null);
+  // Stop do tom de "esquentando o mic" (fim = calibração concluída, pode falar).
+  const micToneStopRef = useRef<((opts?: { silent?: boolean }) => void) | null>(null);
   const wakeGateRef = useRef<WakeGate | null>(null);
   const GROUP_PAUSE_GAP_MS = 900;      // pausa que fecha segmento (texto cai na caixa)
   const GROUP_WAKE_WINDOW_MS = 45_000; // janela de ditado após "ei, console"
@@ -528,6 +530,9 @@ export function GroupChatPane({
   };
   const stopDictation = () => {
     wakeGateRef.current?.close();
+    const stopTone = micToneStopRef.current;
+    micToneStopRef.current = null;
+    stopTone?.({ silent: true });
     dictationRef.current?.stop();
     dictationRef.current = null;
     setListening(false);
@@ -538,10 +543,23 @@ export function GroupChatPane({
       return;
     }
     if (!micEnabled || !dictationSupported()) return;
+    // Bip longo de "esquentando" até o mic estar ao vivo (mesmo padrão do App).
+    const prevTone = micToneStopRef.current;
+    micToneStopRef.current = null;
+    prevTone?.({ silent: true });
+    micToneStopRef.current = playMicWarmupTone();
     const dictation = createWhisperDictation(
       {
         onSegmentEnd: (blob) => { void handleGroupSegment(blob); },
+        onReady: () => {
+          const stopTone = micToneStopRef.current;
+          micToneStopRef.current = null;
+          stopTone?.();
+        },
         onError: (message) => {
+          const stopTone = micToneStopRef.current;
+          micToneStopRef.current = null;
+          stopTone?.({ silent: true });
           setSttError(message);
           if (dictationRef.current === dictation) {
             dictationRef.current = null;
@@ -554,6 +572,9 @@ export function GroupChatPane({
     dictationRef.current = dictation;
     await dictation.start();
     if (!dictation.isActive()) {
+      const stopTone = micToneStopRef.current;
+      micToneStopRef.current = null;
+      stopTone?.({ silent: true });
       if (dictationRef.current === dictation) dictationRef.current = null;
       setListening(false);
       return;
