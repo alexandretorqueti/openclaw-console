@@ -469,10 +469,21 @@ export function createWakeGate(options: { windowMs?: number; onState?: (open: bo
   };
 }
 
+// (12:00, acessibilidade) Garbo REAL relatado pelo Alexandre: "Jarbas" isolado
+// saiu do Whisper como "Já, rapazes". Em recorte curto e sem contexto, o modelo
+// de linguagem troca nome próprio raro por palavra comum. Aliases de início de
+// frase cobrem os garbos conhecidos; interjeições opcionais ("ei") primeiro.
+const JARBAS_ALIAS_RE = /^\s*(?:(?:ei+|eh+|hey|oi|a[ií]+|j[aá])[\s,.:;!?]*)?(?:ra(?:p|b)[ae](?:z|s)e?s?|jar(?:b|v)[ae]s?)\b[\s,.:;!?]*/iu;
+
 export function stripWakeKeyword(text: string): string | null {
   // Casamento por tokens nos 3 primeiros: "console" (e variantes fonéticas) é
   // gatilho se as palavras antes forem interjeições curtas. O Whisper costuma
   // ouvir "ei console" como "e aí console", "aí consola", "e aí cola" etc.
+  const am = JARBAS_ALIAS_RE.exec(text);
+  if (am && am[0].trim()) {
+    const rest = text.slice(am[0].length).trim();
+    return rest; // alias consumido = gatilho reconhecido
+  }
   const parts = text.split(/\s+/).filter(Boolean);
   let consumed = 0;
   for (let index = 0; index < Math.min(3, parts.length); index += 1) {
@@ -566,4 +577,4 @@ function wakeTokenKind(token: string): "long" | "short" | null {
   return null;
 }
 
-const WAKE_EMBEDDED_RE = /\b(?:ei+|a[ií]+|ê|eh+|oi|ol[aá]|opa|hey|hai|tchau|ent[aã]o)\s*[,.:!?]*\s*(?:(?:o|a|os|as)\s*[,.:!?]*\s*)?(?:console|conso[ln][aeo]?|con[scz][oei]?ll?[aeo]?e?|c[oa]s[oei]?ll?[aeo]?e?|conco?l[aeo]?|cola|jar(?:b|v)[aeo]s?|xarbas|jalbas)\b/iu;
+const WAKE_EMBEDDED_RE = /\b(?:ei+|a[ií]+|ê|eh+|oi|ol[aá]|opa|hey|hai|tchau|ent[aã]o)\s*[,.:!?]*\s*(?:(?:o|a|os|as)\s*[,.:!?]*\s*)?(?:console|conso[ln][aeo]?|con[scz][oei]?ll?[aeo]?e?|c[oa]s[oei]?ll?[aeo]?e?|conco?l[aeo]?|cola|jar(?:b|v)[aeo]s?|xarbas|jalbas|j[aá]\s*ra(?:p|b)[ae]z?s|rapazes)\b/iu;
