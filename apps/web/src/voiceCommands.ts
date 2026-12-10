@@ -118,9 +118,9 @@ function parseSpeechCommand(t: string): VoiceCommand {
 // relê e re-pergunta; "não"/"cancela" → desiste (rascunho fica na caixa);
 // QUALQUER outra fala é instrução de correção (edit). Ancorado na fala inteira
 // e curto — frase longa é conteúdo, não sim.
-const CONFIRM_OK_RE = /^(t[áa]?\s+)?(o\p{Ll}+|bom|s+im|claro|cert(o|a)|isso|e\s+isso|pode(\s+(mandar?|enviar?|ir|fazer|seguir))?|mand(a|ar|e)|envi(a|ar)|mega\s?ok|bora|va[i|l]|confirm(a|o|do)|de\s+acordo|ok\s+pode)(\s+(ent[ãa]o|obrigad\p{Ll}*|vale|mesmo))?$/u;
+const CONFIRM_OK_RE = /^(s+im\s+|t[áa]\s+|ta\s+|tudo\s+|esta\s+|e\s+)?(o\p{Ll}+|bom|bem|boa|claro|cert(o|a)|exato|isso|e\s+isso|pode(\s+(mandar?|enviar?|ir|fazer|seguir|sim))?|podemos|mand(a|ar|e)|envi(a|ar)|mega\s?ok|bora|va[i|l]|confirm(a|o|ado)|de\s+acordo|ok\s+pode|beleza|perfeit[oa]|show|firme(za)?|segu(a|e)|vamos(\s+la)?|sim)(\s+(pode|ok|ent[ãa]o|mesmo|agora|manda(r)?|envia(r)?|obrigad\p{Ll}*|vale))*$/u;
 const CONFIRM_READ_RE = /^(po(?:de|ria|ssa)?\s+|me\s+)?(l[êe](\s+(tudo\s+)?de\s+novo)?|leia(\s+de\s+novo)?|ler(\s+de\s+novo)?|repita|repete|fala(\s+de\s+novo)?|falar\s+de\s+novo|mostra(\s+de\s+novo)?|volta(\s+e\s+le)?|de\s+novo|l[êe]\s+outra\s+vez)([!?.,\s]|$)/u;
-const CONFIRM_CANCEL_RE = /^(n[ãa]o(\s+(envia(r)?|manda(r)?|quero|pode|é\s+isso))?|cancel(a|e|ado)|para(\s+tudo)?|deixa\s+(pra\s+)?l[áa]|fica\s+n[ãa]o|esquece)([!?.,\s]|$)/u;
+const CONFIRM_CANCEL_RE = /^(n[ãa]o(\s+(envia(r)?|manda(r)?|quero|pode|preciso|precisa|fac(o|a)|é\s+isso|seja|agora))?|cancel(a|e|ado)|para(\s+tudo)?|deixa\s+(pra\s+)?l[áa]|fica\s+n[ãa]o|esquece)([!?.,\s]|$)/u;
 export type ConfirmReply = "ok" | "read" | "cancel" | "edit";
 export function parseConfirmReply(utterance: string): ConfirmReply {
   const t = normalizeText(utterance).replace(/\s+/g, " ").trim();

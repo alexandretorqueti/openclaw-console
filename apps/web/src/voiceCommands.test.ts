@@ -60,7 +60,7 @@ test("variants homofônicas do gatilho", () => {
 import { parseConfirmReply } from "./voiceCommands.js";
 
 test("confirmação: variações de sim", () => {
-  for (const u of ["Ok.", "tá ok", "ta bom", "pode", "pode mandar", "sim", "manda", "envia", "claro", "é isso", "bora"]) {
+  for (const u of ["Ok.", "tá ok", "ta bom", "pode", "pode mandar", "sim", "manda", "envia", "claro", "é isso", "bora", "tudo bem", "beleza", "pode enviar agora", "sim, pode", "está ok"]) {
     assert.equal(parseConfirmReply(u), "ok", u);
   }
 });
@@ -72,7 +72,7 @@ test("confirmação: LEIA relê e re-pergunta", () => {
 });
 
 test("confirmação: não/cancela desiste sem enviar", () => {
-  for (const u of ["não", "nao", "não envia", "cancela", "deixa pra lá", "esquece"]) {
+  for (const u of ["não", "nao", "não envia", "não precisa", "cancela", "deixa pra lá", "esquece"]) {
     assert.equal(parseConfirmReply(u), "cancel", u);
   }
 });

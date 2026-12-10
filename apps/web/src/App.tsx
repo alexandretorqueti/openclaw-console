@@ -610,7 +610,8 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   ttsEnabled?: boolean; ttsSpeaking?: boolean; ttsSupported?: boolean; onToggleTts?: () => void;
   // Fala com cancelamento pelo hook (pergunta "Está OK?") e fala transitória de
   // cortesia ("enviando a mensagem") — confirmação de envio por voz, 2026-12-09.
-  onSpeakText?: (text: string) => void; onSpeakDetached?: (text: string) => void;
+  // onSpeakText devolve a Promise da fala: a janela de resposta re-arma no fim.
+  onSpeakText?: (text: string) => void | Promise<void>; onSpeakDetached?: (text: string) => void;
   micEnabled?: boolean; onToggleMic?: () => void;
   vramVisible?: boolean; vramEnabled?: boolean; onToggleVram?: () => void;
   onVoiceNavigate?: (direction: "next" | "previous") => void;
@@ -683,15 +684,27 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     sendConfirmUntilRef.current = 0;
     if (sendConfirmTimerRef.current !== undefined) { window.clearTimeout(sendConfirmTimerRef.current); sendConfirmTimerRef.current = undefined; }
   };
+  const armConfirmDeadline = (ms: number) => {
+    sendConfirmUntilRef.current = Date.now() + ms;
+    if (sendConfirmTimerRef.current !== undefined) window.clearTimeout(sendConfirmTimerRef.current);
+    sendConfirmTimerRef.current = window.setTimeout(() => { sendConfirmUntilRef.current = 0; sendConfirmTimerRef.current = undefined; }, ms);
+  };
   const askSendConfirm = (text: string) => {
     const toRead = text.length > 500 ? `${text.slice(0, 500)} …o resto não vou ler` : text;
-    // janela conta a LEITURA também: ~90ms por caractere + 12s para responder.
-    const windowMs = 12_000 + Math.min(90 * toRead.length, 60_000);
-    sendConfirmUntilRef.current = Date.now() + windowMs;
-    if (sendConfirmTimerRef.current !== undefined) window.clearTimeout(sendConfirmTimerRef.current);
-    sendConfirmTimerRef.current = window.setTimeout(() => { sendConfirmUntilRef.current = 0; sendConfirmTimerRef.current = undefined; }, windowMs);
+    // BUG (queixa 2026-12-10 00:16): a janela contava do início da leitura e o
+    // mic fica PAUSADO enquanto a voz fala — quando a pergunta terminava já
+    // estava morta. Agora: teto estimado da leitura (150ms/char + 20s) e o
+    // efeito abaixo re-arma 12s DEPOIS que o áudio da pergunta termina, que é
+    // quando o microfone volta a ligar.
+    armConfirmDeadline(Math.min(150 * toRead.length, 90_000) + 20_000);
     void onSpeakTextRef.current?.(`${toRead} Está OK?`);
   };
+  const prevTtsSpeakingRef = useRef(false);
+  useEffect(() => {
+    if (prevTtsSpeakingRef.current && !ttsSpeaking && sendConfirmUntilRef.current > 0) armConfirmDeadline(12_000);
+    prevTtsSpeakingRef.current = ttsSpeaking;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ttsSpeaking]);
   const handleSendConfirmReply = async (utterance: string): Promise<void> => {
     const text = (draftRef.current || "").trim();
     if (!text) { clearSendConfirm(); return; }
@@ -952,7 +965,16 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     setListening(true);
     startWakeCountdown();
   };
-  const stopListening = () => { intentionalStopRef.current = true; clearSpeechFollow(); clearSendConfirm(); wakeGateRef.current?.close(); stopWakeCountdown(); autoResumeRef.current = false; dictationRef.current?.stop(); dictationRef.current = null; setListening(false); };
+  const stopListening = (opts?: { keepVoiceFlows?: boolean }) => {
+    intentionalStopRef.current = true;
+    // CAUSA RAIZ do "falo OK e não envia" (queixa 2026-12-10 00:16): enquanto a
+    // voz lê o rascunho, o efeito ttsSpeaking chama stopListening() — que estava
+    // CANCELANDO a janela de confirmação que a própria fala abriu. A pausa por
+    // fala do agente mantém as janelas de voz vivas; só o desligamento
+    // intencional do mic (botão/comando) cancela.
+    if (!opts?.keepVoiceFlows) { clearSpeechFollow(); clearSendConfirm(); }
+    wakeGateRef.current?.close(); stopWakeCountdown(); autoResumeRef.current = false; dictationRef.current?.stop(); dictationRef.current = null; setListening(false);
+  };
   const toggleListening = () => { if (dictationRef.current?.isActive()) stopListening(); else void startListening(); };
   // Mic desativado no topo da página: interrompe o ditado em andamento imediatamente.
   useEffect(() => {
@@ -966,7 +988,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     if (ttsSpeaking) {
       if (dictationRef.current?.isActive()) {
         pausedForTtsRef.current = true;
-        stopListening();
+        stopListening({ keepVoiceFlows: true });
       }
       return;
     }
@@ -2242,7 +2264,7 @@ function ConsoleApp() {
             {chatsVisible && <Box className="chats-overlay" onClick={(event) => { if (event.target === event.currentTarget) setChatsVisible(false); }}><ChatsPanel agents={agentsByRecent} selectedAgentId={agentId} onAgentSelect={setAgentId} sessions={sessions} summary={sessionSummaries[agentId]} selected={selectedSession} search={sessionSearchInput} onSearchChange={setSessionSearchInput} loading={sessionsLoading} loadingMore={sessionsLoadingMore} hasMore={sessionsHasMore}
               onSelect={(s) => { setSessionKey(s.key); setChatsVisible(false); }} onCreate={() => void create(agentId)} onLoadMore={loadMoreSessions}
               onRename={(s) => void renameSession(s)} onDelete={(s) => void deleteSession(s)} onToggleHidden={(s) => void toggleHiddenSession(s)} onShowDetails={(s) => { setDetailsForSession(s); setDetailsModalOpen(true); }} onClose={() => setChatsVisible(false)} /></Box>}
-            <ChatPane key={selectedSession?.key ?? "empty-chat"} agent={selectedAgent} session={selectedSession} mobile onToggleChats={() => setChatsVisible((v) => !v)} onVoiceNavigate={voiceNavigateAgent} onVoiceOpenAgent={openAgentChat} onVoiceSpeech={(cmd) => void tts.runSpeechCommand(cmd)} onSpeakText={(t) => void tts.speak(t)} onSpeakDetached={(t) => void tts.speakDetached(t)} messages={messages} loading={historyLoading} processing={processing} streamText={streamText} sendShortcut={sendShortcut} models={models} initialDraft={draftsRef.current.get(sessionKey) ?? ""} onDraftChange={(text) => { if (sessionKey) draftsRef.current.set(sessionKey, text); }} onShortcutChange={setSendShortcut} onSend={send} onModelChange={(ref) => selectedSession ? changeSessionModel(selectedSession, ref) : Promise.resolve()} onAbort={abort} onFork={() => void fork()} onShowDetails={() => { setChatsVisible(false); setDetailsModalOpen(true); }} ttsEnabled={tts.enabled} ttsSpeaking={tts.speaking} ttsSupported={tts.supported} onToggleTts={tts.toggle} micEnabled={micEnabled} onToggleMic={toggleMic} vramVisible={Boolean(vramModelRef)} vramEnabled={vramEnabled} onToggleVram={toggleVram} />
+            <ChatPane key={selectedSession?.key ?? "empty-chat"} agent={selectedAgent} session={selectedSession} mobile onToggleChats={() => setChatsVisible((v) => !v)} onVoiceNavigate={voiceNavigateAgent} onVoiceOpenAgent={openAgentChat} onVoiceSpeech={(cmd) => void tts.runSpeechCommand(cmd)} onSpeakText={(t) => tts.speak(t)} onSpeakDetached={(t) => void tts.speakDetached(t)} messages={messages} loading={historyLoading} processing={processing} streamText={streamText} sendShortcut={sendShortcut} models={models} initialDraft={draftsRef.current.get(sessionKey) ?? ""} onDraftChange={(text) => { if (sessionKey) draftsRef.current.set(sessionKey, text); }} onShortcutChange={setSendShortcut} onSend={send} onModelChange={(ref) => selectedSession ? changeSessionModel(selectedSession, ref) : Promise.resolve()} onAbort={abort} onFork={() => void fork()} onShowDetails={() => { setChatsVisible(false); setDetailsModalOpen(true); }} ttsEnabled={tts.enabled} ttsSpeaking={tts.speaking} ttsSupported={tts.supported} onToggleTts={tts.toggle} micEnabled={micEnabled} onToggleMic={toggleMic} vramVisible={Boolean(vramModelRef)} vramEnabled={vramEnabled} onToggleVram={toggleVram} />
           </>
         ) : (
           <>
@@ -2252,7 +2274,7 @@ function ConsoleApp() {
             {chatsColumnVisible ? <ChatsPanel agents={agentsByRecent} selectedAgentId={agentId} onAgentSelect={setAgentId} sessions={sessions} summary={sessionSummaries[agentId]} selected={selectedSession} search={sessionSearchInput} onSearchChange={setSessionSearchInput} loading={sessionsLoading} loadingMore={sessionsLoadingMore} hasMore={sessionsHasMore}
               onSelect={(s) => setSessionKey(s.key)} onCreate={() => void create(agentId)} onLoadMore={loadMoreSessions}
               onRename={(s) => void renameSession(s)} onDelete={(s) => void deleteSession(s)} onToggleHidden={(s) => void toggleHiddenSession(s)} onShowDetails={(s) => { setDetailsForSession(s); setDetailsModalOpen(true); }} /> : <Box className="chats-panel-placeholder" />}
-            <ChatPane key={selectedSession?.key ?? "empty-chat"} agent={selectedAgent} session={selectedSession} messages={messages} loading={historyLoading} processing={processing} streamText={streamText} sendShortcut={sendShortcut} models={models} initialDraft={draftsRef.current.get(sessionKey) ?? ""} onDraftChange={(text) => { if (sessionKey) draftsRef.current.set(sessionKey, text); }} onShortcutChange={setSendShortcut} onSend={send} onModelChange={(ref) => selectedSession ? changeSessionModel(selectedSession, ref) : Promise.resolve()} onAbort={abort} onFork={() => void fork()} onShowDetails={() => setDetailsModalOpen(true)} onToggleChats={() => setChatsColumnVisible((v) => !v)} onVoiceNavigate={voiceNavigateAgent} onVoiceOpenAgent={openAgentChat} onVoiceSpeech={(cmd) => void tts.runSpeechCommand(cmd)} onSpeakText={(t) => void tts.speak(t)} onSpeakDetached={(t) => void tts.speakDetached(t)} ttsEnabled={tts.enabled} ttsSpeaking={tts.speaking} ttsSupported={tts.supported} onToggleTts={tts.toggle} micEnabled={micEnabled} onToggleMic={toggleMic} vramVisible={Boolean(vramModelRef)} vramEnabled={vramEnabled} onToggleVram={toggleVram} />
+            <ChatPane key={selectedSession?.key ?? "empty-chat"} agent={selectedAgent} session={selectedSession} messages={messages} loading={historyLoading} processing={processing} streamText={streamText} sendShortcut={sendShortcut} models={models} initialDraft={draftsRef.current.get(sessionKey) ?? ""} onDraftChange={(text) => { if (sessionKey) draftsRef.current.set(sessionKey, text); }} onShortcutChange={setSendShortcut} onSend={send} onModelChange={(ref) => selectedSession ? changeSessionModel(selectedSession, ref) : Promise.resolve()} onAbort={abort} onFork={() => void fork()} onShowDetails={() => setDetailsModalOpen(true)} onToggleChats={() => setChatsColumnVisible((v) => !v)} onVoiceNavigate={voiceNavigateAgent} onVoiceOpenAgent={openAgentChat} onVoiceSpeech={(cmd) => void tts.runSpeechCommand(cmd)} onSpeakText={(t) => tts.speak(t)} onSpeakDetached={(t) => void tts.speakDetached(t)} ttsEnabled={tts.enabled} ttsSpeaking={tts.speaking} ttsSupported={tts.supported} onToggleTts={tts.toggle} micEnabled={micEnabled} onToggleMic={toggleMic} vramVisible={Boolean(vramModelRef)} vramEnabled={vramEnabled} onToggleVram={toggleVram} />
           </>
         )}
         <SessionDetailsModal agent={selectedAgent} session={detailsForSession ?? selectedSession} open={detailsModalOpen} onClose={() => setDetailsModalOpen(false)} />
