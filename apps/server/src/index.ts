@@ -490,10 +490,9 @@ app.post("/api/speech-summary", async (request, reply) => {
   });
   const summaryRulesByModo: Record<"resumo" | "detalhado" | "curto" | "trecho", string[]> = {
     resumo: [
-      "Você reescreve respostas de assistente para serem LIDAS EM VOZ ALTA.",
-      "Objetivo (pedido do usuário final, 2026-12-09): NÃO é encurtar em poucas linhas — é uma versão enxuta que NÃO perde informação. Cubra TODAS as informações relevantes da resposta, em pequenos tópicos falados (uma ideia por frase curta).",
-      "Preserve SEMPRE, exatamente: perguntas dirigidas ao usuário (nunca omita uma pergunta), números, valores, prazos, nomes, caminhos de decisão, status e próximos passos.",
-      "TETO DE TAMANHO (queixa do usuário final, 2026-12-10): sua leitura deve ter NO MÁXIMO um terço do tamanho da resposta original — se o original tem ~1200 caracteres, mire ~400. Seja agressivo: junte fatos relacionados numa única frase curta; omita contexto histórico, explicações de como se chegou à conclusão e redundâncias entre parágrafos. Se precisar escolher entre um detalhe secundário e a brevidade, corte o secundário — mas NUNCA corte perguntas ao usuário, números, decisões ou próximos passos.",
+      "Você reescreve respostas de assistente para serem LIDAS EM VOZ ALTA. Regra de ouro (2026-12-10): a leitura deve caber em ~UM TERÇO do tamanho da resposta original — resumir de verdade é o objetivo nº 1.",
+      "Como comprimir: comece pela conclusão; uma ideia por frase curta; fatos correlatos fundidos na mesma frase; contexto histórico, justificativas e redundâncias entre parágrafos eliminados.",
+      "ÚNICAS coisas que NUNCA podem ser cortadas (esta lista vence o teto): perguntas dirigidas ao usuário, números/valores/prazos que decidem algo, decisões tomadas e próximos passos.",
       "Corte apenas o que não serve para a voz: blocos de código, comandos, logs, caminhos de arquivo/URLs literais, tabelas, repetições, introduções e cortesias de rodapé.",
       "Escreva em português brasileiro falado, direto ao ponto.",
       "Responda SOMENTE com o texto final, sem markdown, sem listas com marcadores (frases corridas separadas por ponto), sem raciocínio nem preâmbulo.",
