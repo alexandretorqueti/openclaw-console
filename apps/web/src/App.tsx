@@ -1479,6 +1479,10 @@ function ConsoleApp() {
   const [notifications, setNotifications] = useState<ApiNotification[]>([]); const [notificationsAnchor, setNotificationsAnchor] = useState<HTMLElement | null>(null);
   const [sessionSummaries, setSessionSummaries] = useState<Record<string, ApiSessionSummary>>({});
   const lastSessionByAgentRef = useRef(new Map<string, string>());
+  // (19:16 bug da troca por voz) Seleção "grudada" do openAgentChat: o updater
+  // do loadSessions dava prioridade ao lastSessionByAgent (última visita) e
+  // amassava o chat mais recente escolhido pela voz.
+  const preferredVoiceSessionRef = useRef<{ agentId: string; key: string } | null>(null);
   const sessionLoadsRef = useRef(new Map<string, Promise<void>>()); const sessionLoadVersionRef = useRef(new Map<string, number>());
   const notificationsRef = useRef<ApiNotification[]>([]); const agentsRef = useRef<ApiAgent[]>([]);
   // Notificações aguardando o agente PARAR de processar (hasActiveRun false) para serem exibidas.
@@ -1634,13 +1638,17 @@ function ConsoleApp() {
   const loadSessions = useCallback(async (nextAgentId: string, offset = 0, append = false) => {
     if (!nextAgentId) return;
     const queryKey = `${nextAgentId}:${sessionSearch}`;
-    const version = append ? (sessionLoadVersionRef.current.get(nextAgentId) ?? 0) : (sessionLoadVersionRef.current.get(nextAgentId) ?? 0) + 1;
-    if (!append) sessionLoadVersionRef.current.set(nextAgentId, version);
-    const isCurrent = () => sessionLoadVersionRef.current.get(nextAgentId) === version;
+    // (19:16 bug) O dedup vinha DEPOIS do bump de versão: chamador #2 (efeito do
+    // agentId) invalidava a tarefa em andamento do chamador #1 (openAgentChat/
+    // navigateAgent) e as duas abortavam — barra de cima trocava, chat de baixo
+    // ficava no agente antigo. Quem chega numa tarefa rodando só a reutiliza.
     if (!append) {
       const running = sessionLoadsRef.current.get(queryKey);
       if (running) return running;
     }
+    const version = append ? (sessionLoadVersionRef.current.get(nextAgentId) ?? 0) : (sessionLoadVersionRef.current.get(nextAgentId) ?? 0) + 1;
+    if (!append) sessionLoadVersionRef.current.set(nextAgentId, version);
+    const isCurrent = () => sessionLoadVersionRef.current.get(nextAgentId) === version;
     const task = (async () => {
       append ? setSessionsLoadingMore(true) : setSessionsLoading(true);
       setError("");
@@ -1655,7 +1663,11 @@ function ConsoleApp() {
           const cached = await readCachedSessions(nextAgentId);
           if (isCurrent() && cached.length) {
             setSessions(cached); setSessionsNextOffset(cached.length);
-            setSessionKey((current) => lastSessionByAgentRef.current.get(nextAgentId) ?? (cached.some((s) => s.key === current) ? current : cached[0]?.key ?? ""));
+            setSessionKey((current) => {
+              const pref = preferredVoiceSessionRef.current;
+              if (pref && pref.agentId === nextAgentId && cached.some((s) => s.key === pref.key)) { preferredVoiceSessionRef.current = null; return pref.key; }
+              return lastSessionByAgentRef.current.get(nextAgentId) ?? (cached.some((s) => s.key === current) ? current : cached[0]?.key ?? "");
+            });
           }
         } catch { /* IndexedDB é opcional */ }
       }
@@ -1669,7 +1681,11 @@ function ConsoleApp() {
         setSessions((current) => append ? [...current, ...rows.filter((row) => !current.some((existing) => existing.key === row.key))] : rows);
         setSessionsHasMore(page.hasMore ?? offset + page.sessions.length < (page.totalCount ?? offset + page.sessions.length));
         setSessionsNextOffset(page.nextOffset ?? offset + page.sessions.length);
-        if (!append) setSessionKey((current) => sessionSearch ? rows[0]?.key ?? "" : lastSessionByAgentRef.current.get(nextAgentId) ?? (rows.some((s) => s.key === current) ? current : rows[0]?.key ?? ""));
+        if (!append) setSessionKey((current) => {
+          const pref = preferredVoiceSessionRef.current;
+          if (pref && pref.agentId === nextAgentId && !sessionSearch) { if (rows.some((s) => s.key === pref.key)) { preferredVoiceSessionRef.current = null; return pref.key; } preferredVoiceSessionRef.current = null; }
+          return sessionSearch ? rows[0]?.key ?? "" : lastSessionByAgentRef.current.get(nextAgentId) ?? (rows.some((s) => s.key === current) ? current : rows[0]?.key ?? "");
+        });
       } catch (e) {
         if (isCurrent() && !append) setError(e instanceof Error ? e.message : String(e));
       } finally {
@@ -1782,6 +1798,9 @@ function ConsoleApp() {
     const same = target.id === agentId;
     setAgentId(target.id);
     setView("conversations");
+    // sticky (19:16): a seleção da voz vence a política de "última visita" do
+    // loadSessions; consumida no primeiro updater que a encontrar na lista.
+    preferredVoiceSessionRef.current = best ? { agentId: target.id, key: best.key } : null;
     void loadSessions(target.id);
     if (best) setSessionKey(best.key);
     void tts.speakDetached(best ? `Abrindo ${target.name ?? target.id}` : same ? `${target.name ?? target.id} ainda nao tem conversa de chat` : `Abrindo ${target.name ?? target.id}, chat novo`);
