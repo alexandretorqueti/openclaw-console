@@ -325,6 +325,17 @@ button, input, textarea { font: inherit; }
 .composer-toolbar .mic-countdown { position: absolute; pointer-events: none; color: #f0a23a !important; }
 .composer-toolbar .mic-countdown.urgent { color: #ef7180 !important; }
 
+/* Microfone GLOBAL do console (BrandRail, 2026-12-11): uma tecla de voz para
+todos os chats; anel = countdown da janela (urgente <10s, verde = fala ativa). */
+.rail-voice { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 38px; height: 38px; margin: 2px 0 6px; flex: 0 0 auto; }
+.rail-voice .rail-mic { width: 38px; height: 38px; border-radius: 11px !important; color: #7c6df2 !important; background: rgba(124, 109, 242, .12) !important; border: 1px solid rgba(124, 109, 242, .35) !important; }
+.rail-voice .rail-mic:hover { color: #fff !important; background: rgba(124, 109, 242, .8) !important; }
+.rail-voice .rail-mic.Mui-disabled { opacity: .45; }
+.rail-voice .rail-mic.voice-live { color: #fff !important; background: linear-gradient(145deg, #e05252, #c23a3a) !important; border-color: rgba(224, 82, 82, .6) !important; animation: mic-pulse 1.8s ease-out infinite; }
+.rail-voice .rail-mic.voice-live.voice-pulse { background: linear-gradient(145deg, #2fb57a, #1f8f5f) !important; border-color: rgba(47, 181, 122, .65) !important; animation: none; }
+.rail-voice .rail-mic-countdown { position: absolute; top: -1px; left: -1px; pointer-events: none; color: #f0a23a !important; }
+.rail-voice .rail-mic-countdown.urgent { color: #ef7180 !important; }
+
 .agent-profile-card { display: flex; align-items: center; gap: 12px; margin-top: 18px; padding: 13px; border: 1px solid rgba(130, 141, 177, .12); border-radius: 14px !important; background: rgba(72, 81, 113, .06) !important; }
 .detail-label { color: #747d99; font-size: .67rem !important; letter-spacing: .08em !important; text-transform: uppercase; margin-bottom: 6px !important; }
 .monospace { overflow: hidden; text-overflow: ellipsis; font-family: ui-monospace, SFMono-Regular, Menlo, monospace !important; color: #a99fff; }
