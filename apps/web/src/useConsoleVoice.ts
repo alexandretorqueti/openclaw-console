@@ -91,6 +91,14 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
 
   const composerRef = useRef<VoiceComposerTarget | null>(null);
   const dictationRef = useRef<WhisperDictation | null>(null);
+  // Mutex de start (2026-12-11): `active` só vira true depois do await
+  // getUserMedia; sem isto, dois efeitos no mesmo tick (fim do TTS, processing,
+  // micEnabled) passavam o guard de isActive() e criavam DOIS motores — o mesmo
+  // áudio era transcrito duas vezes (texto duplicado na caixa e leitura em dobro).
+  const startingRef = useRef(false);
+  // Anti-duplicata de finals: mesma fala transcrita duas vezes em ≤3s é eco do
+  // race antigo / sobreposição de segmentos do Whisper — descarta a segunda.
+  const lastFinalRef = useRef<{ text: string; at: number }>({ text: "", at: 0 });
   const wakeGateRef = useRef<WakeGate | null>(null);
   const wakeIntervalRef = useRef<number | undefined>(undefined);
   const pulseTimerRef = useRef<number | undefined>(undefined);
@@ -328,6 +336,8 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
     if (!gate) return;
     const raw = await transcribeSegment(blob);
     const trimmed = raw.trim();
+    if (trimmed && trimmed === lastFinalRef.current.text && Date.now() - lastFinalRef.current.at < 3_000) return;
+    if (trimmed) lastFinalRef.current = { text: trimmed, at: Date.now() };
     if (!trimmed) {
       setSttError("O microfone gravou, mas nenhuma fala foi detectada — verifique o volume/dispositivo de entrada do microfone.");
       return;
@@ -371,7 +381,9 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
 
   const startListening = async () => {
     if (!depsRef.current.micEnabled) return;
-    if (dictationRef.current?.isActive()) return;
+    if (startingRef.current || dictationRef.current?.isActive()) return;
+    startingRef.current = true;
+    try {
     if (!dictationSupported()) return;
     stopMicTone({ silent: true });
     micToneStopRef.current = playMicWarmupTone();
@@ -395,6 +407,13 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
     dictationRef.current = dictation;
     intentionalStopRef.current = false;
     await dictation.start();
+    // Alguém chamou stop() enquanto o mic aquecia (desligar/trocar de aba):
+    // não assume o estado nem abre countdown — devolve o microfone e sai.
+    if (dictationRef.current !== dictation) {
+      dictation.stop();
+      stopMicTone({ silent: true });
+      return;
+    }
     if (!dictation.isActive()) {
       stopMicTone({ silent: true });
       if (dictationRef.current === dictation) {
@@ -408,6 +427,9 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
     if (openDirectAfterReadyRef.current) {
       openDirectAfterReadyRef.current = false;
       maybeOpenDirect();
+    }
+    } finally {
+      startingRef.current = false;
     }
   };
 
@@ -426,7 +448,7 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
   };
 
   const toggleListening = useCallback(() => {
-    if (dictationRef.current?.isActive()) stopListening();
+    if (dictationRef.current || startingRef.current) stopListening();
     else {
       // Clique no botão = intenção de falar: abre a janela direta assim que o mic aquece.
       openDirectAfterReadyRef.current = true;
