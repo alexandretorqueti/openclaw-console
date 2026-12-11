@@ -51,7 +51,9 @@ export interface ConsoleVoiceDeps {
   /** tts.speakDetached — aviso curto imune a reset do stream */
   speakDetached: (text: string) => void;
   /** tts.runSpeechCommand — "repita" e pedidos livres à IA da leitura */
-  runSpeechCommand: (cmd: { pedido?: string }) => void;
+  runSpeechCommand: (cmd: { pedido?: string; fallbackText?: string }) => void;
+  /** Última mensagem assistant visível do chat ativo (fallback do "repita" pós-reload) */
+  getLastAssistantText: () => string;
   navigateChat: (dir: "next" | "previous") => void;
   openAgentByName: (name: string) => void;
   canNewChat: () => boolean;
@@ -250,13 +252,13 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
         playVoiceBeep("cmd");
         clearSpeechFollow();
         if (voiceCommand.pedido) {
-          void d.runSpeechCommand({ pedido: voiceCommand.pedido });
+          void d.runSpeechCommand({ pedido: voiceCommand.pedido, fallbackText: d.getLastAssistantText() });
         } else {
           speechFollowUntilRef.current = Date.now() + SPEECH_FOLLOW_MS;
           speechFollowTimerRef.current = window.setTimeout(() => {
             speechFollowUntilRef.current = 0;
             speechFollowTimerRef.current = undefined;
-            void d.runSpeechCommand({});
+            void d.runSpeechCommand({ fallbackText: depsRef.current.getLastAssistantText() });
           }, SPEECH_FOLLOW_MS);
         }
       } else if (voiceCommand.type === "undoWords") {
@@ -355,7 +357,7 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
     if (parseVoiceCommand(applyDictationTextTransforms(trimmed).trim())) { processDictatedText(trimmed); return; }
     if (speechFollowUntilRef.current && Date.now() < speechFollowUntilRef.current) {
       clearSpeechFollow();
-      void depsRef.current.runSpeechCommand({ pedido: trimmed });
+      void depsRef.current.runSpeechCommand({ pedido: trimmed, fallbackText: depsRef.current.getLastAssistantText() });
       return;
     }
     // Camada 2: IA local desambigua homófonos usando a caixa como contexto.
@@ -476,8 +478,11 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
       return;
     }
     if (!was) return;
-    if (sendConfirmUntilRef.current > 0) { armSendConfirm(14_000); playVoiceBeep("await"); return; }
-    if (newChatUntilRef.current > 0) { armNewChatConfirm(12_000); playVoiceBeep("await"); return; }
+    // Janela de confirmação pendente: re-arma o timer E religa o motor de ditado —
+    // a pausa por fala parou o mic; sem restart aqui o bip de "aguardando" tocava
+    // com o microfone desligado (queixa 2026-12-11: "falou 'está OK' e desligou o mic").
+    if (sendConfirmUntilRef.current > 0) { armSendConfirm(14_000); playVoiceBeep("await"); void startListening(); return; }
+    if (newChatUntilRef.current > 0) { armNewChatConfirm(12_000); playVoiceBeep("await"); void startListening(); return; }
     if (!depsRef.current.micEnabled || !dictationSupported()) return;
     openDirectAfterReadyRef.current = true;
     void startListening();

@@ -33,6 +33,7 @@ import { getTtsConfig } from "./ttsConfig";
 import { startWaitingMusic, stopWaitingMusic, pauseWaitingMusic, resumeWaitingMusic } from "./waitingMusic";
 import { Bailarina } from "./Bailarina";
 import { applyDictationTextTransforms, createWakeGate, createWhisperDictation, dictationSupported, playMicWarmupTone, playVoiceBeep, stripWakeKeyword, type DictationOutcome, type WakeGate, type WhisperDictation } from "./dictation";
+import { useConsoleVoice, type ConsoleVoiceHandle, type VoiceComposerTarget } from "./useConsoleVoice";
 
 const colors = ["#7c6df2", "#24b47e", "#f0a23a", "#4c9ffe", "#e06c9f", "#27b4c8"];
 type ConsoleView = "conversations" | "agents" | "groups" | "providers" | "vigia";
@@ -168,16 +169,27 @@ function downloadChat(agent: ApiAgent | undefined, session: ApiSession | undefin
 }
 function clientId() { return globalThis.crypto?.randomUUID?.() ?? `client-${Date.now()}-${Math.random().toString(36).slice(2)}`; }
 
-function BrandRail({ view, onNavigate, notifications, notificationsAnchor, onToggleNotifications, onCloseNotifications, onSelectNotification, onMarkAllRead, monitorMode, monitorError, onCycleMonitorMode, vigiaListening }: {
+function BrandRail({ view, onNavigate, notifications, notificationsAnchor, onToggleNotifications, onCloseNotifications, onSelectNotification, onMarkAllRead, monitorMode, monitorError, onCycleMonitorMode, vigiaListening, voice }: {
   view: ConsoleView; onNavigate: (view: ConsoleView) => void;
   notifications: ApiNotification[]; notificationsAnchor: HTMLElement | null;
   onToggleNotifications: (anchor: HTMLElement) => void; onCloseNotifications: () => void;
   onSelectNotification: (session: ApiSession) => void; onMarkAllRead: () => void;
   monitorMode: MonitorMode; monitorError: string | null; onCycleMonitorMode: () => void;
   vigiaListening?: boolean;
+  // Microfone global do console (2026-12-11): um só botão para todos os chats.
+  voice?: { on: boolean; listening: boolean; remainingMs: number | null; mode: "wake" | "direct" | null; pulse: boolean; transcribing: boolean; error: string | null; supported: boolean; toggle: () => void };
 }) {
+  const voiceTip = !voice ? "" : voice.error ? `Voz: ${voice.error}` : !voice.supported ? "Ditado por voz não suportado neste navegador" : !voice.on ? 'Ligar o microfone do console — depois diga "fala comigo, Jarbas" (ou só "ei, console") para começar; "enviar" relê e pede o "ok"; "novo chat" abre conversa limpa' : voice.transcribing ? "Transcrevendo no Whisper…" : voice.pulse ? (voice.remainingMs !== null ? "Entendi… (transcrevendo a pausa)" : "Ouvindo o gatilho…") : voice.remainingMs !== null ? (voice.mode === "direct" ? `Pode falar direto, sem gatilho (fecha em ${Math.ceil(voice.remainingMs / 1000)}s)` : `Janela de ditado aberta — "enviar" relê e pede seu "ok"; "apaga tudo"/"volta N palavras" corrigem; "repita" controla a voz (fecha em ${Math.ceil(voice.remainingMs / 1000)}s)`) : 'Ouvindo o gatilho: diga "fala comigo, Jarbas" ou "ei, console"';
   return <Box className="brand-rail">
     <Box className="brand-mark">C</Box>
+    <Box className="rail-voice">
+      {voice?.listening && voice.remainingMs !== null && <CircularProgress className={voice.remainingMs <= 10_000 ? "rail-mic-countdown urgent" : "rail-mic-countdown"} variant="determinate" size={43} thickness={4} value={Math.min(100, (voice.remainingMs / (voice.mode === "direct" ? 8_000 : 45_000)) * 100)} />}
+      <Tooltip placement="right" title={voiceTip}>
+        <IconButton className={`rail-button rail-mic${voice?.on && voice.listening ? " voice-live" : ""}${voice?.pulse ? " voice-pulse" : ""}`} onClick={voice?.toggle} disabled={!voice?.supported} aria-label={voice?.on && voice?.listening ? "Desligar microfone do console" : "Ligar microfone do console (fala comigo, Jarbas)"} aria-pressed={Boolean(voice?.on)}>
+          {voice?.transcribing ? <CircularProgress size={18} /> : voice?.on && voice?.listening ? <StopCircleRounded /> : voice?.on ? <MicRounded /> : <MicOffRounded />}
+        </IconButton>
+      </Tooltip>
+    </Box>
     <Tooltip title={notifications.length ? `${notifications.length} notificação${notifications.length === 1 ? "" : "es"}` : "Notificações"} placement="right">
       <IconButton className={notificationsAnchor ? "rail-button active notification-bell" : "rail-button notification-bell"} onClick={(event) => onToggleNotifications(event.currentTarget)} aria-label="Notificações">
         <Badge badgeContent={notifications.length} color="error" max={99} overlap="circular">
@@ -607,21 +619,13 @@ async function resetSessionContext(key: string): Promise<void> {
   } catch { /* rede caiu? próximo ciclo tenta de novo */ }
 }
 
-function ChatPane({ agent, session, messages, loading, processing, streamText, sendShortcut, models, initialDraft = "", onDraftChange, mobile = false, onToggleChats, onShortcutChange, onSend, onModelChange, onAbort, onFork, onShowDetails, ttsEnabled = false, ttsSpeaking = false, ttsSupported = false, onToggleTts, micEnabled = true, onToggleMic, vramVisible = false, vramEnabled = true, onToggleVram, onSpeakText, onSpeakDetached, onVoiceNavigate, onVoiceOpenAgent, onVoiceSpeech }: {
+function ChatPane({ agent, session, messages, loading, processing, streamText, sendShortcut, models, initialDraft = "", onDraftChange, mobile = false, onToggleChats, onShortcutChange, onSend, onModelChange, onAbort, onFork, onShowDetails, ttsEnabled = false, ttsSpeaking = false, ttsSupported = false, onToggleTts, voice, vramVisible = false, vramEnabled = true, onToggleVram }: {
   agent?: ApiAgent; session?: ApiSession; messages: ApiMessage[]; loading: boolean; processing: boolean; streamText: string; sendShortcut: SendShortcut;
   models: ApiModel[]; initialDraft?: string; onDraftChange: (text: string) => void; mobile?: boolean; onToggleChats: () => void; onShortcutChange: (shortcut: SendShortcut) => void; onSend: (message: string, attachments?: AttachmentItem[], opts?: { viaVoiceConfirm?: boolean }) => Promise<void>; onModelChange: (modelRef: string) => Promise<void>; onAbort: () => Promise<void>; onFork: () => void; onShowDetails: () => void;
   ttsEnabled?: boolean; ttsSpeaking?: boolean; ttsSupported?: boolean; onToggleTts?: () => void;
-  // Fala com cancelamento pelo hook (pergunta "Está OK?") e fala transitória de
-  // cortesia ("enviando a mensagem") — confirmação de envio por voz, 2026-12-09.
-  // onSpeakText devolve a Promise da fala: a janela de resposta re-arma no fim.
-  onSpeakText?: (text: string) => void | Promise<void>; onSpeakDetached?: (text: string) => void;
-  micEnabled?: boolean; onToggleMic?: () => void;
+  // Microfone global do console (2026-12-11): o composer se registra como alvo do ditado.
+  voice: ConsoleVoiceHandle;
   vramVisible?: boolean; vramEnabled?: boolean; onToggleVram?: () => void;
-  onVoiceNavigate?: (direction: "next" | "previous") => void;
-  onVoiceOpenAgent?: (name: string) => void;
-  // Comandos de voz sobre a leitura da última resposta ("repita", "a parte final
-  // sem resumir", "resumo menos conciso") — ligado ao hook de TTS (2026-12-09).
-  onVoiceSpeech?: (cmd: { pedido?: string }) => void;
 }) {
   // O rascunho sobrevive à troca de chat/agente: o estado inicial vem do mapa de
   // rascunhos do ConsoleApp (por sessão) e toda alteração é propagada de volta.
@@ -654,91 +658,6 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   const streamRef = useRef<MultiColumnStreamHandle | null>(null);
   const columnLayout = useColumnLayout<HTMLDivElement>();
   const composerMeasure = useMeasuredHeight<HTMLDivElement>();
-  // Callbacks de navegação por voz: refs mantêm a versão mais recente (o
-  // reconhecimento fecha closures na criação — padrão usado pelo draft/envio).
-  const onVoiceNavigateRef = useRef(onVoiceNavigate);
-  onVoiceNavigateRef.current = onVoiceNavigate;
-  const onVoiceOpenAgentRef = useRef(onVoiceOpenAgent);
-  onVoiceOpenAgentRef.current = onVoiceOpenAgent;
-  const onVoiceSpeechRef = useRef(onVoiceSpeech);
-  onVoiceSpeechRef.current = onVoiceSpeech;
-  // Janela pós-bip do "repita" (2026-12-09): depois do gatilho, a próxima fala é
-  // enviada como pedido livre à IA resumidora; silencios → replay puro.
-  const SPEECH_FOLLOW_MS = 4_500;
-  const speechFollowUntilRef = useRef(0);
-  const speechFollowTimerRef = useRef<number | undefined>(undefined);
-  const clearSpeechFollow = () => {
-    speechFollowUntilRef.current = 0;
-    if (speechFollowTimerRef.current !== undefined) { window.clearTimeout(speechFollowTimerRef.current); speechFollowTimerRef.current = undefined; }
-  };
-  // Confirmação de envio em dois tempos (Alexandre, 2026-12-09, 22:53): "enviar"
-  // não manda mais direto — a voz relê o rascunho e pergunta "Está OK?", e a
-  // próxima fala é a RESPOSTA: "ok/manda/pode" envia; "leia/de novo" relê e
-  // re-pergunta; "não/cancela" desiste (rascunho fica); qualquer outra coisa é
-  // instrução de correção (4B via /api/voice-quick "edit"). Silêncio até a
-  // janela expirar = cancela — nada sai sem um "sim" falado.
-  const onSpeakTextRef = useRef(onSpeakText);
-  onSpeakTextRef.current = onSpeakText;
-  const onSpeakDetachedRef = useRef(onSpeakDetached);
-  onSpeakDetachedRef.current = onSpeakDetached;
-  const sendConfirmUntilRef = useRef(0);
-  const sendConfirmTimerRef = useRef<number | undefined>(undefined);
-  const clearSendConfirm = () => {
-    sendConfirmUntilRef.current = 0;
-    if (sendConfirmTimerRef.current !== undefined) { window.clearTimeout(sendConfirmTimerRef.current); sendConfirmTimerRef.current = undefined; }
-  };
-  const armConfirmDeadline = (ms: number) => {
-    sendConfirmUntilRef.current = Date.now() + ms;
-    if (sendConfirmTimerRef.current !== undefined) window.clearTimeout(sendConfirmTimerRef.current);
-    sendConfirmTimerRef.current = window.setTimeout(() => { sendConfirmUntilRef.current = 0; sendConfirmTimerRef.current = undefined; }, ms);
-  };
-  const askSendConfirm = (text: string) => {
-    const toRead = text.length > 500 ? `${text.slice(0, 500)} …o resto não vou ler` : text;
-    // BUG (queixa 2026-12-10 00:16): a janela contava do início da leitura e o
-    // mic fica PAUSADO enquanto a voz fala — quando a pergunta terminava já
-    // estava morta. Agora: teto estimado da leitura (150ms/char + 20s) e o
-    // efeito abaixo re-arma 12s DEPOIS que o áudio da pergunta termina, que é
-    // quando o microfone volta a ligar.
-    armConfirmDeadline(Math.min(150 * toRead.length, 90_000) + 20_000);
-    void onSpeakTextRef.current?.(`${toRead} Está OK?`);
-  };
-  const prevTtsSpeakingRef = useRef(false);
-  useEffect(() => {
-    if (prevTtsSpeakingRef.current && !ttsSpeaking && sendConfirmUntilRef.current > 0) {
-      armConfirmDeadline(14_000);
-      playVoiceBeep("await");
-      // (2026-12-10 10:11) O beep fixo de 900ms saiu: o "pode responder" agora é
-      // o pip natural do fim do tom de aquecimento, disparado no onReady do mic —
-      // ou seja, exatamente quando a calibração termina e a fala passa a contar.
-    }
-    prevTtsSpeakingRef.current = ttsSpeaking;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ttsSpeaking]);
-  const handleSendConfirmReply = async (utterance: string): Promise<void> => {
-    const text = (draftRef.current || "").trim();
-    if (!text) { clearSendConfirm(); return; }
-    const kind = parseConfirmReply(applyDictationTextTransforms(utterance).trim());
-    if (kind === "ok") {
-      clearSendConfirm();
-      playVoiceBeep("sent");
-      void onSpeakDetachedRef.current?.("enviando a mensagem");
-      void submitDraft({ viaVoiceConfirm: true });
-      return;
-    }
-    if (kind === "read") { playVoiceBeep("cmd"); askSendConfirm(text); return; }
-    if (kind === "cancel") {
-      clearSendConfirm();
-      void onSpeakDetachedRef.current?.("deixei aqui na caixa");
-      return;
-    }
-    // Correção: o 4B reescreve o rascunho com o ditado; re-leio e re-pergunto.
-    const fixed = await api.voiceQuick("edit", { texto: text, fala: utterance.slice(0, 1200) });
-    if (!sendConfirmUntilRef.current) return; // janela fechou enquanto o 4B pensava
-    const next = fixed && fixed !== text && fixed.length <= text.length * 2 + 300 ? fixed : text;
-    draftRef.current = next;
-    updateDraft(next);
-    askSendConfirm(next || text);
-  };
   // Timer do "Enter com debounce": no modo ctrl-enter, Enter quebra linha; se o
   // usuário não digitar mais nada em 1s, a mensagem é enviada automaticamente.
   const enterDebounceRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -749,13 +668,6 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
   const busyRef = useRef(busy);
   busyRef.current = busy;
 
-  // ---- Ditado por voz: o botão de microfone transcreve a fala e anexa o texto
-  // ao rascunho. Se o usuário ficar 6s sem falar (com o mic ligado), o texto
-  // acumulado é enviado automaticamente (com countdown visível no botão);
-  // desligar o botão cancela o envio. Após a resposta do agente, o mic religa
-  // sozinho para o fluxo contínuo de ditado. ----
-  const DICTATION_PAUSE_GAP_MS = 900; // pausa que fecha segmento (texto "quase ao vivo")
-  const WAKE_WINDOW_MS = 45_000;         // janela de ditado após "ei, console"
   // ---- Print da tela: o BFF consulta o helper console-shot no host (portal
   // Wayland), que captura a tela real; o front reduz e anexa ao composer.
   const [screenshotBusy, setScreenshotBusy] = useState(false);
@@ -784,268 +696,6 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     }
   }, [screenshotBusy, attachments, fetchScreenshot]);
 
-  const [listening, setListening] = useState(false);
-  const [wakeRemainingMs, setWakeRemainingMs] = useState<number | null>(null);
-  const [speakingPulse, setSpeakingPulse] = useState(false);
-  const pulseTimerRef = useRef<number | undefined>(undefined);
-  const [transcribing, setTranscribing] = useState(false);
-  const [sttError, setSttError] = useState<string | null>(null);
-  const dictationRef = useRef<WhisperDictation | null>(null);
-  const wakeGateRef = useRef<WakeGate | null>(null);
-  const wakeIntervalRef = useRef<number | undefined>(undefined);
-  const autoResumeRef = useRef(false);
-  const wasProcessingRef = useRef(false);
-  const pausedForTtsRef = useRef(false);
-  // Parada intencional (botão, clique/digitação, envio) → não religa sozinho.
-  const intentionalStopRef = useRef(false);
-  // Bip longo de "esquentando o mic" (pedido 2026-12-10 10:11): começa quando o
-  // microfone liga e termina NO onReady (calibração de ruído concluída) com um
-  // pip agudo — quando o som para, o microfone já está ouvindo de verdade.
-  const micToneStopRef = useRef<((opts?: { silent?: boolean }) => void) | null>(null);
-  const stopMicTone = (opts?: { silent?: boolean }) => {
-    const stop = micToneStopRef.current;
-    micToneStopRef.current = null;
-    stop?.(opts);
-  };
-  // Gate de wake: nada vai para a caixa sem antes dizer "ei, console"; a janela
-  // renova a cada fala aceita e fecha por expiração, "enviar" ou mic desligado.
-  if (!wakeGateRef.current) wakeGateRef.current = createWakeGate({ windowMs: WAKE_WINDOW_MS });
-  const stopWakeCountdown = () => {
-    if (wakeIntervalRef.current !== undefined) { window.clearInterval(wakeIntervalRef.current); wakeIntervalRef.current = undefined; }
-    setWakeRemainingMs(null);
-  };
-  const startWakeCountdown = () => {
-    stopWakeCountdown();
-    wakeIntervalRef.current = window.setInterval(() => {
-      const remaining = wakeGateRef.current?.remainingMs() ?? 0;
-      setWakeRemainingMs(remaining > 0 ? remaining : null);
-    }, 250);
-  };
-  // ---- Finalização de segmento ditado (Whisper) ----
-  // Transcreve o blob no BFF (POST /api/stt → sentinel-whisper). Erro aparece
-  // no tooltip do mic e some sozinho em 6s.
-  const transcribeSegment = async (blob: Blob): Promise<string> => {
-    setTranscribing(true);
-    setSttError(null);
-    try {
-      return await api.stt(blob);
-    } catch (error) {
-      setSttError(error instanceof Error ? error.message : "Falha ao transcrever o ditado.");
-      return "";
-    } finally {
-      setTranscribing(false);
-    }
-  };
-  // Aplica pontuação falada + comandos de voz (enviar/navegar/abrir agente).
-  // O envio é SEMPRE intencional: "enviar" por voz, Enter ou botão — nunca por
-  // silêncio; o ditado apenas escreve na caixa enquanto a janela está aberta.
-  const processDictatedText = (raw: string): DictationOutcome => {
-    const transcript = applyDictationTextTransforms(raw).trim();
-    if (!transcript) return "empty";
-    const voiceCommand = parseVoiceCommand(transcript);
-    if (voiceCommand) {
-      if (voiceCommand.type === "send") {
-        wakeGateRef.current?.close(); // próximo ditado pede novo "ei, console"
-        const currentText = (draftRef.current || "").trim();
-        if (currentText && ttsEnabled && onSpeakTextRef.current) {
-          // Confirmar por voz antes de mandar (2026-12-09): sem TTS ligado,
-          // continua o envio direto de sempre.
-          playVoiceBeep("cmd");
-          clearSpeechFollow();
-          askSendConfirm(currentText);
-        } else if (currentText) void submitDraft();
-      } else if (voiceCommand.type === "nextChat") {
-        onVoiceNavigateRef.current?.("next");
-      } else if (voiceCommand.type === "previousChat") {
-        onVoiceNavigateRef.current?.("previous");
-      } else if (voiceCommand.type === "openAgent") {
-        onVoiceOpenAgentRef.current?.(voiceCommand.name);
-      } else if (voiceCommand.type === "clearDraft") {
-        draftRef.current = "";
-        updateDraft("");
-      } else if (voiceCommand.type === "speech") {
-        // Gatilho de leitura (2026-12-09): bip e a próxima fala vira o pedido — "repita"
-        // sozinho (silêncio depois) = replay do último áudio; "repita <pedido>" na
-        // mesma frase ou na seguinte = IA resumidora com texto + resumo anterior.
-        playVoiceBeep("cmd");
-        clearSpeechFollow();
-        if (voiceCommand.pedido) {
-          void onVoiceSpeechRef.current?.({ pedido: voiceCommand.pedido });
-        } else {
-          speechFollowUntilRef.current = Date.now() + SPEECH_FOLLOW_MS;
-          speechFollowTimerRef.current = window.setTimeout(() => {
-            speechFollowUntilRef.current = 0;
-            speechFollowTimerRef.current = undefined;
-            void onVoiceSpeechRef.current?.({});
-          }, SPEECH_FOLLOW_MS);
-        }
-      } else if (voiceCommand.type === "undoWords") {
-        const keptText = (draftRef.current || "").replace(/\s+$/, "");
-        if (keptText) {
-          const words = keptText.split(/\s+/);
-          const next = words.slice(0, Math.max(0, words.length - voiceCommand.count)).join(" ");
-          draftRef.current = next;
-          updateDraft(next);
-        }
-      }
-      return "command";
-    }
-    const current = draftRef.current;
-    const startsWithPunctuation = /^[\.,;:!?\n]/.test(transcript);
-    const separator = startsWithPunctuation ? "" : " ";
-    const next = current.trim() ? `${current.trimEnd()}${separator}${transcript}` : transcript;
-    draftRef.current = next; // submit no mesmo tick precisa ver o texto novo
-    updateDraft(next);
-    return "appended";
-  };
-  // Pausa de fala (~0,9s) fecha um segmento: transcreve no Whisper e, com a
-  // janela "ei, console" aberta, escreve na caixa. Sem gatilho, o áudio morre aqui.
-  const handleDictationSegment = async (blob: Blob): Promise<void> => {
-    const gate = wakeGateRef.current;
-    if (!gate) return;
-    const raw = await transcribeSegment(blob);
-    const trimmed = raw.trim();
-    if (!trimmed) {
-      setSttError("O microfone gravou, mas nenhuma fala foi detectada — verifique o volume/dispositivo de entrada do microfone.");
-      return;
-    }
-    // (11:39) Barulho que o Whisper converte em interjeição vazia ("Oh.", "Hã",
-    // alucinações "thank you") NÃO dispara o thunk de recusa nem o tooltip —
-    // só fala com palavra real.
-    if (!hasRealWords(trimmed)) return;
-    // Janela de confirmação de envio (2026-12-09): se a voz perguntou "Está OK?",
-    // a fala seguinte é a RESPOSTA — vale "enviar" de novo (vira "ok").
-    if (sendConfirmUntilRef.current && Date.now() < sendConfirmUntilRef.current) {
-      void handleSendConfirmReply(trimmed);
-      return;
-    }
-    // Comandos PUROS ("enviar"/"envio", "apaga tudo", "volta duas palavras")
-    // independem da janela "ei, console": com o microfone ligado, dizê-los
-    // sozinhos é sempre intencional. Sem isso, "enviar" dito depois de os 45s
-    // expirarem era descartado em silêncio (queixa de 2026-12-07: "errando mais").
-    if (parseVoiceCommand(applyDictationTextTransforms(trimmed).trim())) { processDictatedText(trimmed); return; }
-    // Janela do "repita" (2026-12-09): depois do bip, o que vier a seguir é
-    // instrução livre para a IA da leitura — não precisa de "ei console".
-    if (speechFollowUntilRef.current && Date.now() < speechFollowUntilRef.current) {
-      clearSpeechFollow();
-      void onVoiceSpeechRef.current?.({ pedido: trimmed });
-      return;
-    }
-    // Camada 2 (2026-12-07): IA local desambigua homófonos que a regra não pega
-    // ("te viajo"/"boa viagem" ← "envia") usando a caixa como contexto. Sem
-    // resposta útil, segue com o texto bruto (a rota nunca trava o ditado).
-    let base = trimmed;
-    const polished = await api.polishDictation(trimmed, draftRef.current || "");
-    if (polished) {
-      base = polished;
-      if (parseVoiceCommand(applyDictationTextTransforms(base).trim())) { processDictatedText(base); return; }
-    }
-    const wasGateClosed = !gate.open;
-    const kept = gate.filter(base);
-    if (kept !== null) {
-      // Bip de "entendi o gatilho" só na ABERTURA da janela (renovação silenciosa).
-      if (wasGateClosed && stripWakeKeyword(base) !== null) playVoiceBeep("wake");
-      processDictatedText(kept);
-    } else {
-      // Mostra o que o Whisper ouviu: sem isso, um gatilho mal transcrito
-      // ("O concel" etc.) é invisível para quem usa.
-      playVoiceBeep("reject");
-      setSttError('Gatilho não reconhecido. O microfone ouviu: "' + trimmed.slice(0, 60) + '"');
-      return;
-    }
-  };
-  const startListening = async () => {
-    if (!micEnabled) return;
-    if (dictationRef.current?.isActive()) return;
-    if (!dictationSupported()) return;
-    // O tom cobre o tempo real de setup (getUserMedia + calibração): em vez de
-    // um beep em tempo fixo que avisava "pode falar" antes do mic estar vivo,
-    // o usuário ouve um bip contínuo que ACABA quando o VAD passa a detectar.
-    stopMicTone({ silent: true });
-    micToneStopRef.current = playMicWarmupTone();
-    const dictation = createWhisperDictation({
-      // Feedback visual de "o microfone te ouviu": o botão pisca verde a cada
-      // fala detectada pelo VAD (sem isso, o usuário não tem como distinguir
-      // limiar alto de microfone mudo).
-      onSpeechActivity: () => {
-        setSpeakingPulse(true);
-        if (pulseTimerRef.current !== undefined) window.clearTimeout(pulseTimerRef.current);
-        pulseTimerRef.current = window.setTimeout(() => setSpeakingPulse(false), 700);
-      },
-      onSegmentEnd: (blob) => { void handleDictationSegment(blob); },
-      onReady: () => { stopMicTone(); },
-      onError: (message) => {
-        stopMicTone({ silent: true });
-        setSttError(message);
-        if (dictationRef.current === dictation) {
-          dictationRef.current = null;
-          setListening(false);
-        }
-      },
-    }, { pauseGapMs: DICTATION_PAUSE_GAP_MS });
-    dictationRef.current = dictation;
-    intentionalStopRef.current = false;
-    await dictation.start();
-    if (!dictation.isActive()) {
-      stopMicTone({ silent: true });
-      if (dictationRef.current === dictation) {
-        dictationRef.current = null;
-        setListening(false);
-      }
-      return;
-    }
-    setListening(true);
-    startWakeCountdown();
-  };
-  const stopListening = (opts?: { keepVoiceFlows?: boolean }) => {
-    intentionalStopRef.current = true;
-    // CAUSA RAIZ do "falo OK e não envia" (queixa 2026-12-10 00:16): enquanto a
-    // voz lê o rascunho, o efeito ttsSpeaking chama stopListening() — que estava
-    // CANCELANDO a janela de confirmação que a própria fala abriu. A pausa por
-    // fala do agente mantém as janelas de voz vivas; só o desligamento
-    // intencional do mic (botão/comando) cancela.
-    if (!opts?.keepVoiceFlows) { clearSpeechFollow(); clearSendConfirm(); }
-    stopMicTone({ silent: true });
-    wakeGateRef.current?.close(); stopWakeCountdown(); autoResumeRef.current = false; dictationRef.current?.stop(); dictationRef.current = null; setListening(false);
-  };
-  const toggleListening = () => { if (dictationRef.current?.isActive()) stopListening(); else void startListening(); };
-  // Mic desativado no topo da página: interrompe o ditado em andamento imediatamente.
-  useEffect(() => {
-    if (!micEnabled && dictationRef.current?.isActive()) stopListening();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [micEnabled]);
-  // Evita que o reconhecimento capte a própria voz do agente. Se o usuário
-  // estava ditando antes da fala, retoma automaticamente quando ela termina;
-  // se o microfone já estava parado, não inicia nada por conta própria.
-  useEffect(() => {
-    if (ttsSpeaking) {
-      if (dictationRef.current?.isActive()) {
-        pausedForTtsRef.current = true;
-        stopListening({ keepVoiceFlows: true });
-      }
-      return;
-    }
-    if (!pausedForTtsRef.current) return;
-    pausedForTtsRef.current = false;
-    if (micEnabled && !busyRef.current && !loading) {
-      window.setTimeout(() => {
-        if (micEnabled && !busyRef.current && !loading && !dictationRef.current?.isActive()) void startListening();
-      }, 0);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ttsSpeaking, micEnabled, processing, loading]);
-  // Quando a resposta do agente chega (processing true→false) e o envio foi
-  // automático pelo silêncio, religa o microfone para continuar ditando.
-  useEffect(() => {
-    const finished = wasProcessingRef.current && !processing;
-    wasProcessingRef.current = processing;
-    if (finished) playVoiceBeep("arrived");
-    if (finished && autoResumeRef.current && micEnabled && !dictationRef.current?.isActive()) {
-      autoResumeRef.current = false;
-      void startListening();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [processing]);
   // Trilha de espera (acessibilidade 2026-12-10): "musiquinha de elevador"
   // enquanto o agente processa; pausa quando a voz fala para não brigar com a
   // leitura; config na tela de Voz (waitingMusic).
@@ -1109,38 +759,12 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
     }
   }, [processing, ttsSpeaking, ttsEnabled]);
   useEffect(() => () => { clearMusicTimers(); stopWaitingMusic(); }, []);
-  useEffect(() => () => { intentionalStopRef.current = true; dictationRef.current?.stop(); dictationRef.current = null; stopWakeCountdown(); if (pulseTimerRef.current !== undefined) window.clearTimeout(pulseTimerRef.current); }, []);
-  // Auto-liga a escuta ao abrir o chat (quando ocioso): com o gate de wake,
-  // nada vai para a caixa sem "ei, console" — ligar o mic não gera envio
-  // acidental. autoResumeRef=true mantém o mic de pé após a resposta do agente.
-  const autoStartPendingRef = useRef(false);
-  useEffect(() => {
-    if (!dictationSupported()) return;
-    if (!micEnabled) return;
-    if (!session) return;
-    if (busyRef.current || loading) { autoStartPendingRef.current = true; return; }
-    autoResumeRef.current = true;
-    void startListening();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-  // Se a auto-escuta foi adiada (chat ocupado/carregando na montagem), liga na
-  // primeira vez que o composer ficar ocioso.
-  useEffect(() => {
-    if (!autoStartPendingRef.current || !micEnabled) return;
-    if (busy || loading || !session) return;
-    if (dictationRef.current?.isActive()) { autoStartPendingRef.current = false; return; }
-    autoStartPendingRef.current = false;
-    autoResumeRef.current = true;
-    void startListening();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [busy, loading, session, micEnabled]);
 
   const submitDraft = async (opts?: { viaVoiceConfirm?: boolean }) => {
     clearEnterDebounce();
-    clearSendConfirm();
-    // Enviar fecha a janela de ditado; o mic continua armado (próximo texto
-    // pede o gatilho "ei, console" de novo).
-    wakeGateRef.current?.close();
+    voice.cancelConfirm();
+    // Enviar fecha a janela de ditado; o mic global continua armado.
+    voice.closeGate();
     // Lê sempre o valor vivo via refs — seguro para o debounce (setTimeout) chamar
     // sem depender de closure de render.
     const text = (draftRef.current || "").trim();
@@ -1160,6 +784,27 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
       throw e;
     }
   };
+  // ---- Alvo do microfone global (2026-12-11): este composer registra-se no
+  // console; ditado/envio/correções por voz operam aqui enquanto o chat está aberto.
+  const updateDraftRef = useRef(updateDraft);
+  updateDraftRef.current = updateDraft;
+  const submitDraftRef = useRef(submitDraft);
+  submitDraftRef.current = submitDraft;
+  const loadingRef = useRef(loading);
+  loadingRef.current = loading;
+  const { registerComposer, unregisterComposer } = voice;
+  useEffect(() => {
+    const target: VoiceComposerTarget = {
+      getDraft: () => draftRef.current,
+      setDraft: (t) => { draftRef.current = t; updateDraftRef.current(t); },
+      submit: (opts) => { void submitDraftRef.current(opts); },
+      isBusy: () => busyRef.current || loadingRef.current,
+      supportsVoiceConfirm: true,
+    };
+    registerComposer(target);
+    return () => unregisterComposer(target);
+  }, [registerComposer, unregisterComposer]);
+
   const sendForm = async (event: FormEvent) => {
     event.preventDefault();
     try {
@@ -1224,11 +869,6 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
           {ttsSpeaking ? <VolumeUpRounded fontSize="small" sx={{ animation: "pulse 1.2s infinite" }} /> : ttsEnabled ? <VolumeUpRounded fontSize="small" /> : <VolumeOffRounded fontSize="small" />}
         </IconButton>
       </Tooltip>}
-      <Tooltip title={micEnabled ? "Desativar microfone (esconde os botões de ditado por voz)" : "Ativar microfone (mostra os botões de ditado por voz)"}>
-        <IconButton size="small" onClick={onToggleMic} color={micEnabled ? "primary" : "default"} aria-label={micEnabled ? "Desativar microfone" : "Ativar microfone"}>
-          {micEnabled ? <MicRounded fontSize="small" /> : <MicOffRounded fontSize="small" />}
-        </IconButton>
-      </Tooltip>
       <Tooltip title="Salvar conversa"><IconButton size="small" onClick={() => downloadChat(agent, session, messages)} disabled={messages.length === 0}><DownloadRounded fontSize="small" /></IconButton></Tooltip>
       <Tooltip title="Detalhes da sessão"><IconButton size="small" onClick={onShowDetails}><DataObjectRounded fontSize="small" /></IconButton></Tooltip>
       {busy && <Tooltip title="Interromper"><IconButton color="error" size="small" onClick={() => void onAbort()}><StopCircleRounded /></IconButton></Tooltip>}
@@ -1244,7 +884,7 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
           {attachments.error && <Typography variant="caption" color="error" role="alert" className="attachment-error">{attachments.error}</Typography>}
         </Box>
       )}
-      <TextField inputRef={textareaInputRef} multiline maxRows={5} fullWidth onPaste={handleComposerPaste} placeholder={loading ? "Carregando histórico…" : busy ? `Escreva aqui (o envio só habilita quando ${agent.name} terminar)…` : `Conversar com ${agent.name} nesta sessão…`} disabled={false} value={draft} onChange={(e) => { clearSendConfirm(); updateDraft(e.target.value); }} minRows={1} variant="standard" InputProps={{ disableUnderline: true }} onFocus={() => { /* mic pode continuar armado: sem auto-envio, digitar é seguro */ }} onKeyDown={(event) => {
+      <TextField inputRef={textareaInputRef} multiline maxRows={5} fullWidth onPaste={handleComposerPaste} placeholder={loading ? "Carregando histórico…" : busy ? `Escreva aqui (o envio só habilita quando ${agent.name} terminar)…` : `Conversar com ${agent.name} nesta sessão…`} disabled={false} value={draft} onChange={(e) => { voice.cancelConfirm(); updateDraft(e.target.value); }} minRows={1} variant="standard" InputProps={{ disableUnderline: true }} onFocus={() => { /* mic pode continuar armado: sem auto-envio, digitar é seguro */ }} onKeyDown={(event) => {
       // Regra única de envio, fiel ao atalho configurado:
       //  - "enter": Enter envia; Shift+Enter quebra linha.
       //  - "ctrl-enter": Ctrl/Cmd+Enter envia; Enter quebra linha.
@@ -1314,10 +954,6 @@ function ChatPane({ agent, session, messages, loading, processing, streamText, s
               {screenshotBusy ? <CircularProgress size={18} thickness={5} /> : <PhotoCameraRounded fontSize="small" />}
             </IconButton>
           </Tooltip>
-          {micEnabled && <Tooltip title={sttError ?? (transcribing ? "Transcrevendo no Whisper…" : !dictationSupported() ? "Ditado por voz não suportado neste navegador" : !listening ? 'Ditar por voz — diga "fala comigo, Jarbas" (ou só "ei, console") para começar e "enviar" para eu reler e confirmar; corrija com "apaga tudo" ou "volta duas palavras"; a voz obedece: diga "repita" e, após o bip, emende o pedido (ex.: "a parte final sem resumir")' : speakingPulse ? (wakeRemainingMs !== null ? "Entendi… (transcrevendo a pausa)" : "Ouvindo o gatilho…") : wakeRemainingMs !== null ? `Ouvindo — "enviar" relê e pede seu "ok"; "apaga tudo"/"volta N palavras" corrigem; "repita" + bip + pedido controla a voz (fecha em ${Math.ceil(wakeRemainingMs / 1000)}s)` : 'Ouvindo o gatilho: diga "fala comigo, Jarbas" ou "ei, console"')}><span><Box className="mic-wrap">
-          {listening && wakeRemainingMs !== null && <CircularProgress className={wakeRemainingMs <= 10_000 ? "mic-countdown urgent" : "mic-countdown"} variant="determinate" size={46} thickness={3} value={(wakeRemainingMs / WAKE_WINDOW_MS) * 100} />}
-          <IconButton type="button" className={listening ? (speakingPulse ? "mic-button listening speaking" : "mic-button listening") : "mic-button"} onClick={toggleListening} disabled={!dictationSupported() || transcribing} aria-label={listening ? "Parar ditado" : "Ditar por voz (fala comigo, Jarbas)"}>{transcribing ? <CircularProgress size={20} /> : listening ? <StopCircleRounded /> : <MicRounded />}</IconButton>
-          </Box></span></Tooltip>}
           <IconButton type="submit" className="send-button" disabled={(!draft.trim() && attachments.items.length === 0) || attachments.processing || busy || loading}><SendRounded /></IconButton>
         </Box>
       </Box></Paper></Box></Box></Box>;
@@ -1819,6 +1455,33 @@ function ConsoleApp() {
     if (best) setSessionKey(best.key);
     void tts.speakDetached(best ? `Abrindo ${target.name ?? target.id}` : same ? `${target.name ?? target.id} ainda nao tem conversa de chat` : `Abrindo ${target.name ?? target.id}, chat novo`);
   }, [agents, agentId, loadSessions, tts]);
+  // ---- Microfone GLOBAL do console (2026-12-11): o ditado vive aqui, não no
+  // ChatPane (que remonta a cada troca de sessão — era a causa do mic não
+  // rearmar depois da leitura). Janela direta de 8s após a fala, comando
+  // "novo chat" com confirmação por voz, navegação por agente por voz.
+  const voice = useConsoleVoice({
+    micEnabled,
+    ttsEnabled: tts.enabled,
+    ttsSpeaking: tts.speaking,
+    processing,
+    speakText: (t) => { void tts.speak(t); },
+    speakDetached: (t) => { void tts.speakDetached(t); },
+    runSpeechCommand: (cmd) => { void tts.runSpeechCommand(cmd); },
+    // Fallback do "repita/ressuma" pós-reload: a fala em memória morre com a aba,
+    // mas a última resposta do chat aberto continua na tela.
+    getLastAssistantText: () => {
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        const m = messages[i];
+        if (m.role === "assistant" && m.content.trim() && !isSilentReply(m.content)) return m.content;
+      }
+      return "";
+    },
+    navigateChat: voiceNavigateAgent,
+    openAgentByName: openAgentChat,
+    canNewChat: () => Boolean(selectedAgent),
+    newChatAgentName: () => selectedAgent?.name ?? "o agente atual",
+    createNewChat: () => { setView("conversations"); void create(); },
+  });
   const renameSession = async (session: ApiSession) => { const label = window.prompt("Novo nome da sessão:", session.label ?? session.title)?.trim(); if (!label || label === (session.label ?? session.title)) return; try { await api.patchSession({ key: session.key, agentId: sessionAgentId(session), label }); setSessions((current) => current.map((item) => item.key === session.key ? { ...item, label, title: label } : item)); } catch (e) { setError(e instanceof Error ? e.message : String(e)); } };
   // Loop do vigia global: captura → envia na sessão dedicada → espera a resposta
   // chegar no HISTÓRICO da sessão (robusto a eventos SSE perdidos e runs longos)
@@ -2327,7 +1990,7 @@ function ConsoleApp() {
   const groupState = useAgentGroups(agents);
 
   return <MessageSpeechContext.Provider value={speechValue}><Box className={`console-shell theme-${themeName} view-${view}${chatsVisible || chatsColumnVisible ? " chats-visible" : ""}`} style={{ gridTemplateColumns: gridColumns }}>{vigiaSpeech && <div className="vigia-speech-chip" role="status">{"🔊 "}{vigiaSpeech}</div>}{vigiaListening && <div className="vigia-listening-chip" role="status">🎙️ Ouvindo — pode falar</div>}
-      <BrandRail view={view} onNavigate={setView} monitorMode={monitorMode} monitorError={monitorError} onCycleMonitorMode={cycleMonitorMode} vigiaListening={vigiaListening} notifications={notifications} notificationsAnchor={notificationsAnchor}
+      <BrandRail view={view} onNavigate={setView} monitorMode={monitorMode} monitorError={monitorError} onCycleMonitorMode={cycleMonitorMode} vigiaListening={vigiaListening} voice={{ on: micEnabled, listening: voice.listening, remainingMs: voice.wakeRemainingMs, mode: voice.wakeMode, pulse: voice.speakingPulse, transcribing: voice.transcribing, error: voice.sttError, supported: voice.supported, toggle: toggleMic }} notifications={notifications} notificationsAnchor={notificationsAnchor}
     onToggleNotifications={(anchor) => setNotificationsAnchor((current) => current === anchor ? null : anchor)}
     onCloseNotifications={() => setNotificationsAnchor(null)}
     onSelectNotification={openNotification}
@@ -2358,7 +2021,7 @@ function ConsoleApp() {
           onSend={groupState.handleSendMessage}
           onManageAgents={() => groupState.setManageDialogOpen(true)}
           sendingToAgents={groupState.sendingToAgents}
-          micEnabled={micEnabled}
+          voice={voice}
         />
       ) : (
         <Box className="agent-empty">
@@ -2395,7 +2058,7 @@ function ConsoleApp() {
             {chatsVisible && <Box className="chats-overlay" onClick={(event) => { if (event.target === event.currentTarget) setChatsVisible(false); }}><ChatsPanel agents={agentsByRecent} selectedAgentId={agentId} onAgentSelect={setAgentId} sessions={sessions} summary={sessionSummaries[agentId]} selected={selectedSession} search={sessionSearchInput} onSearchChange={setSessionSearchInput} loading={sessionsLoading} loadingMore={sessionsLoadingMore} hasMore={sessionsHasMore}
               onSelect={(s) => { setSessionKey(s.key); setChatsVisible(false); }} onCreate={() => void create(agentId)} onLoadMore={loadMoreSessions}
               onRename={(s) => void renameSession(s)} onDelete={(s) => void deleteSession(s)} onToggleHidden={(s) => void toggleHiddenSession(s)} onShowDetails={(s) => { setDetailsForSession(s); setDetailsModalOpen(true); }} onClose={() => setChatsVisible(false)} /></Box>}
-            <ChatPane key={selectedSession?.key ?? "empty-chat"} agent={selectedAgent} session={selectedSession} mobile onToggleChats={() => setChatsVisible((v) => !v)} onVoiceNavigate={voiceNavigateAgent} onVoiceOpenAgent={openAgentChat} onVoiceSpeech={(cmd) => void tts.runSpeechCommand(cmd)} onSpeakText={(t) => tts.speak(t)} onSpeakDetached={(t) => void tts.speakDetached(t)} messages={messages} loading={historyLoading} processing={processing} streamText={streamText} sendShortcut={sendShortcut} models={models} initialDraft={draftsRef.current.get(sessionKey) ?? ""} onDraftChange={(text) => { if (sessionKey) draftsRef.current.set(sessionKey, text); }} onShortcutChange={setSendShortcut} onSend={send} onModelChange={(ref) => selectedSession ? changeSessionModel(selectedSession, ref) : Promise.resolve()} onAbort={abort} onFork={() => void fork()} onShowDetails={() => { setChatsVisible(false); setDetailsModalOpen(true); }} ttsEnabled={tts.enabled} ttsSpeaking={tts.speaking} ttsSupported={tts.supported} onToggleTts={tts.toggle} micEnabled={micEnabled} onToggleMic={toggleMic} vramVisible={Boolean(vramModelRef)} vramEnabled={vramEnabled} onToggleVram={toggleVram} />
+            <ChatPane key={selectedSession?.key ?? "empty-chat"} agent={selectedAgent} session={selectedSession} mobile onToggleChats={() => setChatsVisible((v) => !v)} messages={messages} loading={historyLoading} processing={processing} streamText={streamText} sendShortcut={sendShortcut} models={models} initialDraft={draftsRef.current.get(sessionKey) ?? ""} onDraftChange={(text) => { if (sessionKey) draftsRef.current.set(sessionKey, text); }} onShortcutChange={setSendShortcut} onSend={send} onModelChange={(ref) => selectedSession ? changeSessionModel(selectedSession, ref) : Promise.resolve()} onAbort={abort} onFork={() => void fork()} onShowDetails={() => { setChatsVisible(false); setDetailsModalOpen(true); }} ttsEnabled={tts.enabled} ttsSpeaking={tts.speaking} ttsSupported={tts.supported} onToggleTts={tts.toggle} voice={voice} vramVisible={Boolean(vramModelRef)} vramEnabled={vramEnabled} onToggleVram={toggleVram} />
           </>
         ) : (
           <>
@@ -2405,7 +2068,7 @@ function ConsoleApp() {
             {chatsColumnVisible ? <ChatsPanel agents={agentsByRecent} selectedAgentId={agentId} onAgentSelect={setAgentId} sessions={sessions} summary={sessionSummaries[agentId]} selected={selectedSession} search={sessionSearchInput} onSearchChange={setSessionSearchInput} loading={sessionsLoading} loadingMore={sessionsLoadingMore} hasMore={sessionsHasMore}
               onSelect={(s) => setSessionKey(s.key)} onCreate={() => void create(agentId)} onLoadMore={loadMoreSessions}
               onRename={(s) => void renameSession(s)} onDelete={(s) => void deleteSession(s)} onToggleHidden={(s) => void toggleHiddenSession(s)} onShowDetails={(s) => { setDetailsForSession(s); setDetailsModalOpen(true); }} /> : <Box className="chats-panel-placeholder" />}
-            <ChatPane key={selectedSession?.key ?? "empty-chat"} agent={selectedAgent} session={selectedSession} messages={messages} loading={historyLoading} processing={processing} streamText={streamText} sendShortcut={sendShortcut} models={models} initialDraft={draftsRef.current.get(sessionKey) ?? ""} onDraftChange={(text) => { if (sessionKey) draftsRef.current.set(sessionKey, text); }} onShortcutChange={setSendShortcut} onSend={send} onModelChange={(ref) => selectedSession ? changeSessionModel(selectedSession, ref) : Promise.resolve()} onAbort={abort} onFork={() => void fork()} onShowDetails={() => setDetailsModalOpen(true)} onToggleChats={() => setChatsColumnVisible((v) => !v)} onVoiceNavigate={voiceNavigateAgent} onVoiceOpenAgent={openAgentChat} onVoiceSpeech={(cmd) => void tts.runSpeechCommand(cmd)} onSpeakText={(t) => tts.speak(t)} onSpeakDetached={(t) => void tts.speakDetached(t)} ttsEnabled={tts.enabled} ttsSpeaking={tts.speaking} ttsSupported={tts.supported} onToggleTts={tts.toggle} micEnabled={micEnabled} onToggleMic={toggleMic} vramVisible={Boolean(vramModelRef)} vramEnabled={vramEnabled} onToggleVram={toggleVram} />
+            <ChatPane key={selectedSession?.key ?? "empty-chat"} agent={selectedAgent} session={selectedSession} messages={messages} loading={historyLoading} processing={processing} streamText={streamText} sendShortcut={sendShortcut} models={models} initialDraft={draftsRef.current.get(sessionKey) ?? ""} onDraftChange={(text) => { if (sessionKey) draftsRef.current.set(sessionKey, text); }} onShortcutChange={setSendShortcut} onSend={send} onModelChange={(ref) => selectedSession ? changeSessionModel(selectedSession, ref) : Promise.resolve()} onAbort={abort} onFork={() => void fork()} onShowDetails={() => setDetailsModalOpen(true)} onToggleChats={() => setChatsColumnVisible((v) => !v)} ttsEnabled={tts.enabled} ttsSpeaking={tts.speaking} ttsSupported={tts.supported} onToggleTts={tts.toggle} voice={voice} vramVisible={Boolean(vramModelRef)} vramEnabled={vramEnabled} onToggleVram={toggleVram} />
           </>
         )}
         <SessionDetailsModal agent={selectedAgent} session={detailsForSession ?? selectedSession} open={detailsModalOpen} onClose={() => setDetailsModalOpen(false)} />

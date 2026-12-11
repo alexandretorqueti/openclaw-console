@@ -479,8 +479,12 @@ export function useTextToSpeech() {
   // com pedido = a IA resumidora recebe texto original + o que foi lido antes +
   // a instrução livre, e pode atender qualquer coisa (parte final, mais detalhe,
   // só as perguntas...). Container velho/offline cai no fallback local.
-  const runSpeechCommand = useCallback(async (cmd: { pedido?: string }) => {
-    const full = lastFullRef.current;
+  const runSpeechCommand = useCallback(async (cmd: { pedido?: string; fallbackText?: string }) => {
+    // fallbackText (2026-12-11): depois de um reload/refresh a memória de fala
+    // (lastFullRef) morre com a aba, mas a última mensagem do chat continua na
+    // tela — sem isso o "repita resumindo" respondia "não tenho resposta recente"
+    // mesmo com a resposta do agente visível no histórico.
+    const full = lastFullRef.current || cmd.fallbackText?.trim() || "";
     if (!cmd.pedido) {
       const blob = lastBlobRef.current;
       if (blob) {
