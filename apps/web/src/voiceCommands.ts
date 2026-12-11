@@ -21,6 +21,10 @@ const SEND_RE = /^(?:(?:pode|ja|agora|entao|so|me|te|se|mim)\s+)*(?:envi(?:ar|ao
 const CLEAR_RE = /^(?:apaga(?:r|ue)?|limpa(?:r|ue)?|zera(?:r)?|deleta(?:r|e)?|remove|tira(?:r)?)\s+(?:tudo|todo|a\s+caixa(?:\s+de\s+texto)?|o\s+campo(?:\s+de\s+texto)?|a\s+mensagem|o\s+texto(?:\s+todo)?)$/;
 const UNDO_LAST_RE = /^(?:volta(?:r)?|desfaz(?:e|er)?|defaz(?:e|er)?|apaga(?:r|ue)?|apague|remove(?:r)?|retira(?:r)?|tira(?:r)?)\s+(?:(?:a\s+)?ultima\s+palavra|palavra|(\d+|um|uma|dois|duas|tres|quatro|cinco|seis|sete|oito|nove|dez)\s+palavras?)$/;
 const UNDO_COUNT_RE = /^(?:volta(?:r)?|desfaz(?:e|er)?|defaz(?:e|er)?)\s+(\d+|um|uma|dois|duas|tres|quatro|cinco|seis|sete|oito|nove|dez)(?:\s+palavras?)?$/;
+// "novo chat"/"criar uma conversa nova"/"abrir sessão"/"começa um chat do
+// zero" — verbo de criação + substantivo de conversa, frase inteira ancorada
+// e curta (ditado longo tipo "novo chat do cliente X sobre precos" não conta).
+const NEW_CHAT_RE = /^(?:(?:nov[oa]|criar|cria|crie|gerar|gera|gere|abrir|abra|abre|iniciar|inicia|inicie|comecar|comeca|comece)\s+)+(?:um\s+|uma\s+)?(?:chat|conversa|sessao|thread)(?:\s+(?:nov[oa]|limp[oa]|do\s+zero|outro|outra))?$/;
 const WORD_NUMBERS: Record<string, number> = { um: 1, uma: 1, dois: 2, duas: 2, tres: 3, quatro: 4, cinco: 5, seis: 6, sete: 7, oito: 8, nove: 9, dez: 10, "1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7, "8": 8, "9": 9, "10": 10 };
 const wordCount = (raw: string | undefined): number => {
   if (!raw) return 1;
@@ -35,6 +39,12 @@ export type VoiceCommand =
   | { type: "nextChat" }
   | { type: "previousChat" }
   | { type: "openAgent"; name: string }
+  // "novo chat" por voz (Alexandre, 2026-12-11): abre conversa limpa com o
+  // agente ativo; a execução pede confirmação falada antes (ok/não).
+  | { type: "newChat" }
+  // "O que eu posso dizer?" (Alexandre, 2026-12-11): pede em voz alta as opções
+  // do momento exato — o menu é montado no hook pelo estado da janela de voz.
+  | { type: "voiceHelp" }
   // Controle da VOZ por ditado (Alexandre, 2026-12-09): o gatilho é
   // "repita/repete/de novo"; o resto da fala (na mesma frase ou na seguinte,
   // depois do bip) é uma INSTRUÇÃO LIVRE enviada junto com o texto e o resumo
@@ -56,8 +66,20 @@ export function parseVoiceCommand(utterance: string): VoiceCommand {
   const undoCount = t.match(UNDO_COUNT_RE);
   if (undoCount) return { type: "undoWords", count: wordCount(undoCount[1]) };
   if (/^(?:volta|desfaz(?:e)?|defaz(?:e)?)$/.test(t)) return { type: "undoWords", count: 1 };
+  // "O que eu posso dizer?" — frases curtas e ancoradas; ditado tipo "o que eu
+  // posso dizer sobre isso no relatorio" passa do teto e continua conteúdo.
+  if (
+    /^(?:o\s+)?que\s+(?:que\s+)?(?:eu\s+|voce\s+|vc\s+|nos\s+|nois\s+|a\s+gente\s+|agente\s+)?(?:posso|poderia|consigo|podemos|pode|tenho|da\s+(?:pra|para))\s+(?:dizer|dir|diser|falar|fal|fallar)(?:\s+(?:agora|nesse|neste|aqui|tudo|isso|mesmo|momento))*$/.test(t) ||
+    /^(?:quais|que)\s+(?:sao\s+)?(?:as\s+|os\s+|uma\s+|suas\s+|minhas\s+)?(?:opcoes|alternativas|comandos)(?:\s+(?:de\s+)?(?:voz|eu\s+tenho|que\s+eu\s+tenho|disponiveis|agora))*$/.test(t) ||
+    /^(?:me\s+)?(?:da|dar|dale)\s+(?:as\s+|uma\s+)?(?:opcoes|alternativas|lista|ajuda)(?:\s+de\s+voz)?$/.test(t) ||
+    /^(?:a\s+)?ajuda(?:\s+(?:por\s+)?(?:voz|de\s+voz))?$/.test(t)
+  ) return { type: "voiceHelp" };
   if (/^(proximo|proxima|avancar|seguinte)\s+(chat|conversa)$/.test(t)) return { type: "nextChat" };
   if (/^(chat|conversa)\s+(anterior|voltar)$/.test(t)) return { type: "previousChat" };
+  // Novo chat por voz: ancorado na frase inteira — "abre o tecnico" continua
+  // sendo troca de agente; "criar um chat novo"/"nova conversa"/"inicia sessao"
+  // e a forma invertida "chat novo".
+  if (NEW_CHAT_RE.test(t) || /^(?:chat|conversa|sessao|thread)\s+(?:nov[oa]|limp[oa])$/.test(t)) return { type: "newChat" };
   // Troca de agente por voz (acessibilidade 2026-12-10): mais imperativos
   // naturais ("abre", "troca para", "entra no") e no máximo 4 palavras de nome —
   // fala longa começando com esses verbos continua sendo ditado normal.

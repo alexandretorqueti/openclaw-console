@@ -78,6 +78,11 @@ export interface ConsoleVoiceHandle {
   cancelConfirm: () => void;
 }
 
+/** true se a fala inteira é o pedido de ajuda "o que eu posso dizer?". */
+const voiceHelpMatch = (utterance: string): boolean => {
+  try { return parseVoiceCommand(applyDictationTextTransforms(utterance).trim())?.type === "voiceHelp"; } catch { return false; }
+};
+
 export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
   const { micEnabled, ttsSpeaking, processing } = deps;
   // Closures de callbacks sempre na versão mais recente (padrão dos refs do App).
@@ -213,6 +218,37 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
     depsRef.current.speakText(question);
   };
 
+  // "O que eu posso dizer?" — menu FALADO do momento exato (Alexandre, 2026-12-11).
+  // Prioridade = estado da janela de voz; a leitura da resposta já re-arma a
+  // janela direta de 8s pelo efeito ttsSpeaking, então ele pode agir na hora.
+  const buildVoiceHelp = (): string => {
+    const d = depsRef.current;
+    const now = Date.now();
+    const target = composerRef.current;
+    if (sendConfirmUntilRef.current && now < sendConfirmUntilRef.current) {
+      return 'Agora você pode responder: "está ok" para enviar, "leia de novo" para ouvir outra vez, "não" para cancelar; ou falar a correção que eu ajusto.';
+    }
+    if (newChatUntilRef.current && now < newChatUntilRef.current) {
+      return 'Responda "sim" ou "está ok" para criar o chat novo, "leia de novo" para repetir a pergunta, ou "não" para deixar como está.';
+    }
+    if (speechFollowUntilRef.current && now < speechFollowUntilRef.current) {
+      return 'Pode falar o pedido sobre a última leitura, por exemplo: "só as perguntas", "mais curto". Em silêncio, eu repito do jeito que li.';
+    }
+    if (!dictationRef.current?.isActive()) {
+      return d.micEnabled
+        ? "O microfone está reacendendo; tente de novo daqui a pouco."
+        : "O microfone está desligado. Acione o botão de voz na barra lateral para ligar.";
+    }
+    const direct = wakeGateRef.current?.mode() === "direct";
+    const group = target ? !target.supportsVoiceConfirm : false;
+    const cmds = [group ? '"enviar" manda o que está na caixa' : '"enviar" manda depois que eu ler e pedir o ok'];
+    if (target) cmds.push('"novo chat" cria uma conversa', '"repita" rever a última leitura', '"limpa tudo" apaga a caixa');
+    cmds.push('ou "abre" mais o nome do agente para trocar');
+    return direct
+      ? `Estou te ouvindo agora. Pode ditar a mensagem; ou dizer ${cmds.join("; ")}.`
+      : `Diga "fala comigo, Jarbas" para abrir a escuta e ditar. Os comandos: ${cmds.join("; ")}.`;
+  };
+
   const processDictatedText = (raw: string): DictationOutcome => {
     const transcript = applyDictationTextTransforms(raw).trim();
     if (!transcript) return "empty";
@@ -245,6 +281,9 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
         clearSpeechFollow();
         clearSendConfirm();
         askNewChatConfirm();
+      } else if (voiceCommand.type === "voiceHelp") {
+        playVoiceBeep("cmd");
+        depsRef.current.speakText(buildVoiceHelp());
       } else if (voiceCommand.type === "clearDraft") {
         target?.setDraft("");
       } else if (voiceCommand.type === "speech") {
@@ -346,6 +385,9 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
     }
     // Barulho virado interjeição ("Oh.", "thank you") não dispara recusa nem tooltip.
     if (!hasRealWords(trimmed)) return;
+    // "O que eu posso dizer?" vale até dentro das janelas de confirmação — é
+    // pergunta de ajuda, não resposta ao pedido.
+    if (voiceHelpMatch(trimmed)) { processDictatedText(trimmed); return; }
     if (sendConfirmUntilRef.current && Date.now() < sendConfirmUntilRef.current) {
       void handleSendConfirmReply(trimmed);
       return;
