@@ -789,7 +789,7 @@ export function GroupChatPane({
               </Select>
             </Box>
             <Box className="composer-toolbar-right">
-              {micEnabled && <Tooltip title={sttError ?? (transcribing ? "Transcrevendo no Whisper…" : !dictationSupported() ? "Ditado por voz não suportado neste navegador" : listening ? 'Ouvindo — diga "ei, console" para ditar e "enviar" para mandar; clique para desligar' : "Ditar por voz (diga \"ei, console\")")}>
+              {micEnabled && <Tooltip title={sttError ?? (transcribing ? "Transcrevendo no Whisper…" : !dictationSupported() ? "Ditado por voz não suportado neste navegador" : listening ? 'Ouvindo — diga "fala comigo, Jarbas" (ou "ei, console") para ditar e "enviar" para mandar; clique para desligar' : "Ditar por voz (diga \"fala comigo, Jarbas\")")}>
                 <span>
                   <IconButton
                     type="button"

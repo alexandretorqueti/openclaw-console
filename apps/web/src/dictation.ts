@@ -483,7 +483,85 @@ export function createWakeGate(options: { windowMs?: number; onState?: (open: bo
 // frase cobrem os garbos conhecidos; interjeições opcionais ("ei") primeiro.
 const JARBAS_ALIAS_RE = /^\s*(?:(?:ei+|eh+|hey|oi|a[ií]+|j[aá])[\s,.:;!?]*)?(?:ra(?:p|b)[ae](?:z|s)e?s?|jar(?:b|v)[ae]s?)\b[\s,.:;!?]*/iu;
 
+// Gatilho por frase longa (2026-12-11, pedido do Alexandre): "fala comigo,
+// Jarbas" é muito mais fácil de pronunciar e de reconhecer que os gatilhos
+// curtos — o Whisper tem três palavras comuns para casar, e a cadeia continua
+// válida mesmo quando erra uma delas. Tolerâncias: até 1 token de lixo entre
+// slots, tokens partidos ("fa la", "co migo"), até 2 tokens antes da cadeia
+// (interjeições) e ordem invertida ("Jarbas, fala comigo"). Os gatilhos
+// curtos antigos continuam valendo como aliases.
+function wakePhraseNorm(token: string): string {
+  return token
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z]/g, "");
+}
+
+// "fala"/"falou"/"falar"/"frala": tolerância maior que a usual porque o preço
+// de um falso positivo aqui é minúsculo — a cadeia inteira (verbo + "comigo" +
+// nome) precisaria aparecer junta numa fala comum.
+function wakeSlotFala(s: string): boolean {
+  return s.length >= 3 && editDistanceUpTo(s, "fala", 2) <= 2;
+}
+
+function wakeSlotComigo(s: string): boolean {
+  return s.length >= 4 && editDistanceUpTo(s, "comigo", 2) <= 2;
+}
+
+function wakeSlotNome(s: string): boolean {
+  // "Jarbas" (ou "console") no fim da frase: reaproveita o fuzzy dos gatilhos
+  // curtos, mais o "rapazes" (garbo real do Whisper para "Jarbas").
+  if (!s) return false;
+  if (wakeTokenKind(s) !== null) return true;
+  return editDistanceUpTo(s, "rapazes", 1) <= 1;
+}
+
+type WakeSlotMatcher = (s: string) => boolean;
+
+function wakeSlotAt(parts: string[], from: number, matcher: WakeSlotMatcher): number | null {
+  if (from < 0 || from >= parts.length) return null;
+  const a = wakePhraseNorm(parts[from]);
+  if (a && matcher(a)) return from + 1;
+  if (from + 1 < parts.length) {
+    const b = wakePhraseNorm(parts[from + 1]);
+    if (a && b && a.length >= 2 && matcher(a + b)) return from + 2; // "co migo", "fa la"
+  }
+  return null;
+}
+
+/** Devolve o texto restante após o gatilho-frase ("" = só o gatilho) ou null. */
+export function matchWakePhrase(text: string): string | null {
+  const parts = text.split(/\s+/).filter(Boolean);
+  const orders: WakeSlotMatcher[][] = [
+    [wakeSlotFala, wakeSlotComigo, wakeSlotNome], // "fala comigo, Jarbas"
+    [wakeSlotNome, wakeSlotFala, wakeSlotComigo], // "Jarbas, fala comigo"
+  ];
+  for (const matchers of orders) {
+    for (let start = 0; start < Math.min(3, parts.length); start += 1) {
+      let cursor = start;
+      let matched = true;
+      for (const matcher of matchers) {
+        // slot pode começar no token atual ou pular 1 token de lixo
+        const hit = wakeSlotAt(parts, cursor, matcher) ?? wakeSlotAt(parts, cursor + 1, matcher);
+        if (hit === null) {
+          matched = false;
+          break;
+        }
+        cursor = hit;
+      }
+      if (matched) {
+        return parts.slice(cursor).join(" ").replace(/^\s*[,.;:!?]+/, "").trim();
+      }
+    }
+  }
+  return null;
+}
+
 export function stripWakeKeyword(text: string): string | null {
+  // Frase longa primeiro: "fala comigo, Jarbas" (e variantes) abre a janela.
+  const phrase = matchWakePhrase(text);
+  if (phrase !== null) return phrase;
   // Casamento por tokens nos 3 primeiros: "console" (e variantes fonéticas) é
   // gatilho se as palavras antes forem interjeições curtas. O Whisper costuma
   // ouvir "ei console" como "e aí console", "aí consola", "e aí cola" etc.
