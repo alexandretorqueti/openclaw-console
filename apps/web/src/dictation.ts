@@ -444,34 +444,49 @@ export function playVoiceBeep(kind: VoiceEarcon = "wake") {
 export interface WakeGate {
   /** null = descarta o texto; string (mesmo vazia) = fala aceita na janela. */
   filter(text: string): string | null;
+  /** Abre a janela sem gatilho (pós-fala: "pode falar direto"). */
+  openFor(ms: number): void;
+  /** "wake" = janela do gatilho; "direct" = janela direta pós-fala; null = fechada. */
+  mode(): "wake" | "direct" | null;
   close(): void;
   readonly open: boolean;
   remainingMs(): number;
 }
 
-export function createWakeGate(options: { windowMs?: number; onState?: (open: boolean) => void } = {}): WakeGate {
+export function createWakeGate(options: { windowMs?: number; directMs?: number; onState?: (open: boolean) => void } = {}): WakeGate {
   const windowMs = options.windowMs ?? 45_000;
   let expiresAt = 0;
+  let mode: "wake" | "direct" | null = null;
   return {
     get open() { return Date.now() < expiresAt; },
     remainingMs() { return Math.max(0, expiresAt - Date.now()); },
+    mode() { return Date.now() < expiresAt ? mode : null; },
     filter(text) {
       const trimmed = text.trim();
       const stripped = stripWakeKeyword(trimmed);
       const now = Date.now();
       if (now < expiresAt) {
-        // janela aberta: renova e aceita (gatilho repetido no meio é removido)
+        // janela aberta: renova e aceita (gatilho repetido no meio é removido);
+        // qualquer fala aceita converte a janela direta em janela normal.
         expiresAt = now + windowMs;
+        mode = "wake";
         options.onState?.(true);
         return stripped ?? trimmed;
       }
       if (stripped === null) return null;
       expiresAt = now + windowMs;
+      mode = "wake";
       options.onState?.(true);
       return stripped;
     },
+    openFor(ms) {
+      expiresAt = Date.now() + Math.max(0, ms);
+      mode = "direct";
+      options.onState?.(true);
+    },
     close() {
       expiresAt = 0;
+      mode = null;
       options.onState?.(false);
     },
   };

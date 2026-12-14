@@ -3,6 +3,7 @@ import { api } from "./api";
 import { stripConsoleMarkers } from "./vigiaFaces";
 import { getTtsConfig, ttsSpeechOpts } from "./ttsConfig";
 import { normalizeText } from "./voiceCommands";
+import { createPresenceGate, type PresenceGateHandle } from "./presenceGate";
 import { API_BASE_URL, getStoredToken } from "./auth";
 
 const STORAGE_KEY = "***";
@@ -173,6 +174,39 @@ export function useTextToSpeech() {
   const flushTimerRef = useRef<number | null>(null);
   // Trava de voz global (entre abas do mesmo navegador): só uma aba fala por vez.
   const releaseVoiceLockRef = useRef<(() => void) | null>(null);
+  // Presença física antes da leitura automática (2026-12-14): o flushStream
+  // confere pela câmera se o Alexandre está visível antes de falar sozinho;
+  // ausente, o gate entra em espera chamando a cada 5 min (see presenceGate.ts).
+  // O deps.speak usa speakDetached (imune ao reset do stream) — a fala segura
+  // acontece no onPresent, depois que o gate libera.
+  const presenceGateRef = useRef<PresenceGateHandle | null>(null);
+  const speakDetachedRef = useRef<(text: string) => Promise<void>>(async () => {});
+  if (!presenceGateRef.current) {
+    presenceGateRef.current = createPresenceGate({
+      speak: (text) => speakDetachedRef.current(text),
+      onPresent: () => {
+        const pending = pendingAutoReadRef.current;
+        if (!pending) return;
+        pendingAutoReadRef.current = null;
+        // A espera terminou: lê o resumo que ficou pendente (mesmo pipeline do
+        // flushStream — prepareSpeechText já foi feito, só falta o áudio).
+        void (async () => {
+          const requestId = requestIdRef.current;
+          setSpeaking(true);
+          try {
+            const blob = await api.speechAudio(pending.summary, ttsSpeechOpts());
+            lastBlobRef.current = blob;
+            await playBlob(requestId, blob);
+          } catch (err) {
+            console.error(err);
+            if (requestId === requestIdRef.current) stopAudio();
+          }
+        })();
+      },
+    });
+  }
+  const presenceGate = presenceGateRef.current;
+  const pendingAutoReadRef = useRef<{ summary: string } | null>(null);
   // Texto do último flush efetivo: final duplicado com MESMO texto não relê.
   const lastFlushTextRef = useRef("");
 
@@ -217,6 +251,8 @@ export function useTextToSpeech() {
 
   const stop = useCallback(() => {
     stopAudio();
+    presenceGateRef.current?.cancel(); // desligar a voz derruba a espera de presença
+    pendingAutoReadRef.current = null;
     streamPendingRef.current = "";
     streamInFenceRef.current = false;
     fillerArmedRef.current = false;
@@ -381,6 +417,14 @@ export function useTextToSpeech() {
             return;
           }
           lastSummaryRef.current = summary; // "repita"/pedido comparam com o que foi lido
+          // Presença física (2026-12-14): antes de falar SOZINHO, confere pela
+          // câmera se o Alexandre está visível. Ausente → espera chamando a cada
+          // 5 min (a fala segura acontece no onPresent do gate); câmera/serviço
+          // fora → fala direto (fail-open). O botão da bolha NÃO passa por aqui
+          // (speakMessage) — quem clicou, com certeza está lá.
+          const present = await presenceGate.checkPending();
+          if (requestId !== requestIdRef.current) return; // cancelado durante a checagem
+          if (!present) { pendingAutoReadRef.current = { summary }; return; }
           const blob = await api.speechAudio(summary, ttsSpeechOpts());
           lastBlobRef.current = blob;
           await playBlob(requestId, blob);
@@ -397,6 +441,8 @@ export function useTextToSpeech() {
   // agendado; o próximo stream começa do zero.
   const resetStream = useCallback(() => {
     if (flushTimerRef.current !== null) { window.clearTimeout(flushTimerRef.current); flushTimerRef.current = null; }
+    presenceGateRef.current?.cancel(); // nova mensagem cancela a espera de presença
+    pendingAutoReadRef.current = null;
     stop();
   }, [stop]);
 
@@ -443,6 +489,7 @@ export function useTextToSpeech() {
       await audio.play().catch(() => { URL.revokeObjectURL(url); });
     } catch { /* fala de cortesia: nunca bloqueia o envio */ }
   }, []);
+  speakDetachedRef.current = speakDetached;
 
   // Fala manual pelo botão da mensagem: resumo por modelo (residente), fallback
   // heurístico local. Clique na mesma fala = parar.
@@ -545,5 +592,7 @@ export function useTextToSpeech() {
     speak, appendStream, flushStream, resetStream, armFiller, runSpeechCommand,
     speakMessage, stop, toggle, speakDetached,
     getStreamText: () => streamPendingRef.current,
+    /** true enquanto o gate de presença espera o Alexandre aparecer (leitura automática segura). */
+    presenceOpen: () => Boolean(presenceGateRef.current?.isOpen()),
   };
 }

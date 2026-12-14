@@ -14,15 +14,9 @@ import type { ApiAgent, ApiMessage } from "./api";
 import { api } from "./api";
 import { MessageSpeechButton } from "./MessageSpeech";
 import { MultiColumnStream, useColumnLayout, useMeasuredHeight } from "./MultiColumnStream";
-import { applyDictationTextTransforms, createWakeGate, createWhisperDictation, dictationSupported, playMicWarmupTone, type WakeGate, type WhisperDictation } from "./dictation";
-import { parseVoiceCommand } from "./voiceCommands";
+import type { ConsoleVoiceHandle, VoiceComposerTarget } from "./useConsoleVoice";
 
 type SendShortcut = "enter" | "ctrl-enter";
-
-// ------------------------- Ditado por voz (Whisper) -------------------------
-// Captura local com MediaRecorder + VAD → POST /api/stt → sentinel-whisper
-// (mesmo motor do composer; ver ./dictation.ts).
-
 
 const colors = ["#7c6df2", "#24b47e", "#f0a23a", "#4c9ffe", "#e06c9f", "#27b4c8"];
 
@@ -385,7 +379,7 @@ export function GroupChatPane({
   onSend,
   onManageAgents,
   sendingToAgents,
-  micEnabled = true,
+  voice,
 }: {
   group: AgentGroup;
   agents: ApiAgent[];
@@ -393,7 +387,8 @@ export function GroupChatPane({
   onSend: (content: string) => void;
   onManageAgents: () => void;
   sendingToAgents: Set<string>;
-  micEnabled?: boolean;
+  // Microfone global do console (2026-12-11): o grupo registra o composer como alvo.
+  voice: ConsoleVoiceHandle;
 }) {
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
@@ -437,155 +432,10 @@ export function GroupChatPane({
     [messages, groupAgents],
   );
 
-  // ---- Ditado por voz (Whisper) ----
-  const [listening, setListening] = useState(false);
-  const [transcribing, setTranscribing] = useState(false);
-  const [sttError, setSttError] = useState<string | null>(null);
-  const dictationRef = useRef<WhisperDictation | null>(null);
-  // Stop do tom de "esquentando o mic" (fim = calibração concluída, pode falar).
-  const micToneStopRef = useRef<((opts?: { silent?: boolean }) => void) | null>(null);
-  const wakeGateRef = useRef<WakeGate | null>(null);
-  const GROUP_PAUSE_GAP_MS = 900;      // pausa que fecha segmento (texto cai na caixa)
-  const GROUP_WAKE_WINDOW_MS = 45_000; // janela de ditado após "ei, console"
-  const GROUP_MAX_SEGMENT_MS = 120_000;
-  // Ditado intencional: fala sem o gatilho "ei, console" é descartada; "enviar"/
-  // "remeter" manda e fecha a janela. O mic continua armado entre ditados.
-  if (!wakeGateRef.current) wakeGateRef.current = createWakeGate({ windowMs: GROUP_WAKE_WINDOW_MS });
-  useEffect(() => () => { dictationRef.current?.stop(); }, []);
-  // Erros do ditado somem sozinhos em 6s (mesma regra do composer).
-  useEffect(() => {
-    if (!sttError) return;
-    const timer = window.setTimeout(() => setSttError(null), 6_000);
-    return () => window.clearTimeout(timer);
-  }, [sttError]);
-  // Mic desativado no topo da página: interrompe o ditado em andamento imediatamente.
-  useEffect(() => {
-    if (!micEnabled && dictationRef.current?.isActive()) stopDictation();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [micEnabled]);
-
-  // Pausa de fala (~0,9s) fecha um segmento → Whisper → com a janela aberta,
-  // escreve no campo. "enviar"/"remeter" manda; sem gatilho, o áudio é descartado.
-  const handleGroupSegment = async (blob: Blob) => {
-    const gate = wakeGateRef.current;
-    if (!gate) return;
-    setTranscribing(true);
-    setSttError(null);
-    let raw = "";
-    try {
-      raw = await api.stt(blob);
-    } catch (error) {
-      setSttError(error instanceof Error ? error.message : "Falha ao transcrever o ditado.");
-    } finally {
-      setTranscribing(false);
-    }
-    // Mesma regra do chat (2026-12-07): comando puro não depende da janela aberta.
-    let base = raw.trim();
-    if (!parseVoiceCommand(applyDictationTextTransforms(base).trim())) {
-      // Camada 2: IA local (homófonos garimbados; ver App.tsx).
-      const polished = await api.polishDictation(base, draftRef.current || "");
-      if (polished) base = polished;
-    }
-    const bareCmd = parseVoiceCommand(applyDictationTextTransforms(base).trim());
-    if (bareCmd && (bareCmd.type === "send" || bareCmd.type === "clearDraft" || bareCmd.type === "undoWords")) {
-      if (bareCmd.type === "send") { gate.close(); if (draftRef.current.trim()) submitMessage(); return; }
-      if (bareCmd.type === "clearDraft") { draftRef.current = ""; setDraft(""); return; }
-      const keptText = draftRef.current.replace(/\s+$/, "");
-      if (keptText) {
-        const words = keptText.split(/\s+/);
-        const next = words.slice(0, Math.max(0, words.length - bareCmd.count)).join(" ");
-        draftRef.current = next; setDraft(next);
-      }
-      return;
-    }
-    const kept = gate.filter(base);
-    if (kept === null) {
-      if (raw.trim()) setSttError('Gatilho não reconhecido. O microfone ouviu: "' + raw.trim().slice(0, 60) + '"');
-      return;
-    }
-    const transcript = applyDictationTextTransforms(kept).trim();
-    if (!transcript) return;
-    const cmd = parseVoiceCommand(transcript);
-    if (cmd?.type === "send") {
-      gate.close();
-      if (draftRef.current.trim()) submitMessage();
-      return;
-    }
-    if (cmd?.type === "clearDraft") { draftRef.current = ""; setDraft(""); return; }
-    if (cmd?.type === "undoWords") {
-      const keptText = draftRef.current.replace(/\s+$/, "");
-      if (keptText) {
-        const words = keptText.split(/\s+/);
-        const next = words.slice(0, Math.max(0, words.length - cmd.count)).join(" ");
-        draftRef.current = next;
-        setDraft(next);
-      }
-      return;
-    }
-    if (cmd?.type === "speech") return; // controle de leitura não existe em grupos: descarta em silêncio
-    const current = draftRef.current;
-    const separator = /^[\.,;:!?\n]/.test(transcript) ? "" : " ";
-    draftRef.current = current.trim() ? `${current.trimEnd()}${separator}${transcript}` : transcript;
-    setDraft(draftRef.current);
-  };
-  const stopDictation = () => {
-    wakeGateRef.current?.close();
-    const stopTone = micToneStopRef.current;
-    micToneStopRef.current = null;
-    stopTone?.({ silent: true });
-    dictationRef.current?.stop();
-    dictationRef.current = null;
-    setListening(false);
-  };
-  const toggleListening = async () => {
-    if (dictationRef.current?.isActive()) {
-      stopDictation();
-      return;
-    }
-    if (!micEnabled || !dictationSupported()) return;
-    // Bip longo de "esquentando" até o mic estar ao vivo (mesmo padrão do App).
-    const prevTone = micToneStopRef.current;
-    micToneStopRef.current = null;
-    prevTone?.({ silent: true });
-    micToneStopRef.current = playMicWarmupTone();
-    const dictation = createWhisperDictation(
-      {
-        onSegmentEnd: (blob) => { void handleGroupSegment(blob); },
-        onReady: () => {
-          const stopTone = micToneStopRef.current;
-          micToneStopRef.current = null;
-          stopTone?.();
-        },
-        onError: (message) => {
-          const stopTone = micToneStopRef.current;
-          micToneStopRef.current = null;
-          stopTone?.({ silent: true });
-          setSttError(message);
-          if (dictationRef.current === dictation) {
-            dictationRef.current = null;
-            setListening(false);
-          }
-        },
-      },
-      { maxSegmentMs: GROUP_MAX_SEGMENT_MS, pauseGapMs: GROUP_PAUSE_GAP_MS },
-    );
-    dictationRef.current = dictation;
-    await dictation.start();
-    if (!dictation.isActive()) {
-      const stopTone = micToneStopRef.current;
-      micToneStopRef.current = null;
-      stopTone?.({ silent: true });
-      if (dictationRef.current === dictation) dictationRef.current = null;
-      setListening(false);
-      return;
-    }
-    setListening(true);
-  };
-
   const submitMessage = useCallback(() => {
     clearEnterDebounce();
-    // Enviar fecha a janela de ditado; o mic continua armado (gatilho religa).
-    wakeGateRef.current?.close();
+    // Enviar fecha a janela de ditado; o mic global continua armado.
+    voiceRef.current.closeGate();
     const content = draftRef.current.trim();
     if (!content || sending) return;
     setSending(true);
@@ -593,6 +443,27 @@ export function GroupChatPane({
     setDraft("");
     setTimeout(() => setSending(false), 100);
   }, [sending, onSend, clearEnterDebounce]);
+  const submitMessageRef = useRef(submitMessage);
+  submitMessageRef.current = submitMessage;
+  const sendingRef = useRef(sending);
+  sendingRef.current = sending;
+  const voiceRef = useRef(voice);
+  voiceRef.current = voice;
+
+  // ---- Alvo do microfone global (2026-12-11): ditado cai nesta caixa de grupo.
+  // Grupos não têm a re-leitura "Está OK?" — "enviar" por voz manda direto.
+  const { registerComposer, unregisterComposer } = voice;
+  useEffect(() => {
+    const target: VoiceComposerTarget = {
+      getDraft: () => draftRef.current,
+      setDraft: (t) => { draftRef.current = t; setDraft(t); },
+      submit: () => { submitMessageRef.current(); },
+      isBusy: () => sendingRef.current,
+      supportsVoiceConfirm: false,
+    };
+    registerComposer(target);
+    return () => unregisterComposer(target);
+  }, [registerComposer, unregisterComposer]);
 
   const handleComposerKey = useCallback(
     (event: React.KeyboardEvent) => {
@@ -789,19 +660,6 @@ export function GroupChatPane({
               </Select>
             </Box>
             <Box className="composer-toolbar-right">
-              {micEnabled && <Tooltip title={sttError ?? (transcribing ? "Transcrevendo no Whisper…" : !dictationSupported() ? "Ditado por voz não suportado neste navegador" : listening ? 'Ouvindo — diga "fala comigo, Jarbas" (ou "ei, console") para ditar e "enviar" para mandar; clique para desligar' : "Ditar por voz (diga \"fala comigo, Jarbas\")")}>
-                <span>
-                  <IconButton
-                    type="button"
-                    className={listening ? "mic-button listening" : "mic-button"}
-                    onClick={toggleListening}
-                    disabled={!dictationSupported() || groupAgents.length === 0 || transcribing}
-                    aria-label={listening ? "Parar ditado" : "Ditar por voz"}
-                  >
-                    {transcribing ? <CircularProgress size={20} /> : listening ? <StopCircleRounded /> : <MicRounded />}
-                  </IconButton>
-                </span>
-              </Tooltip>}
               <Tooltip title={isProcessing ? `Aguardando ${processingAgents.map((a) => a.name).join(", ")} terminar` : ""}>
                 <span>
                   <IconButton
@@ -1254,8 +1112,10 @@ export function useAgentGroups(agents: ApiAgent[]) {
 // Main Agent Groups Management Component (for standalone use)
 export function AgentGroupsManagement({
   agents,
+  voice,
 }: {
   agents: ApiAgent[];
+  voice: ConsoleVoiceHandle;
 }) {
   const groupState = useAgentGroups(agents);
 
@@ -1284,6 +1144,7 @@ export function AgentGroupsManagement({
           onSend={groupState.handleSendMessage}
           onManageAgents={() => groupState.setManageDialogOpen(true)}
           sendingToAgents={groupState.sendingToAgents}
+          voice={voice}
         />
       ) : (
         <Box className="agent-empty">

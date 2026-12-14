@@ -1482,6 +1482,10 @@ function ConsoleApp() {
     newChatAgentName: () => selectedAgent?.name ?? "o agente atual",
     createNewChat: () => { setView("conversations"); void create(); },
   });
+  // Presença física (2026-12-14): enquanto o gate de leitura automática espera
+  // o Alexandre aparecer na câmera, a fala transcrita é checada como resposta
+  // de presença ("estou aqui"/"to aqui"/"oi") antes do fluxo de ditado normal.
+  useEffect(() => { voice.setPresenceWaiting(() => tts.presenceOpen()); }, [voice, tts]);
   const renameSession = async (session: ApiSession) => { const label = window.prompt("Novo nome da sessão:", session.label ?? session.title)?.trim(); if (!label || label === (session.label ?? session.title)) return; try { await api.patchSession({ key: session.key, agentId: sessionAgentId(session), label }); setSessions((current) => current.map((item) => item.key === session.key ? { ...item, label, title: label } : item)); } catch (e) { setError(e instanceof Error ? e.message : String(e)); } };
   // Loop do vigia global: captura → envia na sessão dedicada → espera a resposta
   // chegar no HISTÓRICO da sessão (robusto a eventos SSE perdidos e runs longos)
