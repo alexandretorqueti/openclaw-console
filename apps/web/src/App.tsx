@@ -1486,6 +1486,35 @@ function ConsoleApp() {
   // o Alexandre aparecer na câmera, a fala transcrita é checada como resposta
   // de presença ("estou aqui"/"to aqui"/"oi") antes do fluxo de ditado normal.
   useEffect(() => { voice.setPresenceWaiting(() => tts.presenceOpen()); }, [voice, tts]);
+  // Interação no site durante a espera (2026-12-14): mexer o mouse, clicar,
+  // digitar ou tocar em qualquer lugar do console enquanto o gate espera é sinal
+  // de que o Alexandre voltou — cancela a espera e dispara a leitura pendente
+  // (resumo já pré-gerado, então começa a ler na hora). Capture-phase + uma vez
+  // por tick pra não disparar a cada pixel de movimento do mouse.
+  useEffect(() => {
+    if (!tts.enabled) return;
+    let lastFire = 0;
+    const onInteract = () => {
+      if (!tts.presenceOpen()) return;
+      const now = Date.now();
+      if (now - lastFire < 500) return; // debounce: um disparo por meio segundo
+      lastFire = now;
+      tts.presenceInteract();
+    };
+    const opts = { capture: true, passive: true } as AddEventListenerOptions;
+    window.addEventListener("pointerdown", onInteract, opts);
+    window.addEventListener("mousedown", onInteract, opts);
+    window.addEventListener("keydown", onInteract, opts);
+    window.addEventListener("touchstart", onInteract, opts);
+    window.addEventListener("mousemove", onInteract, opts);
+    return () => {
+      window.removeEventListener("pointerdown", onInteract, opts);
+      window.removeEventListener("mousedown", onInteract, opts);
+      window.removeEventListener("keydown", onInteract, opts);
+      window.removeEventListener("touchstart", onInteract, opts);
+      window.removeEventListener("mousemove", onInteract, opts);
+    };
+  }, [tts]);
   const renameSession = async (session: ApiSession) => { const label = window.prompt("Novo nome da sessão:", session.label ?? session.title)?.trim(); if (!label || label === (session.label ?? session.title)) return; try { await api.patchSession({ key: session.key, agentId: sessionAgentId(session), label }); setSessions((current) => current.map((item) => item.key === session.key ? { ...item, label, title: label } : item)); } catch (e) { setError(e instanceof Error ? e.message : String(e)); } };
   // Loop do vigia global: captura → envia na sessão dedicada → espera a resposta
   // chegar no HISTÓRICO da sessão (robusto a eventos SSE perdidos e runs longos)

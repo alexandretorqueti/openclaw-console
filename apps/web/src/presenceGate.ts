@@ -132,6 +132,12 @@ export interface PresenceGateHandle {
   /** Cancela a espera (reset do stream, novo envio, desligar voz). */
   cancel(): void;
   /**
+   * Interação no site durante a espera (mouse/clique/tecla/toque): encerra a
+   * espera e dispara a leitura pendente — mexer no console é sinal de que o
+   * Alexandre voltou, sem precisar da câmera nem de resposta por voz.
+   */
+  notifyInteraction(): void;
+  /**
    * Checa a câmera: presente → resolve true na hora. Ausente → dispara o loop
    * de chamadas (resolve false; a leitura segura acontece via onPresent).
    * Câmera/sentinel-face indisponíveis → resolve true (fail-open).
@@ -195,6 +201,12 @@ export function createPresenceGate(deps: PresenceGateDeps): PresenceGateHandle {
       return true;
     },
     cancel,
+    notifyInteraction: (): void => {
+      if (!open || cancelled) return;
+      cancelled = true; // encerra o loop de espera
+      open = false;
+      deps.onPresent?.(); // dispara a leitura pendente (resumo já pré-gerado)
+    },
     checkPending: async (): Promise<boolean> => {
       cancelled = false;
       const seen = await checkCamera();
