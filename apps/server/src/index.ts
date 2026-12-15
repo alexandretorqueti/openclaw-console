@@ -713,6 +713,12 @@ app.post("/api/dictation/polish", async (request, reply) => {
   const candidates: { baseUrl: string; apiKey?: string; model: string }[] = [];
   const compaction = await resolveCompactionEndpoint();
   if (compaction) candidates.push(compaction);
+  // Providers locais sondados (2026-12-15): com o compactador remoto sem-chave
+  // e o LM Studio fora, a cascata morria — aqui entram os servers da máquina
+  // que respondem /v1/models agora (GPU/maior primeiro).
+  for (const provider of await resolveLocalSummaryProviders()) {
+    if (!candidates.some((c) => c.baseUrl === provider.baseUrl && c.model.toLowerCase() === provider.model.toLowerCase())) candidates.push(provider);
+  }
   candidates.push({ baseUrl: lmstudioUrl, ...(lmstudioApiKey ? { apiKey: lmstudioApiKey } : {}), model: speechSummaryModel });
   for (const candidate of candidates) {
     try {
@@ -776,11 +782,15 @@ app.post("/api/filler", async (request, reply) => {
     },
     { role: "user", content: body.context ? `Pedido do usuário: ${body.context}` : "Gere uma frase de espera genérica e natural." },
   ];
-  // Cascata rápida: (1) modelo de compactação (27B AWQ, vLLM na 5090 — o mais
-  // rápido residente); (2) fallback local pequeno. Sem fila, sem espera de GPU.
+  // Cascata rápida: (1) modelo de compactação quando utilizável; (2) providers
+  // locais sondados (llama.cpp CUDA na 8000, llama-cpu...); (3) fallback local
+  // pequeno. Sem fila, sem espera de GPU.
   const candidates: { baseUrl: string; apiKey?: string; model: string }[] = [];
   const compaction = await resolveCompactionEndpoint();
   if (compaction) candidates.push(compaction);
+  for (const provider of await resolveLocalSummaryProviders()) {
+    if (!candidates.some((c) => c.baseUrl === provider.baseUrl && c.model.toLowerCase() === provider.model.toLowerCase())) candidates.push(provider);
+  }
   candidates.push({ baseUrl: lmstudioUrl, ...(lmstudioApiKey ? { apiKey: lmstudioApiKey } : {}), model: speechSummaryModel });
   let phrase = "";
   let usedModel = "";
