@@ -4,15 +4,39 @@
 // (respostas, vigia, botão de cada mensagem). Amostra antes de salvar.
 // (2026-12-06, pedido do Alexandre)
 import { useEffect, useMemo, useState } from "react";
-import { Alert, Box, Button, Chip, CircularProgress, Divider, FormControlLabel, MenuItem, Slider, Stack, Switch, TextField, Tooltip, Typography } from "@mui/material";
-import { PlayArrowRounded, RestartAltRounded, SaveRounded, StopRounded } from "@mui/icons-material";
+import { Alert, Box, Button, Chip, CircularProgress, Divider, FormControlLabel, IconButton, MenuItem, Slider, Stack, Switch, TextField, Tooltip, Typography } from "@mui/material";
+import { AddRounded, DeleteOutlineRounded, PlayArrowRounded, RestartAltRounded, SaveRounded, StopRounded } from "@mui/icons-material";
 import { api } from "./api";
 import { defaultTtsConfig, engineDefaultVoice, getTtsConfig, saveTtsConfig, type TtsConfig, type TtsEngine } from "./ttsConfig";
+import { defaultPresenceConfig, getPresenceConfig, isValidPresencePattern, matchesPresenceUtterance, savePresenceConfig, type PresenceConfig } from "./presenceConfig";
 import { playVoiceBeep } from "./dictation";
 import { startWaitingMusic, stopWaitingMusic } from "./waitingMusic";
 
 const SPEED_MARKS = [{ value: 0.5, label: "0,5×" }, { value: 1, label: "1×" }, { value: 1.5, label: "1,5×" }, { value: 2, label: "2×" }];
 const SAMPLE_TEXT = "Oi! Aqui fala a voz que você escolheu. Se ficou boa, é só salvar que o console inteiro passa a ler assim.";
+
+/** Editor de lista (regex de presença / frases de chamada): linhas editáveis, alta, inválida em vermelho. */
+function StringListEditor({ items, onChange, placeholder, mono, validate }: {
+  items: string[];
+  onChange: (next: string[]) => void;
+  placeholder: string;
+  mono?: boolean;
+  validate?: (value: string) => boolean;
+}) {
+  return <Stack spacing={.75} sx={{ maxWidth: 560 }}>
+    {items.map((item, index) => {
+      const bad = Boolean(validate) && item.trim() !== "" && !validate!(item);
+      return <Stack key={index} direction="row" spacing={1} alignItems="center">
+        <TextField size="small" fullWidth value={item} placeholder={placeholder} error={bad}
+          onChange={(event) => onChange(items.map((v, i) => (i === index ? event.target.value : v)))}
+          InputProps={{ sx: mono ? { fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 13 } : undefined }}
+          helperText={bad ? "regex inválida — não compila" : undefined} />
+        <IconButton size="small" onClick={() => onChange(items.filter((_, i) => i !== index))} aria-label="remover linha"><DeleteOutlineRounded fontSize="small" /></IconButton>
+      </Stack>;
+    })}
+    <Button size="small" variant="outlined" startIcon={<AddRounded />} sx={{ alignSelf: "flex-start" }} onClick={() => onChange([...items, ""])}>adicionar</Button>
+  </Stack>;
+}
 
 export function VoicePanel() {
   const [draft, setDraft] = useState<TtsConfig>(getTtsConfig);
@@ -20,6 +44,12 @@ export function VoicePanel() {
   const [voicesLoading, setVoicesLoading] = useState(false);
   const [voicesError, setVoicesError] = useState("");
   const [justSaved, setJustSaved] = useState(false);
+  // Presença (2026-12-14): lista de regex de resposta + frases de chamada, editável aqui.
+  const [presence, setPresence] = useState<PresenceConfig>(getPresenceConfig);
+  const [presenceTest, setPresenceTest] = useState("");
+  const [presenceSaved, setPresenceSaved] = useState(false);
+  const presenceDirty = useMemo(() => JSON.stringify(presence) !== JSON.stringify(getPresenceConfig()), [presence]);
+  const presenceInvalid = presence.patterns.some((p) => p.trim() !== "" && !isValidPresencePattern(p));
   const [samplePhase, setSamplePhase] = useState<"idle" | "loading" | "playing">("idle");
   const [sampleError, setSampleError] = useState("");
 
@@ -152,6 +182,42 @@ export function VoicePanel() {
           <MenuItem value="es">es</MenuItem>
         </TextField>
       </Stack>}
+      <Divider />
+      <Box>
+        <Typography sx={{ fontWeight: 600, mb: .5 }}>Presença — o que libera a leitura automática</Typography>
+        <Typography variant="caption" sx={{ color: "text.secondary", display: "block", mb: 1 }}>
+          Quando o console termina de processar e quer ler sozinho, ele confere sua cara na câmera. Se você não está,
+          chama a cada 5 min e aguarda. Cada regex abaixo é comparada com a fala <b>inteira</b> já normalizada
+          (minúscula, sem acento/pontuação) — o console ancora ^...$ sozinho, então escreva só o miolo, ex.: <code>cheg(ei|ou)</code>.
+        </Typography>
+        <StringListEditor
+          items={presence.patterns}
+          mono
+          validate={isValidPresencePattern}
+          placeholder="ex.: cheg(uei|ou)|voltei"
+          onChange={(patterns) => { setPresence((c) => ({ ...c, patterns })); setPresenceSaved(false); }}
+        />
+        <Stack direction="row" spacing={1} alignItems="center" sx={{ mt: 1.5 }}>
+          <TextField size="small" label="testar uma fala" value={presenceTest} onChange={(event) => setPresenceTest(event.target.value)} sx={{ maxWidth: 320 }} placeholder="ex.: tô aqui" />
+          {presenceTest.trim() !== "" && (presenceInvalid
+            ? <Chip size="small" color="error" label="corrija as regex em vermelho" />
+            : <Chip size="small" color={matchesPresenceUtterance(presenceTest, presence.patterns) ? "success" : "default"}
+                label={matchesPresenceUtterance(presenceTest, presence.patterns) ? "casa — libera a leitura" : "não casa — vira ditado"} />)}
+        </Stack>
+        <Typography sx={{ fontWeight: 600, mt: 2, mb: .5 }}>Frases de chamada</Typography>
+        <StringListEditor
+          items={presence.calls}
+          placeholder="ex.: Alexandre, tô te esperando."
+          onChange={(calls) => { setPresence((c) => ({ ...c, calls })); setPresenceSaved(false); }}
+        />
+        <Stack direction="row" spacing={1} alignItems="center" sx={{ mt: 1.5 }}>
+          <Button size="small" variant="contained" startIcon={<SaveRounded />} disabled={!presenceDirty || presenceInvalid} onClick={() => { savePresenceConfig(presence); setPresenceSaved(true); }}>Salvar presença</Button>
+          <Button size="small" disabled={!presenceDirty} onClick={() => { setPresence(getPresenceConfig()); setPresenceSaved(false); }}>Cancelar</Button>
+          <Button size="small" startIcon={<RestartAltRounded />} onClick={() => { setPresence(defaultPresenceConfig()); setPresenceSaved(false); }}>padrão</Button>
+          {presenceSaved && !presenceDirty && <Chip color="success" size="small" label="salvo — vale na próxima espera" />}
+          {presenceInvalid && <Chip color="error" size="small" label="tem regex inválida na lista" />}
+        </Stack>
+      </Box>
       <Divider />
       <Stack direction="row" spacing={1} alignItems="center">
         <Tooltip title="Fala a amostra já com a voz/velocidade escolhidas (não espera salvar)">

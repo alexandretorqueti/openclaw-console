@@ -22,7 +22,6 @@ import {
   type WhisperDictation,
 } from "./dictation";
 import { hasRealWords, parseConfirmReply, parseVoiceCommand, type VoiceCommand } from "./voiceCommands";
-import { isPresenceUtterance } from "./presenceGate";
 
 const WAKE_WINDOW_MS = 45_000;   // janela de ditado após o gatilho
 const DIRECT_WINDOW_MS = 8_000;  // janela livre após a voz do agente terminar
@@ -77,8 +76,8 @@ export interface ConsoleVoiceHandle {
   closeGate: () => void;
   /** digitação manual cancela perguntas pendentes ("Está OK?" / novo chat) */
   cancelConfirm: () => void;
-  /** injeta o cheque do gate de presença (espera de leitura automática) */
-  setPresenceWaiting: (fn: () => boolean) => void;
+  /** injeta o cheque do gate de presença (espera de leitura automática) e o liberador por voz */
+  setPresenceWaiting: (waiting: () => boolean, answer: (text: string) => boolean) => void;
 }
 
 /** true se a fala inteira é o pedido de ajuda "o que eu posso dizer?". */
@@ -100,10 +99,10 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
   const [sttError, setSttError] = useState<string | null>(null);
   // Espera de presença (2026-12-14): o gate de leitura automática está chamando
   // o Alexandre porque ele não aparece na câmera. Enquanto aberto, a fala
-  // transcrita é checada como resposta de presença ANTES do fluxo de ditado —
-  // "estou aqui"/"to aqui"/"oi" liberam a leitura; o resto segue como ditado.
-  // Setado pelo App via tts.presenceOpen().
-  const presenceWaitingRef = useRef<() => boolean>(() => false);
+  // transcrita vira RESPOSTA DE PRESENÇA ANTES do fluxo de ditado — o gate libera
+  // a leitura pendente (answer) e o beep confirma; o resto segue como ditado.
+  // Setado pelo App via tts.presenceOpen()/tts.presenceAnswer().
+  const presenceRef = useRef<{ waiting: () => boolean; answer: (text: string) => boolean } | null>(null);
 
   const composerRef = useRef<VoiceComposerTarget | null>(null);
   const dictationRef = useRef<WhisperDictation | null>(null);
@@ -394,11 +393,12 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
     }
     // Barulho virado interjeição ("Oh.", "thank you") não dispara recusa nem tooltip.
     if (!hasRealWords(trimmed)) return;
-    // Espera de presença aberta: "estou aqui"/"to aqui"/"oi" respondem à chamada
-    // e liberam a leitura pendente. Qualquer outra fala cai no fluxo normal.
-    if (presenceWaitingRef.current()) {
+    // Espera de presença aberta: "estou aqui"/"cheguei"/o que a tela de Voz cadastrar
+    // respondem à chamada e LIBERAM a leitura pendente (gate.handleUtterance).
+    // Qualquer outra fala cai no fluxo normal.
+    if (presenceRef.current?.waiting()) {
       const presence = applyDictationTextTransforms(trimmed).trim();
-      if (isPresenceUtterance(presence)) {
+      if (presenceRef.current.answer(presence)) {
         playVoiceBeep("sent");
         return;
       }
@@ -441,11 +441,11 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
     }
   };
 
-  // O App injeta o estado do gate de presença: true enquanto o gate está
-  // chamando o Alexandre (leitura automática segura). A resposta de presença é
-  // checada em handleDictationSegment antes do fluxo de ditado.
-  const setPresenceWaiting = useCallback((fn: () => boolean) => {
-    presenceWaitingRef.current = fn;
+  // O App injeta o estado do gate de presença: `waiting` é true enquanto o gate
+  // está chamando o Alexandre; `answer` entrega a fala ao gate (libera a leitura
+  // pendente quando casa com alguma regex cadastrada na tela de Voz).
+  const setPresenceWaiting = useCallback((waiting: () => boolean, answer: (text: string) => boolean) => {
+    presenceRef.current = { waiting, answer };
   }, []);
 
   const startListening = async () => {

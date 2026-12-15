@@ -1,0 +1,152 @@
+// Presença (2026-12-14): fonte ÚNICA de verdade das frases de chamada e das
+// regex de resposta de presença, com tela de configuração (VoicePanel).
+// Cada padrão é comparado com a fala NORMALIZADA (minúscula, sem acento/
+// pontuação) e ANCORADA pelo console — na tela você escreve só o miolo,
+// ex.: "cheg(ei|ou)". Persistido em localStorage por navegador (mesmo padrão
+// do ttsConfig); o gate lê a config AO VIVO a cada checagem.
+
+/** Intervalo entre as chamadas de presença enquanto ele não aparece. */
+export const PRESENCE_CALL_MS = 5 * 60_000;
+
+/** Frases de chamada padrão (o gate sorteia sem repetir a última). */
+export const DEFAULT_CALL_PHRASES = [
+  "Alexandre, preciso falar uma coisa.",
+  "Alexandre, você está aí?",
+  "Alexandreeee!",
+  "Alexandre, posso te contar uma coisa?",
+  "Alexandre, tenho uma resposta pra você.",
+  "Alexandre, tá me ouvindo?",
+];
+
+/** Respostas de presença padrão — cada linha é um regex ancorado na fala normalizada. */
+export const DEFAULT_PRESENCE_PATTERNS = [
+  "e (ai|a|ca)|ca",
+  "t(o|a|ou)? aqui",
+  "estou aqui|estou",
+  "aqui",
+  "oi|ola|opa",
+  "presente",
+  "cheg(uei|ou)( mais)?|ja cheguei",
+  "estou de volta|voltei",
+  "ja estou",
+  "estou sim|sim estou|to sim",
+  "estamos aqui|nos aqui",
+  "sou eu",
+];
+
+export interface PresenceConfig {
+  /** Fontes de regex (sem âncoras — o console ancora ^...$ na fala normalizada). */
+  patterns: string[];
+  /** Frases que o console fala enquanto espera a presença. */
+  calls: string[];
+}
+
+const STORAGE_KEY = "openclaw-console.presence-v1";
+const MAX_ENTRIES = 60;
+const MAX_PATTERN_LEN = 200;
+
+export const defaultPresenceConfig = (): PresenceConfig => ({
+  patterns: [...DEFAULT_PRESENCE_PATTERNS],
+  calls: [...DEFAULT_CALL_PHRASES],
+});
+
+/** Normaliza a fala para casar com os padrões (minúsculas, sem acentos/pontuação). */
+export function normalizePresenceUtterance(text: string): string {
+  return text
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** O regex ainda compila ancorado? (validação para a tela de config) */
+export function isValidPresencePattern(src: string): boolean {
+  const s = src.trim();
+  if (!s || s.length > MAX_PATTERN_LEN) return false;
+  try {
+    new RegExp(`^(?:${s})\\s*$`, "i");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** true se a fala inteira (normalizada) casa com algum dos padrões. */
+export function matchesPresenceUtterance(text: string, patterns: string[]): boolean {
+  const t = normalizePresenceUtterance(text);
+  if (!t) return false;
+  for (const src of patterns) {
+    const s = src.trim();
+    if (!s) continue; // linha vazia nunca casa (e não derruba as demais)
+    let re: RegExp | null = null;
+    try {
+      re = new RegExp(`^(?:${s})\\s*$`, "i");
+    } catch {
+      continue; // padrão inválido cadastrado antes do validador: ignora com segurança
+    }
+    if (re.test(t)) return true;
+  }
+  return false;
+}
+
+/** Versão "ao vivo": usa os padrões salvos na tela de voz. */
+export function isPresenceUtterance(text: string): boolean {
+  return matchesPresenceUtterance(text, current.patterns);
+}
+
+/** Sorteia uma frase de chamada sem repetir a última dicha. */
+export function pickCallPhrase(last: string, calls: string[] = current.calls): string {
+  const pool = calls.filter((p) => p && p !== last);
+  const list = pool.length > 0 ? pool : calls.filter(Boolean);
+  if (list.length === 0) return DEFAULT_CALL_PHRASES[0];
+  return list[Math.floor(Math.random() * list.length)] ?? DEFAULT_CALL_PHRASES[0];
+}
+
+function sanitizeConfig(raw: unknown): PresenceConfig {
+  const base = defaultPresenceConfig();
+  if (typeof raw !== "object" || raw === null) return base;
+  const r = raw as Partial<PresenceConfig>;
+  const strings = (list: unknown, fallback: string[]): string[] =>
+    Array.isArray(list)
+      ? list.filter((x): x is string => typeof x === "string" && x.trim().length > 0 && x.length <= MAX_PATTERN_LEN).map((x) => x.trim()).slice(0, MAX_ENTRIES)
+      : [...fallback];
+  return { patterns: strings(r.patterns, base.patterns), calls: strings(r.calls, base.calls) };
+}
+
+function read(): PresenceConfig {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    return raw ? sanitizeConfig(JSON.parse(raw)) : defaultPresenceConfig();
+  } catch {
+    return defaultPresenceConfig();
+  }
+}
+
+let current: PresenceConfig = typeof window === "undefined" ? defaultPresenceConfig() : read();
+const listeners = new Set<() => void>();
+
+export function getPresenceConfig(): PresenceConfig {
+  return current;
+}
+
+export function savePresenceConfig(config: PresenceConfig): void {
+  current = sanitizeConfig(config);
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(current)); } catch { /* cota? só não persiste */ }
+  listeners.forEach((fn) => fn());
+}
+
+export function watchPresenceConfig(fn: () => void): () => void {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
+}
+
+// Outra aba salvou → recarrega e notifica (o gate lê ao vivo).
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (event) => {
+    if (event.key !== STORAGE_KEY) return;
+    current = read();
+    listeners.forEach((fn) => fn());
+  });
+}

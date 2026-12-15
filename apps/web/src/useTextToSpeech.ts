@@ -594,6 +594,8 @@ export function useTextToSpeech() {
     getStreamText: () => streamPendingRef.current,
     /** true enquanto o gate de presença espera o Alexandre aparecer (leitura automática segura). */
     presenceOpen: () => Boolean(presenceGateRef.current?.isOpen()),
+    /** Resposta de presença por VOZ ("estou aqui"/"cheguei"/config): libera a leitura pendente. */
+    presenceAnswer: (text: string): boolean => Boolean(presenceGateRef.current?.handleUtterance(text)),
     /** Interação no site durante a espera: cancela e dispara a leitura pendente. */
     presenceInteract: () => { presenceGateRef.current?.notifyInteraction(); },
   };
