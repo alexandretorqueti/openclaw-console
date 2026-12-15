@@ -90,6 +90,11 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
   // Closures de callbacks sempre na versão mais recente (padrão dos refs do App).
   const depsRef = useRef(deps);
   depsRef.current = deps;
+  // Estado do run na hora do edge de fala (2026-12-15, 15:11): fala transitória
+  // durante run ativo — ack "vou enviar", monitor "sigo monitorando" — NÃO pode
+  // abrir a janela direta; só a leitura da resposta final abre.
+  const processingRef = useRef(false);
+  processingRef.current = processing;
 
   const [listening, setListening] = useState(false);
   const [wakeRemainingMs, setWakeRemainingMs] = useState<number | null>(null);
@@ -269,14 +274,23 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
         if (!target) { playVoiceBeep("error"); setSttError('Nenhum chat aberto para enviar. Diga "abre" e o nome do agente.'); return "command"; }
         const currentText = (target.getDraft() || "").trim();
         if (currentText && target.isBusy?.()) {
-          // Resposta em andamento: não empurra envio para o buraco — avisa.
+          // Resposta em andamento: não empurra envio para o buraco — avisa (a voz
+          // entra junto com o toast: em 6s a mensagem sumia e parecia mic mudo).
           playVoiceBeep("error"); setSttError("Aguarde a resposta terminar antes de enviar.");
+          d.speakDetached("Aguarde a resposta terminar.");
         } else if (currentText && d.ttsEnabled && target.supportsVoiceConfirm) {
           // Confirmar por voz antes de mandar (2026-12-09): sem TTS ligado, envio direto.
           playVoiceBeep("cmd");
           clearSpeechFollow();
           askSendConfirm(currentText);
         } else if (currentText) target.submit();
+        else {
+          // "manda" com a caixa vazia era um no-op silencioso (parecia que o
+          // comando não funcionava) — agora bipa, avisa e fala.
+          playVoiceBeep("error");
+          setSttError('A caixa está vazia — dite a mensagem antes de dizer "manda".');
+          d.speakDetached("A caixa está vazia.");
+        }
       } else if (voiceCommand.type === "nextChat") {
         d.navigateChat("next");
       } else if (voiceCommand.type === "previousChat") {
@@ -560,6 +574,9 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
     if (sendConfirmUntilRef.current > 0) { armSendConfirm(14_000); playVoiceBeep("await"); void startListening(); return; }
     if (newChatUntilRef.current > 0) { armNewChatConfirm(12_000); playVoiceBeep("await"); void startListening(); return; }
     if (!depsRef.current.micEnabled || !dictationSupported()) return;
+    // Run ainda escrevendo: a fala que terminou foi cortesia (ack/progress), não a
+    // resposta — fica sem janela (o fim do run/leitura cuida da escuta depois).
+    if (processingRef.current) return;
     openDirectAfterReadyRef.current = true;
     void startListening();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -571,7 +588,17 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
     wasProcessingRef.current = processing;
     if (!finished) return;
     playVoiceBeep("arrived");
-    if (depsRef.current.micEnabled && !dictationRef.current?.isActive()) void startListening();
+    if (depsRef.current.micEnabled) {
+      // Voz DESLIGADA: o modelo terminou de escrever → abre a janela direta de 8s
+      // agora (spec 2026-12-15 15:11: "ouvir assim que o modelo terminasse de
+      // escrever"). Com voz ligada é a leitura que abre a janela no seu edge.
+      if (!depsRef.current.ttsEnabled) openDirectAfterReadyRef.current = true;
+      if (dictationRef.current?.isActive()) {
+        if (!depsRef.current.ttsEnabled) maybeOpenDirect();
+      } else {
+        void startListening();
+      }
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [processing]);
 
