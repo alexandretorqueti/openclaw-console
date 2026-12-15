@@ -83,6 +83,13 @@ export interface PresenceGateDeps {
   speak: (text: string) => Promise<void> | void;
   /** O Alexandre apareceu/respondeu — dispara a leitura segura. */
   onPresent?: () => void;
+  /**
+   * Acabou de TOCAR uma chamada (2026-12-15, 15:54): a fala do gate é detached e
+   * não rearma o mic sozinha — sem isto, a pergunta vai ao vazio quando o
+   * microfone está desligado e a resposta só volta a ser ouvida no próximo ciclo.
+   * App conecta a `voice.ensureListening` (mic ligado + janela direta aberta).
+   */
+  onCalled?: () => void;
 }
 
 export interface PresenceGateHandle {
@@ -136,6 +143,8 @@ export function createPresenceGate(deps: PresenceGateDeps): PresenceGateHandle {
         playVoiceBeep("await");
         await deps.speak(lastPhrase);
         if (cancelled) return;
+        // Chamada tocada: garantir que o microfone está ouvindo a resposta.
+        deps.onCalled?.();
         const seen = await checkCamera();
         if (cancelled) return;
         if (seen === true) {

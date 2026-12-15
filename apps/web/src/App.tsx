@@ -1040,7 +1040,11 @@ function ConsoleApp() {
   const [view, setView] = useState<ConsoleView>("conversations");
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const [sendShortcut, setSendShortcut] = useState<SendShortcut>(loadSendShortcut); const gatewayConnectedRef = useRef(false); const statusProbeRef = useRef<Promise<boolean> | undefined>(undefined);
-  const tts = useTextToSpeech();
+  // Chamada de presença abre o mic (2026-12-15, 15:54): o gate dispara via tts,
+  // mas quem manda no microfone é `voice` — o ref quebra o ciclo de criação
+  // (tts nasce antes de voice).
+  const presenceCallRef = useRef<() => void>(() => {});
+  const tts = useTextToSpeech({ onPresenceCall: () => presenceCallRef.current() });
   // Ref sempre atualizado para a fala automática: o efeito do stream de eventos
   // NÃO lista `tts` nas dependências (reescreveria o WebSocket a cada toque no
   // toggle). Sem o ref, o handler do evento final capturava um `speak` antigo —
@@ -1482,6 +1486,8 @@ function ConsoleApp() {
     newChatAgentName: () => selectedAgent?.name ?? "o agente atual",
     createNewChat: () => { setView("conversations"); void create(); },
   });
+  // Liga a ponta do ref (acima): cada chamada do gate de presença garante o mic.
+  presenceCallRef.current = () => voice.ensureListening();
   // Presença física (2026-12-14): enquanto o gate de leitura automática espera
   // o Alexandre aparecer na câmera, a fala transcrita é checada como resposta
   // de presença ("estou aqui"/"to aqui"/"oi") antes do fluxo de ditado normal.

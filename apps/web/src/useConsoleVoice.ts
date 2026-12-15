@@ -76,6 +76,12 @@ export interface ConsoleVoiceHandle {
   closeGate: () => void;
   /** digitação manual cancela perguntas pendentes ("Está OK?" / novo chat) */
   cancelConfirm: () => void;
+  /**
+   * Chamada de presença foi tocada (2026-12-15, 15:54): garante escuta da
+   * resposta — liga o microfone se parado e abre a janela direta (responder
+   * "estou aqui" não precisa de gatilho de wake).
+   */
+  ensureListening: () => void;
   /** injeta o estado do gate de presença: `waiting` (esperando), `answer` (regex cadastrada) e `release` (prova de presença por wake/comando) */
   setPresenceWaiting: (waiting: () => boolean, answer: (text: string) => boolean, release: () => void) => void;
 }
@@ -621,6 +627,16 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
     if (newChatTimerRef.current !== undefined) window.clearTimeout(newChatTimerRef.current);
   }, []);
 
+  // Chamada de presença (2026-12-15, 15:54): o gate falou "você está aí?" e a
+  // fala é detached (não gera edge de ttsSpeaking) — sem isto, se o mic estava
+  // desligado a pergunta ia ao vazio. Garante: mic ligado + janela direta.
+  const ensureListening = () => {
+    if (!depsRef.current.micEnabled || !dictationSupported()) return;
+    openDirectAfterReadyRef.current = true;
+    if (dictationRef.current?.isActive()) maybeOpenDirect();
+    else void startListening();
+  };
+
   return {
     registerComposer,
     unregisterComposer,
@@ -634,6 +650,7 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
     toggleListening,
     closeGate,
     cancelConfirm,
+    ensureListening,
     setPresenceWaiting,
   };
 }

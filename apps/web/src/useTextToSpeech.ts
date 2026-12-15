@@ -140,7 +140,12 @@ const SPEECH_SUMMARY_MAX = 20_000;
 const FILLER_FIRST_MS = 3_500;
 const FILLER_TICK_MS = 500;
 
-export function useTextToSpeech() {
+export interface TextToSpeechDeps {
+  /** Chamada de presença tocada → App garante o mic (voice.ensureListening). */
+  onPresenceCall?: () => void;
+}
+
+export function useTextToSpeech(deps: TextToSpeechDeps = {}) {
   const [enabled, setEnabled] = useState(loadEnabled);
   const [speaking, setSpeaking] = useState(false);
   const [supported, setSupported] = useState(false);
@@ -181,9 +186,13 @@ export function useTextToSpeech() {
   // acontece no onPresent, depois que o gate libera.
   const presenceGateRef = useRef<PresenceGateHandle | null>(null);
   const speakDetachedRef = useRef<(text: string) => Promise<void>>(async () => {});
+  const ttsDepsRef = useRef(deps);
+  ttsDepsRef.current = deps;
   if (!presenceGateRef.current) {
     presenceGateRef.current = createPresenceGate({
       speak: (text) => speakDetachedRef.current(text),
+      // Depois de cada chamada falada, abre o microfone p/ a resposta (15:54).
+      onCalled: () => ttsDepsRef.current.onPresenceCall?.(),
       onPresent: () => {
         const pending = pendingAutoReadRef.current;
         if (!pending) return;
