@@ -3,12 +3,13 @@
 // persiste em localStorage e vale imediatamente para toda fala do console
 // (respostas, vigia, botão de cada mensagem). Amostra antes de salvar.
 // (2026-12-06, pedido do Alexandre)
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Box, Button, Chip, CircularProgress, Divider, FormControlLabel, IconButton, MenuItem, Slider, Stack, Switch, TextField, Tooltip, Typography } from "@mui/material";
-import { AddRounded, DeleteOutlineRounded, PlayArrowRounded, RestartAltRounded, SaveRounded, StopRounded } from "@mui/icons-material";
+import { AddRounded, DeleteOutlineRounded, MicRounded, PlayArrowRounded, RestartAltRounded, SaveRounded, StopRounded } from "@mui/icons-material";
 import { api } from "./api";
 import { defaultTtsConfig, engineDefaultVoice, getTtsConfig, saveTtsConfig, type TtsConfig, type TtsEngine } from "./ttsConfig";
 import { defaultPresenceConfig, getPresenceConfig, isValidPresencePattern, matchWakeCustom, matchesPresenceUtterance, savePresenceConfig, type PresenceConfig } from "./presenceConfig";
+import { deletePresenceClip, getPresenceClip, listPresenceClips, playPresenceClip, putPresenceClip } from "./presenceClips";
 import { playVoiceBeep } from "./dictation";
 import { startWaitingMusic, stopWaitingMusic } from "./waitingMusic";
 
@@ -50,6 +51,39 @@ export function VoicePanel() {
   const [presenceSaved, setPresenceSaved] = useState(false);
   const presenceDirty = useMemo(() => JSON.stringify(presence) !== JSON.stringify(getPresenceConfig()), [presence]);
   const presenceInvalid = presence.patterns.some((p) => p.trim() !== "" && !isValidPresencePattern(p));
+  // Voz fixa nas chamadas (2026-12-15): grava a frase com a própria voz (IndexedDB,
+  // presenceClips.ts). O gate de presença toca o clip no lugar do TTS quando existe.
+  const [clips, setClips] = useState<Record<string, number>>({});
+  const [recPhrase, setRecPhrase] = useState<string | null>(null);
+  const [recSecs, setRecSecs] = useState(0);
+  const recRef = useRef<{ mr: MediaRecorder; stream: MediaStream; timer: number } | null>(null);
+  const refreshClips = () => { void listPresenceClips().then(setClips).catch(() => {}); };
+  useEffect(() => { refreshClips(); return () => { if (recRef.current) { try { recRef.current.mr.stop(); } catch { /* já parado */ } } }; }, []);
+  const stopRecording = () => { try { recRef.current?.mr.stop(); } catch { /* já parado */ } };
+  const startRecording = async (phrase: string): Promise<void> => {
+    if (recRef.current || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") return;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const type = MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "";
+      const mr = new MediaRecorder(stream, type ? { mimeType: type } : undefined);
+      const chunks: Blob[] = [];
+      mr.ondataavailable = (event) => { if (event.data.size > 0) chunks.push(event.data); };
+      mr.onstop = () => {
+        stream.getTracks().forEach((track) => track.stop());
+        window.clearInterval(recRef.current?.timer);
+        recRef.current = null;
+        setRecPhrase(null);
+        void putPresenceClip(phrase, new Blob(chunks, { type: mr.mimeType || "audio/webm" })).then(refreshClips).catch(() => {});
+      };
+      mr.start();
+      const t0 = Date.now();
+      const timer = window.setInterval(() => setRecSecs(Math.floor((Date.now() - t0) / 1000)), 400);
+      recRef.current = { mr, stream, timer };
+      setRecSecs(0);
+      setRecPhrase(phrase);
+      playVoiceBeep("await"); // bim de "pode falar" (mesmo som da espera de presença)
+    } catch { /* mic negado: nada a fazer aqui */ }
+  };
   const [samplePhase, setSamplePhase] = useState<"idle" | "loading" | "playing">("idle");
   const [sampleError, setSampleError] = useState("");
 
@@ -225,6 +259,39 @@ export function VoicePanel() {
           placeholder="ex.: Alexandre, tô te esperando."
           onChange={(calls) => { setPresence((c) => ({ ...c, calls })); setPresenceSaved(false); }}
         />
+        <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1 }}>
+          Chamada com voz fixa: toque em gravar e fale a frase no tom que você quer ouvir. Nas esperas, o
+          console toca a sua gravação em vez de sintetizar. Sem gravação (ou frase nova) fica no TTS;
+          editar o texto da frase desgrava o clip.
+        </Typography>
+        {presence.calls.filter((c) => c.trim() !== "").map((phrase) => (
+          <Stack key={phrase} direction="row" spacing={1} alignItems="center" sx={{ mt: .75 }}>
+            <Typography sx={{ flex: 1, fontSize: 13, lineHeight: 1.25, color: recPhrase === phrase ? "error.main" : "text.primary" }}>
+              {recPhrase === phrase ? `● gravando (${recSecs}s) — ` : ""}{phrase}
+            </Typography>
+            {recPhrase === phrase ? (
+              <Button size="small" color="error" variant="contained" startIcon={<StopRounded />} onClick={stopRecording}>parar</Button>
+            ) : (
+              <Tooltip title="gravar esta chamada com a sua voz">
+                <Button size="small" startIcon={<MicRounded />} onClick={() => void startRecording(phrase)}>gravar</Button>
+              </Tooltip>
+            )}
+            {clips[phrase] !== undefined && (
+              <>
+                <Tooltip title="ouvir a gravação">
+                  <IconButton size="small" onClick={() => { void getPresenceClip(phrase).then((clip) => { if (clip) void playPresenceClip(clip.blob); }); }}>
+                    <PlayArrowRounded fontSize="small" />
+                  </IconButton>
+                </Tooltip>
+                <Tooltip title="remover (volta ao TTS)">
+                  <IconButton size="small" onClick={() => { void deletePresenceClip(phrase).then(refreshClips); }}>
+                    <DeleteOutlineRounded fontSize="small" />
+                  </IconButton>
+                </Tooltip>
+              </>
+            )}
+          </Stack>
+        ))}
         <Stack direction="row" spacing={1} alignItems="center" sx={{ mt: 1.5 }}>
           <Button size="small" variant="contained" startIcon={<SaveRounded />} disabled={!presenceDirty || presenceInvalid} onClick={() => { savePresenceConfig(presence); setPresenceSaved(true); }}>Salvar presença</Button>
           <Button size="small" disabled={!presenceDirty} onClick={() => { setPresence(getPresenceConfig()); setPresenceSaved(false); }}>Cancelar</Button>

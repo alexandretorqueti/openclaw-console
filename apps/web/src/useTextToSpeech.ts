@@ -4,6 +4,7 @@ import { stripConsoleMarkers } from "./vigiaFaces";
 import { getTtsConfig, ttsSpeechOpts } from "./ttsConfig";
 import { normalizeText } from "./voiceCommands";
 import { createPresenceGate, type PresenceGateHandle } from "./presenceGate";
+import { getPresenceClip, playPresenceClip, stopPresenceClip } from "./presenceClips";
 import { API_BASE_URL, getStoredToken } from "./auth";
 
 const STORAGE_KEY = "***";
@@ -190,7 +191,14 @@ export function useTextToSpeech(deps: TextToSpeechDeps = {}) {
   ttsDepsRef.current = deps;
   if (!presenceGateRef.current) {
     presenceGateRef.current = createPresenceGate({
-      speak: (text) => speakDetachedRef.current(text),
+      // Voz fixa (2026-12-15): se há gravação da frase, toca o clip; senão, TTS.
+      speak: async (text) => {
+        try {
+          const clip = await getPresenceClip(text);
+          if (clip) return playPresenceClip(clip.blob);
+        } catch { /* IDB indisponível → cai no motor */ }
+        return speakDetachedRef.current(text);
+      },
       // Depois de cada chamada falada, abre o microfone p/ a resposta (15:54).
       onCalled: () => ttsDepsRef.current.onPresenceCall?.(),
       onPresent: () => {
@@ -261,6 +269,7 @@ export function useTextToSpeech(deps: TextToSpeechDeps = {}) {
   const stop = useCallback(() => {
     stopAudio();
     presenceGateRef.current?.cancel(); // desligar a voz derruba a espera de presença
+    stopPresenceClip();
     pendingAutoReadRef.current = null;
     streamPendingRef.current = "";
     streamInFenceRef.current = false;
@@ -451,6 +460,7 @@ export function useTextToSpeech(deps: TextToSpeechDeps = {}) {
   const resetStream = useCallback(() => {
     if (flushTimerRef.current !== null) { window.clearTimeout(flushTimerRef.current); flushTimerRef.current = null; }
     presenceGateRef.current?.cancel(); // nova mensagem cancela a espera de presença
+    stopPresenceClip();
     pendingAutoReadRef.current = null;
     stop();
   }, [stop]);
