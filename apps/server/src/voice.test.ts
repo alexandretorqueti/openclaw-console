@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { completionsUrl, createVoiceQueue, createVoiceWarmer, isPhononModel, pickSummaryModel, rewriteDockerHost, sanitizeSpeechText, splitForSpeech, summaryCandidates, TTS_CHUNK_GAP_MS } from "./voice.js";
+import { completionsUrl, createVoiceQueue, createVoiceWarmer, isLocalHostUrl, isPhononModel, modelSizeBillion, pickSummaryModel, rewriteDockerHost, sanitizeSpeechText, splitForSpeech, summaryCandidates, TTS_CHUNK_GAP_MS, usableApiKey } from "./voice.js";
 
 const MAX = 4000;
 
@@ -53,6 +53,65 @@ test("summaryCandidates: sem compactação → lógica antiga; loaded==fallback 
   assert.deepEqual(semCompaction.map((c) => c.source), ["fallback"]); // dedupe: uma entrada só
   const comCompaction = summaryCandidates({ lmstudioUrl: "http://127.0.0.1:12360", loadedPick: "qwen/qwen3.8-27b", fallbackModel: "qwen3.5-4b" });
   assert.deepEqual(comCompaction.map((c) => c.source), ["loaded", "fallback"]);
+});
+
+test("summaryCandidates: providers locais entram depois do residente do LM Studio e antes do fallback", () => {
+  const candidates = summaryCandidates({
+    lmstudioUrl: "http://127.0.0.1:12360",
+    loadedPick: "qwen/qwen3.8-27b",
+    fallbackModel: "qwen3.5-4b",
+    localProviders: [
+      { baseUrl: "http://127.0.0.1:8000/v1", model: "qwen4-35b-a3b" },
+      { baseUrl: "http://172.17.0.1:1237/v1", model: "qwen3.5-4b" },
+    ],
+  });
+  assert.deepEqual(candidates.map((c) => [c.source, c.model]), [
+    ["loaded", "qwen/qwen3.8-27b"],
+    ["loaded", "qwen4-35b-a3b"],
+    ["loaded", "qwen3.5-4b"],
+    ["fallback", "qwen3.5-4b"],
+  ]);
+  assert.deepEqual(candidates.map((c) => c.local), [true, true, true, true]);
+});
+
+test("summaryCandidates: provider local duplica residente → dedupe mantém a primeira origem; alias docker vira loopback", () => {
+  const candidates = summaryCandidates({
+    lmstudioUrl: "http://127.0.0.1:12360",
+    loadedPick: "qwen/qwen3.8-27b",
+    fallbackModel: "qwen3.5-4b",
+    localProviders: [
+      { baseUrl: "http://127.0.0.1:12360/v1", model: "qwen/qwen3.8-27b" }, // mesmo endpoint+modelo do residente
+      { baseUrl: "http://host.docker.internal:8000/v1", model: "qwen4-35b-a3b" }, // alias docker → loopback
+    ],
+  });
+  assert.deepEqual(candidates.map((c) => c.model), ["qwen/qwen3.8-27b", "qwen4-35b-a3b", "qwen3.5-4b"]);
+  assert.equal(candidates[1].baseUrl, "http://127.0.0.1:8000/v1");
+  assert.equal(candidates[1].source, "loaded");
+});
+
+test("usableApiKey: string real passa; vazia, non-string e redigida do snapshot viram undefined", () => {
+  assert.equal(usableApiKey("sk-local-123"), "sk-local-123");
+  assert.equal(usableApiKey("  spaced  "), "spaced");
+  assert.equal(usableApiKey("__OPENCLAW_REDACTED__"), undefined);
+  assert.equal(usableApiKey(""), undefined);
+  assert.equal(usableApiKey(undefined), undefined);
+  assert.equal(usableApiKey(42), undefined);
+});
+
+test("isLocalHostUrl: loopback, bridge Docker e ::1 são locais; LAN e remoto não", () => {
+  assert.equal(isLocalHostUrl("http://127.0.0.1:8000/v1"), true);
+  assert.equal(isLocalHostUrl("http://localhost:1237/v1"), true);
+  assert.equal(isLocalHostUrl("http://172.17.0.1:1237/v1"), true);
+  assert.equal(isLocalHostUrl("http://[::1]:8000/v1"), true);
+  assert.equal(isLocalHostUrl("http://192.168.1.5:8000/v1"), false);
+  assert.equal(isLocalHostUrl("https://token.plan.aliyun.com/v1"), false);
+  assert.equal(isLocalHostUrl("nonsense"), false);
+});
+
+test("modelSizeBillion extrai o tamanho do id para ordenar candidatos", () => {
+  assert.equal(modelSizeBillion("qwen4-35b-a3b"), 35);
+  assert.equal(modelSizeBillion("qwen3.8-flash-next-125b"), 125);
+  assert.equal(modelSizeBillion("qwen3.5-4b"), 4);
 });
 
 test("prefers the largest loaded model for summaries to avoid load/eviction", () => {

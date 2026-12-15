@@ -2,8 +2,12 @@
 // cascata de resumo 2026-11-28):
 // - Resumo (cascata): (1) modelo configurado no OpenClaw para compactação
 //   (agents.defaults.compaction.model, resolvido via baseUrl do provider na
-//   config do Gateway — pode ser remoto, ex.: LM Studio do Mac via túnel);
+//   config do Gateway — pode ser remoto, ex.: LM Studio do Mac via túnel; se o
+//   snapshot trouxer a chave redigida e o host for remoto, a preferência é
+//   ignorada — 2026-12-15);
 //   (2) maior modelo JÁ CARREGADO no server local — zero carga, zero evicção;
+//   (2b) providers locais da config do Gateway que respondem /v1/models agora
+//   (vllm na GPU, llama-cpu...) — ordem: maior modelo primeiro;
 //   (3) nada carregado → modelo pequeno configurado (fallback,
 //   OPENCLAW_SPEECH_SUMMARY_MODEL, default qwen3.5-4b);
 // - TTS (fala): backend configurável — padrão o container phonon-tts
@@ -44,6 +48,29 @@ function isLocalBaseUrl(baseUrl: string): boolean {
   try { return ["127.0.0.1", "localhost", "::1"].includes(new URL(baseUrl).hostname); } catch { return false; }
 }
 
+// Hosts que apontam para a própria máquina do console (rede host): loopback e o
+// gateway da bridge Docker (172.17.0.1) — os providers do Gateway usam as duas
+// formas para serviços locais (ex.: llama-cpu em http://172.17.0.1:1237/v1).
+export function isLocalHostUrl(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.replace(/^\[|\]$/g, "");
+    return host === "localhost" || host === "::1" || host === "172.17.0.1" || /^127\.\d+\.\d+\.\d+$/.test(host);
+  } catch { return false; }
+}
+
+// Chaves que o snapshot do Gateway entrega redigidas ("__OPENCLAW_REDACTED__")
+// não servem para chamada alguma — tratar como ausente.
+export function usableApiKey(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || /REDACTED/i.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+// Tamanho em bilhões de parâmetros extraído do id (exportado p/ ordenar
+// candidatos locais: maior modelo residente primeiro).
+export function modelSizeBillion(id: string): number { return sizeHintBillion(id); }
+
 /**
  * Lista ordenada de candidatos ao resumo por voz (pedido do Alexandre,
  * 2026-11-28): (1) modelo configurado no OpenClaw para COMPACTAÇÃO
@@ -58,6 +85,10 @@ export function summaryCandidates(options: {
   lmstudioApiKey?: string;
   loadedPick?: string;
   fallbackModel: string;
+  // Servers OpenAI-compatíveis da própria máquina, resolvidos da config do
+  // Gateway (vllm, llama-cpu...) — entram depois do residente do LM Studio e
+  // antes do carregamento de fallback, no lugar de um 12360 morto.
+  localProviders?: { baseUrl: string; apiKey?: string; model: string }[];
 }): SummaryEndpoint[] {
   const out: SummaryEndpoint[] = [];
   const seen = new Set<string>();
@@ -88,6 +119,16 @@ export function summaryCandidates(options: {
   // source distingue os dois casos (espera de GPU só vale p/ fallback).
   if (options.loadedPick) {
     push(local(options.loadedPick, options.loadedPick === options.fallbackModel ? "fallback" : "loaded"));
+  }
+  for (const provider of options.localProviders ?? []) {
+    const baseUrl = rewriteDockerHost(provider.baseUrl);
+    push({
+      baseUrl,
+      ...(provider.apiKey ? { apiKey: provider.apiKey } : {}),
+      model: provider.model,
+      source: "loaded",
+      local: isLocalHostUrl(baseUrl),
+    });
   }
   push(local(options.fallbackModel, "fallback"));
   return out;

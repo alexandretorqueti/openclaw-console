@@ -34,7 +34,7 @@ import {
 import { loadOrCreateDeviceIdentity } from "./device-identity.js";
 import { ensureProjectsLink } from "./workspace-project-link.js";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { completionsUrl, createVoiceQueue, splitForSpeech, TTS_CHUNK_GAP_MS, createVoiceWarmer, isPhononModel, pickSummaryModel, sanitizeSpeechText, summaryCandidates, type LocalModelInfo } from "./voice.js";
+import { completionsUrl, createVoiceQueue, splitForSpeech, TTS_CHUNK_GAP_MS, createVoiceWarmer, isLocalHostUrl, isPhononModel, modelSizeBillion, pickSummaryModel, rewriteDockerHost, sanitizeSpeechText, summaryCandidates, usableApiKey, type LocalModelInfo } from "./voice.js";
 import { buildPolishMessages, guardPolish, parsePolishOutput } from "./polish.js";
 import { createLocalModelManager } from "./local-model.js";
 import { captureScreenshot, captureWebcam } from "./screenshot.js";
@@ -457,9 +457,17 @@ async function resolveCompactionEndpoint(): Promise<{ baseUrl: string; apiKey?: 
             if (row.id === modelId && typeof row.baseUrl === "string" && row.baseUrl.trim()) { baseUrl = row.baseUrl.trim(); break; }
           }
         }
-        const apiKey = typeof provider.apiKey === "string" && provider.apiKey.trim() ? provider.apiKey.trim() : undefined;
+        const apiKey = usableApiKey(provider.apiKey);
         if (baseUrl && api === "openai-completions") {
-          value = { baseUrl: await hostAliasToLoopback(baseUrl), ...(apiKey ? { apiKey } : {}), model: modelId };
+          const resolvedBaseUrl = await hostAliasToLoopback(baseUrl);
+          if (!apiKey && !isLocalHostUrl(resolvedBaseUrl)) {
+            // O snapshot do Gateway redige a apiKey do provider ("__OPENCLAW_REDACTED__")
+            // — chamaria com chave de mentira e tomaria 401. Sem preferência utilizável,
+            // a cascata local assume (resolveLocalSummaryProviders).
+            app.log.warn({ provider: providerId, model: modelId }, "speech summary: compactação remota sem chave utilizável — ignorando a preferência");
+          } else {
+            value = { baseUrl: resolvedBaseUrl, ...(apiKey ? { apiKey } : {}), model: modelId };
+          }
         } else {
           app.log.warn({ provider: providerId, api, hasBaseUrl: Boolean(baseUrl) }, "speech summary: provider de compactação não é OpenAI-compatível com baseUrl; ignorando");
         }
@@ -470,6 +478,69 @@ async function resolveCompactionEndpoint(): Promise<{ baseUrl: string; apiKey?: 
   }
   compactionCache = { at: now, value };
   return value;
+}
+
+// Candidatos locais a partir dos providers da config do Gateway (2026-12-15):
+// quando o modelo de compactação é remoto/inalcançável para o BFF (chave
+// redigida) e o LM Studio está fora, a cascata de resumo ainda acha os
+// servidores da própria máquina (vllm na GPU, llama-cpu...). Só entra quem
+// RESPONDE /v1/models agora — nada de tentar carregar o que não está servindo.
+let localProvidersCache: { at: number; value: { baseUrl: string; apiKey?: string; model: string; slow?: boolean }[] } = { at: 0, value: [] };
+async function resolveLocalSummaryProviders(): Promise<{ baseUrl: string; apiKey?: string; model: string }[]> {
+  const now = Date.now();
+  if (localProvidersCache.at !== 0 && now - localProvidersCache.at < 60_000) return localProvidersCache.value;
+  const out: { baseUrl: string; apiKey?: string; model: string; slow?: boolean }[] = [];
+  try {
+    const snapshot = record(await rpc("config.get", {}));
+    const config = record(snapshot.config ?? snapshot.parsed);
+    const providers = record(record(config.models).providers);
+    const probes = new Map<string, Promise<string[]>>();
+    for (const [providerId, entry] of Object.entries(providers)) {
+      const provider = record(entry);
+      const api = typeof provider.api === "string" ? provider.api : "openai-completions";
+      if (api !== "openai-completions") continue;
+      const rawBaseUrl = typeof provider.baseUrl === "string" ? provider.baseUrl.trim() : "";
+      if (!rawBaseUrl) continue;
+      const baseUrl = await hostAliasToLoopback(rewriteDockerHost(rawBaseUrl));
+      if (!isLocalHostUrl(baseUrl)) continue; // remoto depende de chave que o snapshot redige; fica fora
+      const apiKey = usableApiKey(provider.apiKey);
+      const configModelIds = Array.isArray(provider.models)
+        ? provider.models.map((row) => record(row).id).filter((id): id is string => typeof id === "string" && Boolean(id.trim()))
+        : [];
+      let served = probes.get(baseUrl);
+      if (!served) {
+        served = (async () => {
+          try {
+            const root = baseUrl.replace(/\/+$/, "").replace(/\/v\d+$/, "");
+            const response = await fetch(`${root}/v1/models`, { signal: AbortSignal.timeout(1_500) });
+            if (!response.ok) return [];
+            const payload = record(await response.json());
+            // OpenAI padrão: {data:[{id}]}. Alguns servers (llama.cpp antigo /
+            // llama-swap) respondem {models:[{name|model}]} — aceita os dois.
+            const rows = Array.isArray(payload.data) ? payload.data : Array.isArray(payload.models) ? payload.models : [];
+            return rows
+              .map((row) => { const r = record(row); return typeof r.id === "string" ? r.id : typeof r.name === "string" ? r.name : typeof r.model === "string" ? r.model : ""; })
+              .filter((id) => Boolean(id));
+          } catch { return []; }
+        })();
+        probes.set(baseUrl, served);
+      }
+      const servedIds = (await served).filter((id) => !/embed|rerank|whisper|tts|phonon|minilm/i.test(id));
+      const usable = configModelIds.length
+        ? configModelIds.filter((id) => servedIds.some((servedId) => servedId.toLowerCase() === id.trim().toLowerCase()))
+        : servedIds;
+      for (const model of usable) out.push({ baseUrl, ...(apiKey ? { apiKey } : {}), model, slow: /cpu|llama-cpu/i.test(`${providerId} ${model}`) });
+    }
+  } catch (error) {
+    app.log.warn({ err: error }, "speech summary: falha ao listar providers locais; seguindo sem eles");
+  }
+  // GPU primeiro (resumo em segundos), maior modelo primeiro; servidores CPU
+  // só em último caso — 125B em CPU levaria minutos para um resumo.
+  out.sort((a, b) => Number(a.slow) - Number(b.slow)
+    || modelSizeBillion(b.model) - modelSizeBillion(a.model)
+    || a.model.localeCompare(b.model));
+  localProvidersCache = { at: now, value: out };
+  return out;
 }
 app.post("/api/speech-summary", async (request, reply) => {
   const body = parse(SpeechSummaryRequestSchema, request.body);
@@ -487,6 +558,7 @@ app.post("/api/speech-summary", async (request, reply) => {
     ...(lmstudioApiKey ? { lmstudioApiKey } : {}),
     loadedPick: pickSummaryModel(loaded, speechSummaryModel),
     fallbackModel: speechSummaryModel,
+    localProviders: await resolveLocalSummaryProviders(),
   });
   const summaryRulesByModo: Record<"resumo" | "detalhado" | "curto" | "trecho", string[]> = {
     resumo: [
