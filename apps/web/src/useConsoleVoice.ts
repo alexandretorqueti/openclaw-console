@@ -14,6 +14,7 @@ import {
   createWakeGate,
   createWhisperDictation,
   dictationSupported,
+  matchWakePhrase,
   playMicWarmupTone,
   playVoiceBeep,
   stripWakeKeyword,
@@ -76,8 +77,8 @@ export interface ConsoleVoiceHandle {
   closeGate: () => void;
   /** digitação manual cancela perguntas pendentes ("Está OK?" / novo chat) */
   cancelConfirm: () => void;
-  /** injeta o cheque do gate de presença (espera de leitura automática) e o liberador por voz */
-  setPresenceWaiting: (waiting: () => boolean, answer: (text: string) => boolean) => void;
+  /** injeta o estado do gate de presença: `waiting` (esperando), `answer` (regex cadastrada) e `release` (prova de presença por wake/comando) */
+  setPresenceWaiting: (waiting: () => boolean, answer: (text: string) => boolean, release: () => void) => void;
 }
 
 /** true se a fala inteira é o pedido de ajuda "o que eu posso dizer?". */
@@ -102,7 +103,7 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
   // transcrita vira RESPOSTA DE PRESENÇA ANTES do fluxo de ditado — o gate libera
   // a leitura pendente (answer) e o beep confirma; o resto segue como ditado.
   // Setado pelo App via tts.presenceOpen()/tts.presenceAnswer().
-  const presenceRef = useRef<{ waiting: () => boolean; answer: (text: string) => boolean } | null>(null);
+  const presenceRef = useRef<{ waiting: () => boolean; answer: (text: string) => boolean; release: () => void } | null>(null);
 
   const composerRef = useRef<VoiceComposerTarget | null>(null);
   const dictationRef = useRef<WhisperDictation | null>(null);
@@ -402,6 +403,13 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
         playVoiceBeep("sent");
         return;
       }
+      // 2026-12-14: ACORDAR/dar comando ao console durante a espera ("fala comigo
+      // Jarbas", "manda", "apaga tudo") também é prova de presença — libera a
+      // leitura pendente e a fala SEGUE no fluxo normal (sem return, senão o
+      // comando se perderia). A tolerância a garbo vem dos matchers antigos.
+      if (matchWakePhrase(presence) || parseVoiceCommand(presence)) {
+        presenceRef.current.release();
+      }
     }
     // "O que eu posso dizer?" vale até dentro das janelas de confirmação — é
     // pergunta de ajuda, não resposta ao pedido.
@@ -443,9 +451,10 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
 
   // O App injeta o estado do gate de presença: `waiting` é true enquanto o gate
   // está chamando o Alexandre; `answer` entrega a fala ao gate (libera a leitura
-  // pendente quando casa com alguma regex cadastrada na tela de Voz).
-  const setPresenceWaiting = useCallback((waiting: () => boolean, answer: (text: string) => boolean) => {
-    presenceRef.current = { waiting, answer };
+  // pendente quando casa com alguma regex cadastrada na tela de Voz); `release`
+  // libera direto (wake/comando falado durante a espera = prova de presença).
+  const setPresenceWaiting = useCallback((waiting: () => boolean, answer: (text: string) => boolean, release: () => void) => {
+    presenceRef.current = { waiting, answer, release };
   }, []);
 
   const startListening = async () => {

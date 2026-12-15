@@ -1485,7 +1485,7 @@ function ConsoleApp() {
   // Presença física (2026-12-14): enquanto o gate de leitura automática espera
   // o Alexandre aparecer na câmera, a fala transcrita é checada como resposta
   // de presença ("estou aqui"/"to aqui"/"oi") antes do fluxo de ditado normal.
-  useEffect(() => { voice.setPresenceWaiting(() => tts.presenceOpen(), (text) => tts.presenceAnswer(text)); }, [voice, tts]);
+  useEffect(() => { voice.setPresenceWaiting(() => tts.presenceOpen(), (text) => tts.presenceAnswer(text), () => tts.presenceInteract()); }, [voice, tts]);
   // Interação no site durante a espera (2026-12-14): mexer o mouse, clicar,
   // digitar ou tocar em qualquer lugar do console enquanto o gate espera é sinal
   // de que o Alexandre voltou — cancela a espera e dispara a leitura pendente
