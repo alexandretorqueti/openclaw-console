@@ -5,6 +5,7 @@ import {
   DEFAULT_PRESENCE_PATTERNS,
   isPresenceUtterance,
   isValidPresencePattern,
+  matchWakeCustom,
   matchesPresenceUtterance,
   normalizePresenceUtterance,
   pickCallPhrase,
@@ -46,6 +47,12 @@ if (phrases.size < 2) { console.error("SORTEIO travou"); fail++; }
 if (phrases.has("Alexandre, você está aí?")) { console.error("SORTEIO repetiu a última"); fail++; }
 // lista de chamadas vazia → cai na padrão, nunca fala ""
 if (!pickCallPhrase("", [])) { console.error("pickCallPhrase vazio devolveu string vazia"); fail++; }
+// wake cadastrável: prefixo casa, resto vira ditado
+if (matchWakeCustom("abre o jarbas", ["abre o jarbas|acorda jarbas"]) !== "") { console.error("wake custom (só gatilho) falhou"); fail++; }
+if (matchWakeCustom("Abre o Jarbas, escreve isso", ["abre o jarbas|acorda jarbas"]) !== "escreve isso") { console.error("wake custom (rest) falhou"); fail++; }
+if (matchWakeCustom("não abre o jarbas", ["abre o jarbas"]) !== null) { console.error("wake custom casou fora do prefixo"); fail++; }
+if (matchWakeCustom("abrir o jarbas", ["abre o jarbas"]) !== null) { console.error("wake custom casou dentro da palavra"); fail++; }
+if (matchWakeCustom("qualquer coisa", []) !== null) { console.error("wake custom com lista vazia"); fail++; }
 
 console.log(fail === 0 ? `OK: presença ${yes.length} + ${no.length} casos + regex cadastrável` : `FALHOU: ${fail}`);
 process.exit(fail === 0 ? 0 : 1);

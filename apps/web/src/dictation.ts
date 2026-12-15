@@ -6,6 +6,7 @@
 // ciclo não deixa perder fala longa, e transformações de pontuação/comandos
 // continuam as mesmas.
 import { getTtsConfig } from "./ttsConfig";
+import { matchWakeCustom } from "./presenceConfig";
 
 export type DictationOutcome = "command" | "appended" | "empty";
 
@@ -574,6 +575,10 @@ export function matchWakePhrase(text: string): string | null {
 }
 
 export function stripWakeKeyword(text: string): string | null {
+  // Gatilhos cadastrados pelo usuário (tela de Voz → "Gatilhos de wake"): casa no
+  // prefixo da fala normalizada; o resto segue como ditado ("" = só o gatilho).
+  const custom = matchWakeCustom(text);
+  if (custom !== null) return custom;
   // Frase longa primeiro: "fala comigo, Jarbas" (e variantes) abre a janela.
   const phrase = matchWakePhrase(text);
   if (phrase !== null) return phrase;

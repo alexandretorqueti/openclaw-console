@@ -34,11 +34,18 @@ export const DEFAULT_PRESENCE_PATTERNS = [
   "sou eu",
 ];
 
+/** Gatilhos de wake extras padrão: vazio — os nativos ("fala comigo, Jarbas"/"ei
+ * console" + tolerância a garbo) vivem no código (matchWakePhrase); aqui o usuário
+ * cadastra NOVOS gatilhos, ex.: "abre o jarbas|acorda jarbas". */
+export const DEFAULT_WAKE_PATTERNS: string[] = [];
+
 export interface PresenceConfig {
   /** Fontes de regex (sem âncoras — o console ancora ^...$ na fala normalizada). */
   patterns: string[];
   /** Frases que o console fala enquanto espera a presença. */
   calls: string[];
+  /** Gatilhos de wake cadastráveis — prefixo da fala; o resto vira ditado. */
+  wake: string[];
 }
 
 const STORAGE_KEY = "openclaw-console.presence-v1";
@@ -48,6 +55,7 @@ const MAX_PATTERN_LEN = 200;
 export const defaultPresenceConfig = (): PresenceConfig => ({
   patterns: [...DEFAULT_PRESENCE_PATTERNS],
   calls: [...DEFAULT_CALL_PHRASES],
+  wake: [...DEFAULT_WAKE_PATTERNS],
 });
 
 /** Normaliza a fala para casar com os padrões (minúsculas, sem acentos/pontuação). */
@@ -73,8 +81,7 @@ export function isValidPresencePattern(src: string): boolean {
   }
 }
 
-/** true se a fala inteira (normalizada) casa com algum dos padrões. */
-export function matchesPresenceUtterance(text: string, patterns: string[]): boolean {
+/** true se a fala inteira (normalizada) casa com algum dos padrões. */export function matchesPresenceUtterance(text: string, patterns: string[]): boolean {
   const t = normalizePresenceUtterance(text);
   if (!t) return false;
   for (const src of patterns) {
@@ -89,6 +96,26 @@ export function matchesPresenceUtterance(text: string, patterns: string[]): bool
     if (re.test(t)) return true;
   }
   return false;
+}
+
+/** Wake cadastrável: o padrão casa no PREFIXO da fala normalizada (na fronteira
+ * de palavra) e devolve o RESTO como ditado ("" = só o gatilho). null = não é wake. */
+export function matchWakeCustom(text: string, wake: string[] = current.wake): string | null {
+  const t = normalizePresenceUtterance(text);
+  if (!t) return null;
+  for (const src of wake) {
+    const s = src.trim();
+    if (!s) continue;
+    let re: RegExp | null = null;
+    try {
+      re = new RegExp(`^(?:${s})(?=\\s|$)\\s*(.*)$`, "i");
+    } catch {
+      continue; // padrão inválido: ignora com segurança
+    }
+    const m = re.exec(t);
+    if (m) return (m[1] ?? "").trim();
+  }
+  return null;
 }
 
 /** Versão "ao vivo": usa os padrões salvos na tela de voz. */
@@ -112,7 +139,7 @@ function sanitizeConfig(raw: unknown): PresenceConfig {
     Array.isArray(list)
       ? list.filter((x): x is string => typeof x === "string" && x.trim().length > 0 && x.length <= MAX_PATTERN_LEN).map((x) => x.trim()).slice(0, MAX_ENTRIES)
       : [...fallback];
-  return { patterns: strings(r.patterns, base.patterns), calls: strings(r.calls, base.calls) };
+  return { patterns: strings(r.patterns, base.patterns), calls: strings(r.calls, base.calls), wake: strings(r.wake, base.wake) };
 }
 
 function read(): PresenceConfig {

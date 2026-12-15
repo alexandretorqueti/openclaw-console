@@ -14,7 +14,6 @@ import {
   createWakeGate,
   createWhisperDictation,
   dictationSupported,
-  matchWakePhrase,
   playMicWarmupTone,
   playVoiceBeep,
   stripWakeKeyword,
@@ -404,10 +403,11 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
         return;
       }
       // 2026-12-14: ACORDAR/dar comando ao console durante a espera ("fala comigo
-      // Jarbas", "manda", "apaga tudo") também é prova de presença — libera a
-      // leitura pendente e a fala SEGUE no fluxo normal (sem return, senão o
-      // comando se perderia). A tolerância a garbo vem dos matchers antigos.
-      if (matchWakePhrase(presence) || parseVoiceCommand(presence)) {
+      // Jarbas", gatilho cadastrado, "manda", "apaga tudo") também é prova de
+      // presença — libera a leitura pendente e a fala SEGUE no fluxo normal (sem
+      // return, senão o comando se perderia). stripWakeKeyword cobre nativos +
+      // cadastrados com a tolerância a garbo de cada um.
+      if (stripWakeKeyword(presence) !== null || parseVoiceCommand(presence)) {
         presenceRef.current.release();
       }
     }

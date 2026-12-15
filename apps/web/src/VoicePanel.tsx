@@ -8,7 +8,7 @@ import { Alert, Box, Button, Chip, CircularProgress, Divider, FormControlLabel, 
 import { AddRounded, DeleteOutlineRounded, PlayArrowRounded, RestartAltRounded, SaveRounded, StopRounded } from "@mui/icons-material";
 import { api } from "./api";
 import { defaultTtsConfig, engineDefaultVoice, getTtsConfig, saveTtsConfig, type TtsConfig, type TtsEngine } from "./ttsConfig";
-import { defaultPresenceConfig, getPresenceConfig, isValidPresencePattern, matchesPresenceUtterance, savePresenceConfig, type PresenceConfig } from "./presenceConfig";
+import { defaultPresenceConfig, getPresenceConfig, isValidPresencePattern, matchWakeCustom, matchesPresenceUtterance, savePresenceConfig, type PresenceConfig } from "./presenceConfig";
 import { playVoiceBeep } from "./dictation";
 import { startWaitingMusic, stopWaitingMusic } from "./waitingMusic";
 
@@ -201,9 +201,24 @@ export function VoicePanel() {
           <TextField size="small" label="testar uma fala" value={presenceTest} onChange={(event) => setPresenceTest(event.target.value)} sx={{ maxWidth: 320 }} placeholder="ex.: tô aqui" />
           {presenceTest.trim() !== "" && (presenceInvalid
             ? <Chip size="small" color="error" label="corrija as regex em vermelho" />
-            : <Chip size="small" color={matchesPresenceUtterance(presenceTest, presence.patterns) ? "success" : "default"}
-                label={matchesPresenceUtterance(presenceTest, presence.patterns) ? "casa — libera a leitura" : "não casa — vira ditado"} />)}
+            : <>
+                <Chip size="small" color={matchesPresenceUtterance(presenceTest, presence.patterns) ? "success" : "default"}
+                  label={matchesPresenceUtterance(presenceTest, presence.patterns) ? "casa — libera a leitura" : "não casa — vira ditado"} />
+                {matchWakeCustom(presenceTest, presence.wake) !== null && <Chip size="small" color="primary" label="acorda o microfone (wake cadastrado)" />}
+              </>)}
         </Stack>
+        <Typography sx={{ fontWeight: 600, mt: 2, mb: .5 }}>Gatilhos de wake — outras formas de acordar o microfone</Typography>
+        <Typography variant="caption" sx={{ color: "text.secondary", display: "block", mb: 1 }}>
+          Os nativos (&quot;fala comigo, Jarbas&quot; e &quot;ei console&quot;, com tolerância a garbo) sempre valem — aqui você cadastra <b>novos</b> gatilhos.
+          Cada regex casa no <b>começo</b> da fala normalizada e o que vier depois vira ditado: &quot;abre o jarbas escreve isso&quot; acorda e dita &quot;escreve isso&quot;.
+        </Typography>
+        <StringListEditor
+          items={presence.wake}
+          mono
+          validate={isValidPresencePattern}
+          placeholder="ex.: abre o jarbas|acorda jarbas|oi console"
+          onChange={(wake) => { setPresence((c) => ({ ...c, wake })); setPresenceSaved(false); }}
+        />
         <Typography sx={{ fontWeight: 600, mt: 2, mb: .5 }}>Frases de chamada</Typography>
         <StringListEditor
           items={presence.calls}
