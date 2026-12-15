@@ -34,13 +34,37 @@ function timestamp(value: unknown): number | undefined {
 function contentText(value: unknown): string {
   if (typeof value === "string") return value;
   if (!Array.isArray(value)) return "";
-  return value.map((part) => {
-    if (typeof part === "string") return part;
+  // O Gateway grava a resposta de uma mesma mensagem em múltiplos blocos de
+  // texto (split de streaming em pontos arbitrários, por vezes intercalando
+  // `thinking` entre eles). São fragmentos contíguos do MESMO texto: a quebra
+  // de linha entre eles nunca existiu na mensagem original. Unir com "" preserva
+  // as keywords de contrato do Motor ("VEREDITO:", "::DONE::") de serem rasgadas
+  // no meio da palavra. Apenas saídas de ferramenta ("toolresult") são
+  // artefatos independentes e continuam separadas por "\n".
+  type Segment = { fragment: boolean; s: string };
+  const segments: Segment[] = [];
+  for (const part of value) {
+    if (typeof part === "string") {
+      if (part) segments.push({ fragment: true, s: part });
+      continue;
+    }
     const item = record(part);
     const type = text(item.type)?.toLowerCase().replace(/[_-]/g, "");
-    if (type === "thinking" || type === "reasoning" || isToolCallType(type)) return "";
-    return text(item.text) ?? text(item.content) ?? (type === "toolresult" ? text(item.output) : undefined) ?? "";
-  }).filter(Boolean).join("\n");
+    if (type === "thinking" || type === "reasoning" || isToolCallType(type)) continue;
+    const raw = typeof item.text === "string" ? item.text
+      : typeof item.content === "string" ? item.content
+      : type === "toolresult" && typeof item.output === "string" ? item.output
+      : undefined;
+    if (raw && raw.trim()) segments.push({ fragment: type !== "toolresult", s: raw });
+  }
+  let out = "";
+  let prevFragment: boolean | undefined;
+  for (const seg of segments) {
+    if (!out) out = seg.s;
+    else out += prevFragment && seg.fragment ? seg.s : `\n${seg.s}`;
+    prevFragment = seg.fragment;
+  }
+  return out;
 }
 function thinkingText(value: unknown): string | undefined {
   if (!Array.isArray(value)) return undefined;

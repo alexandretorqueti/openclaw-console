@@ -497,3 +497,35 @@ test("rejects bare words without image extension as inbound ids but keeps bare i
     else process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = previous;
   }
 });
+
+
+test("concatena blocos de texto fragmentados da mesma mensagem sem inserir quebras (streaming split)", () => {
+  // Regressão do bug do veredito pós-deploy (2026-12-15): o Gateway grava a
+  // resposta final em blocos contíguos intercalados por thinking; o join com
+  // "\n" rasgava keywords de contrato ("VER" + "EDITO: CONSISTENTE").
+  const history = normalizeHistory({ messages: [
+    { id: "m-1", role: "assistant", timestamp: 1, content: [
+      { type: "thinking", thinking: "raciocínio parcial" },
+      { type: "text", text: "VER" },
+      { type: "thinking", thinking: "raciocínio final" },
+      { type: "text", text: "EDITO: CONSISTENTE\n\nCorpo da resposta." },
+    ] },
+  ] }, "agent:main:test");
+  assert.equal(history.messages[0]?.content, "VEREDITO: CONSISTENTE\n\nCorpo da resposta.");
+});
+
+test("preserva fragmentos vazios/whitespace sem colapsar palavras e mantém toolresults separados", () => {
+  const history = normalizeHistory({ messages: [
+    { id: "m-1", role: "assistant", timestamp: 1, content: [
+      { type: "text", text: "Primeira linha\n" },
+      { type: "text", text: "   " },
+      { type: "text", text: "segunda linha" },
+    ] },
+    { id: "m-2", role: "toolResult", timestamp: 2, toolName: "exec", isError: false, content: [
+      { type: "toolresult", output: "saída-a" },
+      { type: "toolresult", output: "saída-b" },
+    ] },
+  ] }, "agent:main:test");
+  assert.equal(history.messages[0]?.content, "Primeira linha\nsegunda linha");
+  assert.equal(history.messages[1]?.content, "saída-a\nsaída-b");
+});
