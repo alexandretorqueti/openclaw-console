@@ -33,8 +33,8 @@ export interface VoiceComposerTarget {
   getDraft(): string;
   /** substitui o conteúdo da caixa */
   setDraft(text: string): void;
-  /** envia (o alvo valida busy/anexos por conta própria); ler:false = "manda sem ler" */
-  submit(opts?: { viaVoiceConfirm?: boolean; ler?: boolean }): void;
+  /** envia (o alvo valida busy/anexos por conta própria) */
+  submit(opts?: { viaVoiceConfirm?: boolean }): void;
   /** ocupado (respondendo/enviando): o hook não dispara submit por voz */
   isBusy?: () => boolean;
   /** chat de grupo não tem re-leitura com "Está OK?" — "enviar" manda direto */
@@ -52,8 +52,6 @@ export interface ConsoleVoiceDeps {
   speakDetached: (text: string) => void;
   /** tts.runSpeechCommand — "repita" e pedidos livres à IA da leitura */
   runSpeechCommand: (cmd: { pedido?: string; fallbackText?: string }) => void;
-  /** "manda sem ler" (2026-12-16): marca a resposta do próximo run para não ser falada. */
-  muteResponseRead: (muted: boolean) => void;
   /** Última mensagem assistant visível do chat ativo (fallback do "repita" pós-reload) */
   getLastAssistantText: () => string;
   navigateChat: (dir: "next" | "previous") => void;
@@ -136,9 +134,6 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
   // Janela direta (8s) pedida quando a fala termina, mas o mic ainda está
   // aquecendo: abre assim que o motor liga (senão 1s de calibração come a janela).
   const openDirectAfterReadyRef = useRef(false);
-  // Run disparado por "manda sem ler": sem leitura, quem reabre o mic é o FIM DO
-  // RUN (janela de 8s como com voz desligada), não o edge de fala.
-  const silentRunRef = useRef(false);
 
   // Janela pós-bip do "repita": a próxima fala vira pedido livre à IA da leitura.
   const speechFollowUntilRef = useRef(0);
@@ -266,7 +261,7 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
     const direct = wakeGateRef.current?.mode() === "direct";
     const group = target ? !target.supportsVoiceConfirm : false;
     const cmds = [group ? '"enviar" manda o que está na caixa' : '"enviar" manda depois que eu ler e pedir o ok'];
-    if (!group && d.ttsEnabled) cmds.push('"manda sem ler" manda na hora e responde só por escrito');
+    if (!group && d.ttsEnabled) cmds.push('"manda sem ler" pula a leitura de conferência e manda na hora');
     if (target) cmds.push('"novo chat" cria uma conversa', '"repita" rever a última leitura', '"limpa tudo" apaga a caixa');
     cmds.push('ou "abre" mais o nome do agente para trocar');
     return direct
@@ -296,18 +291,16 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
           clearSpeechFollow();
           askSendConfirm(currentText);
         } else if (currentText) {
-          // O flag do run silencioso é SEMPRE reatribuído aqui: um "manda" normal
-          // depois de uma tentativa bloqueada não pode herdá-lo (e vice-versa).
-          silentRunRef.current = voiceCommand.ler === false;
           if (voiceCommand.ler === false) {
-            // "manda sem ler" (2026-12-16): manda direto (sem re-leitura do rascunho
-            // e sem ack) e a resposta do agente aparece SÓ ESCRITA; o mic reabre a
-            // janela de 8s no fim do run (silentRunRef), como com voz desligada.
+            // "manda sem ler" (Alexandre, 2026-12-16, spec corrigida): pula a
+            // leitura de CONFERÊNCIA do rascunho (o eco + "Está OK?") e manda na
+            // hora. A RESPOSTA do agente segue o fluxo normal de leitura; a janela
+            // de 8s nasce dela como sempre (edge de fala / fim do run com voz off).
             playVoiceBeep("sent");
             clearSpeechFollow();
             clearSendConfirm();
-            d.muteResponseRead(true);
-            target.submit({ viaVoiceConfirm: true, ler: false });
+            d.speakDetached("enviando a mensagem");
+            target.submit({ viaVoiceConfirm: true });
           } else {
             target.submit();
           }
@@ -378,24 +371,14 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
     const target = composerRef.current;
     const text = (target?.getDraft() || "").trim();
     if (!target || !text) { clearSendConfirm(); return; }
-    // "manda sem ler" respondendo ao "Está OK?" é um SIM que já dispensa a
-    // leitura da resposta (parseConfirmReply puro cairia em "edit" e o 4B
-    // borraria o rascunho com a instrução).
-    const asSend = parseVoiceCommand(applyDictationTextTransforms(utterance).trim());
-    if (asSend?.type === "send" && asSend.ler === false) {
-      if (target.isBusy?.()) { depsRef.current.speakDetached("Aguarde a resposta terminar; a mensagem fica na caixa."); return; }
-      clearSendConfirm();
-      playVoiceBeep("sent");
-      silentRunRef.current = true;
-      depsRef.current.muteResponseRead(true);
-      target.submit({ viaVoiceConfirm: true, ler: false });
-      return;
-    }
-    const kind = parseConfirmReply(applyDictationTextTransforms(utterance).trim());
+    // "manda"/"manda sem ler" respondendo ao "Está OK?" são um SIM (aqui a
+    // conferência já aconteceu; o "sem ler" não tem mais o que pular). Sem isto a
+    // frase de 3 palavras cairia em "edit" e o 4B borraria o rascunho.
+    const normalized = applyDictationTextTransforms(utterance).trim();
+    const kind = parseVoiceCommand(normalized)?.type === "send" ? "ok" : parseConfirmReply(normalized);
     if (kind === "ok") {
       if (target.isBusy?.()) { depsRef.current.speakDetached("Aguarde a resposta terminar; a mensagem fica na caixa."); return; }
       clearSendConfirm();
-      silentRunRef.current = false; // confirmação simples = leitura normal depois
       playVoiceBeep("sent");
       depsRef.current.speakDetached("enviando a mensagem");
       target.submit({ viaVoiceConfirm: true });
@@ -630,18 +613,13 @@ export function useConsoleVoice(deps: ConsoleVoiceDeps): ConsoleVoiceHandle {
     wasProcessingRef.current = processing;
     if (!finished) return;
     playVoiceBeep("arrived");
-    // "manda sem ler": ninguém vai falar esta resposta — a janela de 8s nasce do
-    // fim do run, igual ao caso de voz desligada (spec 2026-12-15: fim da escrita).
-    const silent = silentRunRef.current;
-    silentRunRef.current = false;
     if (depsRef.current.micEnabled) {
-      // Voz DESLIGADA (ou run silenciado): o modelo terminou de escrever → abre a
-      // janela direta de 8s agora (spec 2026-12-15 15:11: "ouvir assim que o modelo
-      // terminasse de escrever"). Com voz ligada é a leitura que abre no seu edge.
-      const opensWindow = !depsRef.current.ttsEnabled || silent;
-      if (opensWindow) openDirectAfterReadyRef.current = true;
+      // Voz DESLIGADA: o modelo terminou de escrever → abre a janela direta de 8s
+      // agora (spec 2026-12-15 15:11: "ouvir assim que o modelo terminasse de
+      // escrever"). Com voz ligada é a leitura que abre a janela no seu edge.
+      if (!depsRef.current.ttsEnabled) openDirectAfterReadyRef.current = true;
       if (dictationRef.current?.isActive()) {
-        if (opensWindow) maybeOpenDirect();
+        if (!depsRef.current.ttsEnabled) maybeOpenDirect();
       } else {
         void startListening();
       }

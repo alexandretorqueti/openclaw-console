@@ -162,11 +162,6 @@ export function useTextToSpeech(deps: TextToSpeechDeps = {}) {
   // Streaming: texto completo da resposta em curso (acumulado em appendStream,
   // falado como resumo por IA no flushStream). Cercas de código ficam de fora.
   const streamPendingRef = useRef("");
-  // "manda sem ler" (Alexandre, 2026-12-16): o run atual tem a resposta
-  // silenciada — appendStream não acumula fala e flushStream não fala (só
-  // escrita na tela). Vive do envio até o próximo resetStream/send.
-  const mutedRef = useRef(false);
-  const [responseMuted, setResponseMutedState] = useState(false);
   const detachedAudioRef = useRef<HTMLAudioElement | null>(null); // fala de cortesia fora do stream
   const streamInFenceRef = useRef(false);
   // Fillers: um único áudio dinâmico (voz configurada) armado no envio; o tick
@@ -388,7 +383,6 @@ export function useTextToSpeech(deps: TextToSpeechDeps = {}) {
   // A chegada do primeiro delta desarma o filler (a espera acabou).
   const appendStream = useCallback((text: string) => {
     if (!enabledRef.current) return;
-    if (mutedRef.current) return; // "manda sem ler": a tela recebe o texto; a voz não
     if (fillerArmedRef.current) disarmFiller();
     let out = "";
     for (const line of text.split("\n")) {
@@ -416,7 +410,6 @@ export function useTextToSpeech(deps: TextToSpeechDeps = {}) {
   // acumulado, e o stop() garante que nunca coexistam duas vozes.
   const flushStream = useCallback(() => {
     if (!enabledRef.current) return;
-    if (mutedRef.current) return; // resposta silenciada: nem agenda o resumo
     disarmFiller();
     if (flushTimerRef.current !== null) window.clearTimeout(flushTimerRef.current);
     flushTimerRef.current = window.setTimeout(() => {
@@ -465,8 +458,6 @@ export function useTextToSpeech(deps: TextToSpeechDeps = {}) {
   // anterior (nada de resumo atrasado por cima da nova conversa) e o flush
   // agendado; o próximo stream começa do zero.
   const resetStream = useCallback(() => {
-    mutedRef.current = false;
-    setResponseMutedState(false);
     if (flushTimerRef.current !== null) { window.clearTimeout(flushTimerRef.current); flushTimerRef.current = null; }
     presenceGateRef.current?.cancel(); // nova mensagem cancela a espera de presença
     stopPresenceClip();
@@ -613,24 +604,12 @@ export function useTextToSpeech(deps: TextToSpeechDeps = {}) {
     });
   }, [stop]);
 
-  // Arma/desarma o "sem ler" do run. Chamado pelo send() a cada envio (keyboard
-  // sempre re-arma para false; "manda sem ler" passa true) — depois do resetStream
-  // do próprio send, senão o reset derrubaria o flag logo em seguida.
-  const setResponseMuted = useCallback((muted: boolean) => {
-    mutedRef.current = muted;
-    setResponseMutedState(muted);
-    if (muted) {
-      streamPendingRef.current = "";
-      if (flushTimerRef.current !== null) { window.clearTimeout(flushTimerRef.current); flushTimerRef.current = null; }
-    }
-  }, []);
-
   useEffect(() => () => stop(), [stop]);
 
   return {
-    enabled, speaking, supported, activity, responseMuted,
+    enabled, speaking, supported, activity,
     speak, appendStream, flushStream, resetStream, armFiller, runSpeechCommand,
-    speakMessage, stop, toggle, speakDetached, setResponseMuted,
+    speakMessage, stop, toggle, speakDetached,
     getStreamText: () => streamPendingRef.current,
     /** true enquanto o gate de presença espera o Alexandre aparecer (leitura automática segura). */
     presenceOpen: () => Boolean(presenceGateRef.current?.isOpen()),

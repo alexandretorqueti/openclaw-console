@@ -39,8 +39,9 @@ test("ditado normal NÃO é sequestrado", () => {
   assert.equal(parseVoiceCommand("apaga tudo")?.type, "clearDraft");
   assert.equal(parseVoiceCommand("abrir jarbas")?.type, "openAgent");
 });
-// "manda sem ler" (Alexandre, 2026-12-16): envia sem re-leitura do rascunho e a
-// resposta do agente NÃO é lida (só escrita). "manda" puro mantém ler indefinido.
+// "manda sem ler" (Alexandre, 2026-12-16, spec corrigida): envia sem a leitura de
+// conferência do rascunho; a resposta do agente continua lida com TTS ligado.
+// "manda" puro mantém ler indefinido (fluxo de sempre).
 test("manda sem ler = send com ler:false; manda puro = send normal", () => {
   assert.deepEqual(parseVoiceCommand("manda sem ler"), { type: "send", ler: false });
   assert.deepEqual(parseVoiceCommand("Manda sem ler."), { type: "send", ler: false });

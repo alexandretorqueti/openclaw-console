@@ -16,11 +16,11 @@ export function normalizeText(value: string): string {
 // ditado) — e como o teste é ancorado na fala inteira, frases como "sobre o
 // envio do relatório" também não viram comando.
 const SEND_RE = /^(?:(?:pode|ja|agora|entao|so|me|te|se|mim)\s+)*(?:envi(?:ar|ao|am|on|a|o|e|ado|ada)?|evi(?:ar|a|ao|am|o|e)?|reme(?:ta|te(?:r|i)?|ti|tido|tida)|mand(?:ar|ao|am|a|o|e|ado|ada))(?:\s+(?:agora|ja|tudo|a\s+mensagem|o\s+texto|por\s+favor))*$/;
-// "manda/envia SEM LER" (Alexandre, 2026-12-16): mesmo envio, mas a resposta do
-// agente NÃO é lida em voz alta (só escrita) — quando ele já tem a visão do que
-// foi pedido, não quer esperar a leitura. Testado ANTES do SEND_RE. Tolerâncias
-// de Whisper: "sem/cem/sen/zen" + "le/ler/le", eco final opcional ("a resposta",
-// "agora", "aí"...). "manda" puro continua lendo a resposta como sempre.
+// "manda/envia SEM LER" (Alexandre, 2026-12-16, spec corrigida): mesmo envio, mas
+// pula a leitura de CONFERÊNCIA do rascunho (o eco falado + "Está OK?") — processa
+// direto. A RESPOSTA do agente continua sendo lida normalmente com o TTS ligado.
+// Testado ANTES do SEND_RE. Tolerâncias de Whisper: "sem/cem/sen/zen" + "le/ler" e
+// eco final opcional ("a resposta", "agora", "aí"...). "manda" puro não muda.
 const SEND_NO_READ_RE = /^(?:(?:pode|ja|agora|entao|so|me|te|se|mim)\s+)*(?:envi(?:ar|ao|am|on|a|o|e|ado|ada)?|evi(?:ar|a|ao|am|o|e)?|reme(?:ta|te(?:r|i)?|ti|tido|tida)|mand(?:ar|ao|am|a|o|e|ado|ada))\s+(?:sem|cem|sen|zen)\s+(?:se\s+)?le(?:r)?(?:\s+(?:a\s+)?(?:resposta|respostas|tudo|texto|o\s+texto|agora|depois|isso|disso|ai|la))?$/;
 // Correção de ditado por voz: "apaga tudo" limpa a caixa; "volta/apaga N
 // palavras" (ou "a última palavra") desfaz palavras do fim do texto atual.
@@ -39,8 +39,8 @@ const wordCount = (raw: string | undefined): number => {
 
 
 export type VoiceCommand =
-  // "manda" → envio com o fluxo de leitura de sempre; "manda sem ler" (ler:false)
-  // → envio direto (sem re-leitura do rascunho) e resposta só por escrito.
+  // "manda" → fluxo completo (com voz ligada, releitura do rascunho + "Está OK?");
+  // "manda sem ler" (ler:false) → manda direto, sem a conferência falada do ditado.
   | { type: "send"; ler?: boolean }
   | { type: "clearDraft" }
   | { type: "undoWords"; count: number }
