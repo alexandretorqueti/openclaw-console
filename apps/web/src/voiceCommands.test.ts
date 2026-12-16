@@ -39,6 +39,25 @@ test("ditado normal NÃO é sequestrado", () => {
   assert.equal(parseVoiceCommand("apaga tudo")?.type, "clearDraft");
   assert.equal(parseVoiceCommand("abrir jarbas")?.type, "openAgent");
 });
+// "manda sem ler" (Alexandre, 2026-12-16): envia sem re-leitura do rascunho e a
+// resposta do agente NÃO é lida (só escrita). "manda" puro mantém ler indefinido.
+test("manda sem ler = send com ler:false; manda puro = send normal", () => {
+  assert.deepEqual(parseVoiceCommand("manda sem ler"), { type: "send", ler: false });
+  assert.deepEqual(parseVoiceCommand("Manda sem ler."), { type: "send", ler: false });
+  assert.deepEqual(parseVoiceCommand("mandar sem ler"), { type: "send", ler: false });
+  assert.deepEqual(parseVoiceCommand("envia sem ler"), { type: "send", ler: false });
+  assert.deepEqual(parseVoiceCommand("pode mandar sem ler"), { type: "send", ler: false });
+  assert.deepEqual(parseVoiceCommand("manda sem ler a resposta"), { type: "send", ler: false });
+  assert.deepEqual(parseVoiceCommand("só manda sem ler agora"), { type: "send", ler: false });
+  assert.deepEqual(parseVoiceCommand("manda sem ler"), { type: "send", ler: false });
+  assert.deepEqual(parseVoiceCommand("manda"), { type: "send" });
+  assert.deepEqual(parseVoiceCommand("enviar"), { type: "send" });
+  // ditado comum não vira comando
+  assert.notEqual(parseVoiceCommand("manda o relatório de amanhã")?.type, "send");
+  assert.notEqual(parseVoiceCommand("sem ler")?.type, "send");
+  assert.notEqual(parseVoiceCommand("ele disse que ia mandar sem ler o contrato inteiro amanhã cedo")?.type, "send");
+});
+
 
 test("comando longo demais não é comando (proteção do ditado)", () => {
   const longo = "repita por favor toda a parte final da resposta anterior sobre os testes de integração do sistema";

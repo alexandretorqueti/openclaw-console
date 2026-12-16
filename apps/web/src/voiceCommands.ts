@@ -16,6 +16,12 @@ export function normalizeText(value: string): string {
 // ditado) — e como o teste é ancorado na fala inteira, frases como "sobre o
 // envio do relatório" também não viram comando.
 const SEND_RE = /^(?:(?:pode|ja|agora|entao|so|me|te|se|mim)\s+)*(?:envi(?:ar|ao|am|on|a|o|e|ado|ada)?|evi(?:ar|a|ao|am|o|e)?|reme(?:ta|te(?:r|i)?|ti|tido|tida)|mand(?:ar|ao|am|a|o|e|ado|ada))(?:\s+(?:agora|ja|tudo|a\s+mensagem|o\s+texto|por\s+favor))*$/;
+// "manda/envia SEM LER" (Alexandre, 2026-12-16): mesmo envio, mas a resposta do
+// agente NÃO é lida em voz alta (só escrita) — quando ele já tem a visão do que
+// foi pedido, não quer esperar a leitura. Testado ANTES do SEND_RE. Tolerâncias
+// de Whisper: "sem/cem/sen/zen" + "le/ler/le", eco final opcional ("a resposta",
+// "agora", "aí"...). "manda" puro continua lendo a resposta como sempre.
+const SEND_NO_READ_RE = /^(?:(?:pode|ja|agora|entao|so|me|te|se|mim)\s+)*(?:envi(?:ar|ao|am|on|a|o|e|ado|ada)?|evi(?:ar|a|ao|am|o|e)?|reme(?:ta|te(?:r|i)?|ti|tido|tida)|mand(?:ar|ao|am|a|o|e|ado|ada))\s+(?:sem|cem|sen|zen)\s+(?:se\s+)?le(?:r)?(?:\s+(?:a\s+)?(?:resposta|respostas|tudo|texto|o\s+texto|agora|depois|isso|disso|ai|la))?$/;
 // Correção de ditado por voz: "apaga tudo" limpa a caixa; "volta/apaga N
 // palavras" (ou "a última palavra") desfaz palavras do fim do texto atual.
 const CLEAR_RE = /^(?:apaga(?:r|ue)?|limpa(?:r|ue)?|zera(?:r)?|deleta(?:r|e)?|remove|tira(?:r)?)\s+(?:tudo|todo|a\s+caixa(?:\s+de\s+texto)?|o\s+campo(?:\s+de\s+texto)?|a\s+mensagem|o\s+texto(?:\s+todo)?)$/;
@@ -33,7 +39,9 @@ const wordCount = (raw: string | undefined): number => {
 
 
 export type VoiceCommand =
-  | { type: "send" }
+  // "manda" → envio com o fluxo de leitura de sempre; "manda sem ler" (ler:false)
+  // → envio direto (sem re-leitura do rascunho) e resposta só por escrito.
+  | { type: "send"; ler?: boolean }
   | { type: "clearDraft" }
   | { type: "undoWords"; count: number }
   | { type: "nextChat" }
@@ -59,6 +67,7 @@ export type VoiceCommand =
 export function parseVoiceCommand(utterance: string): VoiceCommand {
   const t = normalizeText(utterance);
   if (!t) return null;
+  if (SEND_NO_READ_RE.test(t)) return { type: "send", ler: false };
   if (SEND_RE.test(t)) return { type: "send" };
   if (CLEAR_RE.test(t)) return { type: "clearDraft" };
   const undoLast = t.match(UNDO_LAST_RE);
