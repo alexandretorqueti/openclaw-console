@@ -5,12 +5,13 @@
 // (2026-12-06, pedido do Alexandre)
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Box, Button, Chip, CircularProgress, Divider, FormControlLabel, IconButton, MenuItem, Slider, Stack, Switch, TextField, Tooltip, Typography } from "@mui/material";
-import { AddRounded, DeleteOutlineRounded, MicRounded, PlayArrowRounded, RestartAltRounded, SaveRounded, StopRounded } from "@mui/icons-material";
+import { AddRounded, DeleteOutlineRounded, MicRounded, PhotoCameraRounded, PlayArrowRounded, RestartAltRounded, SaveRounded, StopRounded } from "@mui/icons-material";
 import { api } from "./api";
 import { defaultTtsConfig, engineDefaultVoice, getTtsConfig, saveTtsConfig, type TtsConfig, type TtsEngine } from "./ttsConfig";
 import { defaultPresenceConfig, getPresenceConfig, isValidPresencePattern, matchWakeCustom, matchesPresenceUtterance, savePresenceConfig, type PresenceConfig } from "./presenceConfig";
 import { deletePresenceClip, getPresenceClip, listPresenceClips, playPresenceClip, putPresenceClip } from "./presenceClips";
 import { playVoiceBeep } from "./dictation";
+import { capturePresenceFrame, PRESENCE_SUBJECT } from "./presenceGate";
 import { startWaitingMusic, stopWaitingMusic } from "./waitingMusic";
 
 const SPEED_MARKS = [{ value: 0.5, label: "0,5×" }, { value: 1, label: "1×" }, { value: 1.5, label: "1,5×" }, { value: 2, label: "2×" }];
@@ -48,6 +49,10 @@ export function VoicePanel() {
   // Presença (2026-12-14): lista de regex de resposta + frases de chamada, editável aqui.
   const [presence, setPresence] = useState<PresenceConfig>(getPresenceConfig);
   const [presenceTest, setPresenceTest] = useState("");
+  // Recadastramento facial na própria tela de Voz (2026-10-18): frame da MESMA câmera do gate
+  // + api.enrollFace — substitui embedding desatualizado quando o recognize falha.
+  const [enrollPhase, setEnrollPhase] = useState<"idle" | "capturing" | "saving">("idle");
+  const [enrollMsg, setEnrollMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [presenceSaved, setPresenceSaved] = useState(false);
   const presenceDirty = useMemo(() => JSON.stringify(presence) !== JSON.stringify(getPresenceConfig()), [presence]);
   const presenceInvalid = presence.patterns.some((p) => p.trim() !== "" && !isValidPresencePattern(p));
@@ -59,6 +64,26 @@ export function VoicePanel() {
   const recRef = useRef<{ mr: MediaRecorder; stream: MediaStream; timer: number } | null>(null);
   const refreshClips = () => { void listPresenceClips().then(setClips).catch(() => {}); };
   useEffect(() => { refreshClips(); return () => { if (recRef.current) { try { recRef.current.mr.stop(); } catch { /* já parado */ } } }; }, []);
+  // Recadastra o rosto do Alexandre no sentinel-face usando a MESMA câmera/resolução/qualidade do gate —
+  // é assim que se corrige "câmera liga mas não reconhece" sem sair da tela.
+  const reenrollFace = async (): Promise<void> => {
+    setEnrollPhase("capturing");
+    setEnrollMsg(null);
+    let frame: string | null = null;
+    try { frame = await capturePresenceFrame(); }
+    catch { /* cai no erro abaixo */ }
+    if (!frame) {
+      setEnrollPhase("idle");
+      setEnrollMsg({ ok: false, text: "Não consegui abrir a câmera — verifique a permissão do navegador e tente de novo." });
+      return;
+    }
+    setEnrollPhase("saving");
+    const res = await api.enrollFace(PRESENCE_SUBJECT[0].toUpperCase() + PRESENCE_SUBJECT.slice(1), frame);
+    setEnrollPhase("idle");
+    setEnrollMsg(res.ok
+      ? { ok: true, text: "Rosto atualizado! O gate já deve reconhecer você na próxima leitura automática." }
+      : { ok: false, text: `Falha ao cadastrar: ${res.error ?? "tente de novo"}` });
+  };
   const stopRecording = () => { try { recRef.current?.mr.stop(); } catch { /* já parado */ } };
   const startRecording = async (phrase: string): Promise<void> => {
     if (recRef.current || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") return;
@@ -232,6 +257,13 @@ export function VoicePanel() {
         {!presence.faceCheckEnabled && (
           <Alert severity="info" sx={{ mb: 1 }}>Leitura automática vai falar <b>sem conferir sua presença</b> — se não estiver perto do computador, ouve as respostas de qualquer lugar. As regex e frases abaixo ficam guardadas para quando reativar.</Alert>
         )}
+        {/* Recadastramento rápido (2026-10-18): corrige embedding desatualizado sem sair da tela */}
+        <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 1 }}>
+          <Button size="small" variant="outlined" startIcon={<PhotoCameraRounded />} disabled={enrollPhase !== "idle"} onClick={() => { void reenrollFace(); }}>
+            {enrollPhase === "capturing" ? "Abrindo câmera…" : enrollPhase === "saving" ? "Cadastrando rosto…" : "Recadastrar meu rosto"}
+          </Button>
+          {enrollMsg && <Chip size="small" color={enrollMsg.ok ? "success" : "error"} label={enrollMsg.text} onDelete={() => setEnrollMsg(null)} />}
+        </Stack>
         <StringListEditor
           items={presence.patterns}
           mono
