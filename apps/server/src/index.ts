@@ -1015,7 +1015,15 @@ app.post("/api/face/identify", async (request, reply) => {
   const image = typeof body?.image === "string" ? body.image : "";
   if (!image) return reply.code(400).send({ error: { code: "BAD_BODY", message: "Envie {image} em base64." } });
   try {
-    return await faceClient.identify(image);
+    const verdict = await faceClient.identify(image);
+    // Diagnóstico de presença (2026-10-18, pedido do Alexandre via Jarbas): o
+    // sentinel-face não loga score/nome — sem isto é impossível saber por que
+    // um frame cai abaixo do threshold. Loga só metadados (nunca a imagem).
+    request.log.info(
+      { matched: verdict.matched, similarity: verdict.similarity, threshold: verdict.threshold, candidates: verdict.candidates.slice(0, 3), face: verdict.face },
+      "face: identify",
+    );
+    return verdict;
   } catch (error) {
     const status = (error as { status?: number }).status;
     request.log.warn({ err: error }, "face: identify falhou");

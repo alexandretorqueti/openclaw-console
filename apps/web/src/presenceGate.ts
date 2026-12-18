@@ -48,8 +48,11 @@ async function ensureCam(): Promise<HTMLVideoElement | null> {
   }
 }
 
-/** Frame JPEG (base64) da câmera de presença; null se indisponível. */
-async function capturePresenceFrame(): Promise<string | null> {
+/** Frame JPEG (base64) da câmera de presença; null se indisponível.
+ * Exportado p/ o botão "Recadastrar meu rosto" da tela de Voz usar a MESMA
+ * câmera do gate (mesma resolução/qualidade → embedding do mesmo domínio,
+ * que é justamente o que corrigia mismatch de reconhecimento — 2026-10-18). */
+export async function capturePresenceFrame(): Promise<string | null> {
   const video = await ensureCam();
   if (!video) return null;
   try {
@@ -69,10 +72,18 @@ async function capturePresenceFrame(): Promise<string | null> {
 }
 
 /** Veredito do sentinel-face para o frame; null = serviço indisponível. */
-async function identifyFace(base64: string): Promise<{ face: boolean; matched: string | null } | null> {
+type FaceVerdictLite = { face: boolean; matched: string | null; similarity?: number | null };
+async function identifyFace(base64: string): Promise<FaceVerdictLite | null> {
   try {
     const timeout = new Promise<null>((res) => window.setTimeout(() => res(null), IDENTIFY_TIMEOUT_MS));
-    return await Promise.race([api.identifyFace(base64), timeout]);
+    const verdict = await Promise.race([api.identifyFace(base64), timeout]);
+    // Diagnóstico (2026-10-18, pedido via Jarbas): rosto detectado mas SEM match
+    // é o caso "câmera liga e não reconhece" — logar score no console do navegador
+    // permite ver se está perto do threshold (re-cadastrar resolve) ou longe.
+    if (verdict?.face && !verdict.matched) {
+      console.info(`[presença] rosto detectado sem match — similaridade ${verdict.similarity ?? "?"} (threshold do sentinel ~0.5)`);
+    }
+    return verdict;
   } catch {
     return null;
   }
