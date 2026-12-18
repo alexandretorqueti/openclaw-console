@@ -39,6 +39,11 @@ export const DEFAULT_PRESENCE_PATTERNS = [
  * cadastra NOVOS gatilhos, ex.: "abre o jarbas|acorda jarbas". */
 export const DEFAULT_WAKE_PATTERNS: string[] = [];
 
+/** Checagem facial antes da leitura automática ligada por default (2026-12-14);
+ * desligável na tela de Voz desde 2026-10-18 (pedido do Alexandre via Jarbas).
+ * OFF → flushStream lê direto, sem câmera nem espera (o gate fica inerte). */
+const DEFAULT_FACE_CHECK_ENABLED = true;
+
 export interface PresenceConfig {
   /** Fontes de regex (sem âncoras — o console ancora ^...$ na fala normalizada). */
   patterns: string[];
@@ -46,6 +51,8 @@ export interface PresenceConfig {
   calls: string[];
   /** Gatilhos de wake cadastráveis — prefixo da fala; o resto vira ditado. */
   wake: string[];
+  /** Checar a câmera antes de ler respostas em voz alta automaticamente? */
+  faceCheckEnabled: boolean;
 }
 
 const STORAGE_KEY = "openclaw-console.presence-v1";
@@ -56,6 +63,7 @@ export const defaultPresenceConfig = (): PresenceConfig => ({
   patterns: [...DEFAULT_PRESENCE_PATTERNS],
   calls: [...DEFAULT_CALL_PHRASES],
   wake: [...DEFAULT_WAKE_PATTERNS],
+  faceCheckEnabled: DEFAULT_FACE_CHECK_ENABLED,
 });
 
 /** Normaliza a fala para casar com os padrões (minúsculas, sem acentos/pontuação). */
@@ -118,6 +126,12 @@ export function matchWakeCustom(text: string, wake: string[] = current.wake): st
   return null;
 }
 
+/** true se a checagem facial antes da leitura automática está ligada (config ao
+ * vivo — o gate lê isto a cada flushStream, então vale imediatamente). */
+export function isFaceCheckEnabled(): boolean {
+  return current.faceCheckEnabled !== false;
+}
+
 /** Versão "ao vivo": usa os padrões salvos na tela de voz. */
 export function isPresenceUtterance(text: string): boolean {
   return matchesPresenceUtterance(text, current.patterns);
@@ -139,7 +153,9 @@ function sanitizeConfig(raw: unknown): PresenceConfig {
     Array.isArray(list)
       ? list.filter((x): x is string => typeof x === "string" && x.trim().length > 0 && x.length <= MAX_PATTERN_LEN).map((x) => x.trim()).slice(0, MAX_ENTRIES)
       : [...fallback];
-  return { patterns: strings(r.patterns, base.patterns), calls: strings(r.calls, base.calls), wake: strings(r.wake, base.wake) };
+  // ausente → mantém o default; qualquer valor não-falso mantém ligado.
+  const faceCheckEnabled = r.faceCheckEnabled === undefined ? base.faceCheckEnabled : r.faceCheckEnabled !== false;
+  return { patterns: strings(r.patterns, base.patterns), calls: strings(r.calls, base.calls), wake: strings(r.wake, base.wake), faceCheckEnabled };
 }
 
 function read(): PresenceConfig {

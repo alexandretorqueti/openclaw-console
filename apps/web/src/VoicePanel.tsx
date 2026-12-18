@@ -224,6 +224,14 @@ export function VoicePanel() {
           chama a cada 5 min e aguarda. Cada regex abaixo é comparada com a fala <b>inteira</b> já normalizada
           (minúscula, sem acento/pontuação) — o console ancora ^...$ sozinho, então escreva só o miolo, ex.: <code>cheg(ei|ou)</code>.
         </Typography>
+        {/* Toggle da checagem facial antes da leitura automática (2026-10-18, pedido via Jarbas):
+            desligado → flushStream lê direto; liga/desliga ao vivo (config lida a cada resposta). */}
+        <FormControlLabel sx={{ mb: 1 }}
+          control={<Switch checked={presence.faceCheckEnabled} onChange={(event) => { setPresence((c) => ({ ...c, faceCheckEnabled: event.target.checked })); setPresenceSaved(false); }} />}
+          label="Checar minha cara na câmera antes de ler respostas em voz alta" />
+        {!presence.faceCheckEnabled && (
+          <Alert severity="info" sx={{ mb: 1 }}>Leitura automática vai falar <b>sem conferir sua presença</b> — se não estiver perto do computador, ouve as respostas de qualquer lugar. As regex e frases abaixo ficam guardadas para quando reativar.</Alert>
+        )}
         <StringListEditor
           items={presence.patterns}
           mono

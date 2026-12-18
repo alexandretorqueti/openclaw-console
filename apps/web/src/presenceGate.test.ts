@@ -1,6 +1,7 @@
 // Teste do config de presença (2026-12-14): regex cadastráveis + sorteio de frases.
 // Rodar com: npx tsx presenceGate.test.ts  (ou node com tsx)
 import {
+  getPresenceConfig,
   DEFAULT_CALL_PHRASES,
   DEFAULT_PRESENCE_PATTERNS,
   isPresenceUtterance,
@@ -9,6 +10,8 @@ import {
   matchesPresenceUtterance,
   normalizePresenceUtterance,
   pickCallPhrase,
+  savePresenceConfig,
+  isFaceCheckEnabled,
 } from "./presenceConfig";
 
 const yes = [
@@ -47,6 +50,15 @@ if (phrases.size < 2) { console.error("SORTEIO travou"); fail++; }
 if (phrases.has("Alexandre, você está aí?")) { console.error("SORTEIO repetiu a última"); fail++; }
 // lista de chamadas vazia → cai na padrão, nunca fala ""
 if (!pickCallPhrase("", [])) { console.error("pickCallPhrase vazio devolveu string vazia"); fail++; }
+// toggle da checagem facial antes da leitura automática (2026-10-18):
+// default ligado; desligar/religar via save vale ao vivo para o gate.
+const savedBefore = getPresenceConfig(); // no node sem localStorage = defaults
+if (!isFaceCheckEnabled()) { console.error("face check deveria vir LIGADO por default"); fail++; }
+savePresenceConfig({ ...savedBefore, faceCheckEnabled: false });
+if (isFaceCheckEnabled() || getPresenceConfig().faceCheckEnabled !== false) { console.error("toggle OFF não pegou"); fail++; }
+savePresenceConfig({ ...getPresenceConfig(), faceCheckEnabled: true });
+if (!isFaceCheckEnabled()) { console.error("toggle ON não pegou"); fail++; }
+savePresenceConfig(savedBefore); // restaura p/ demais asserts
 // wake cadastrável: prefixo casa, resto vira ditado
 if (matchWakeCustom("abre o jarbas", ["abre o jarbas|acorda jarbas"]) !== "") { console.error("wake custom (só gatilho) falhou"); fail++; }
 if (matchWakeCustom("Abre o Jarbas, escreve isso", ["abre o jarbas|acorda jarbas"]) !== "escreve isso") { console.error("wake custom (rest) falhou"); fail++; }

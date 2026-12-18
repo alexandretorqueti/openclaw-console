@@ -3,6 +3,7 @@ import { api } from "./api";
 import { stripConsoleMarkers } from "./vigiaFaces";
 import { getTtsConfig, ttsSpeechOpts } from "./ttsConfig";
 import { normalizeText } from "./voiceCommands";
+import { isFaceCheckEnabled } from "./presenceConfig";
 import { createPresenceGate, type PresenceGateHandle } from "./presenceGate";
 import { getPresenceClip, playPresenceClip, stopPresenceClip } from "./presenceClips";
 import { API_BASE_URL, getStoredToken } from "./auth";
@@ -438,11 +439,14 @@ export function useTextToSpeech(deps: TextToSpeechDeps = {}) {
           // Presença física (2026-12-14): antes de falar SOZINHO, confere pela
           // câmera se o Alexandre está visível. Ausente → espera chamando a cada
           // 5 min (a fala segura acontece no onPresent do gate); câmera/serviço
-          // fora → fala direto (fail-open). O botão da bolha NÃO passa por aqui
-          // (speakMessage) — quem clicou, com certeza está lá.
-          const present = await presenceGate.checkPending();
-          if (requestId !== requestIdRef.current) return; // cancelado durante a checagem
-          if (!present) { pendingAutoReadRef.current = { summary }; return; }
+          // fora → fala direto (fail-open). Toggle na tela de Voz desde
+          // 2026-10-18: desligado → lê sem checar nada. O botão da bolha NÃO
+          // passa por aqui (speakMessage) — quem clicou, com certeza está lá.
+          if (isFaceCheckEnabled()) {
+            const present = await presenceGate.checkPending();
+            if (requestId !== requestIdRef.current) return; // cancelado durante a checagem
+            if (!present) { pendingAutoReadRef.current = { summary }; return; }
+          }
           const blob = await api.speechAudio(summary, ttsSpeechOpts());
           lastBlobRef.current = blob;
           await playBlob(requestId, blob);
