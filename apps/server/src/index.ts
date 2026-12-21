@@ -1914,14 +1914,22 @@ function whatsappConfigWrite(run: () => Promise<void>): Promise<void> {
   return next;
 }
 
-app.post("/api/channels/whatsapp/accounts/:accountId/login/start", async (request) => {
-  const accountId = whatsappAccountId(request.params);
+// Handlers nomeados reutilizados pelas rotas canônicas E pelo alias /api/whatsapp/*.
+// Adapter: handlers nomeados aceitam params crus (Fastify entrega generic
+// RouteGeneric nos shorthand methods — aqui chamamos direto ou via alias).
+type AccountParams = { params: Record<string, string | undefined>; body?: unknown };
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const accountRoute = <T>(run: (args: AccountParams) => Promise<T>) =>
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  async (request: any): Promise<T> => run({ params: (request.params ?? {}) as Record<string, string | undefined>, body: request.body });
+const handleWhatsappLoginStart = async ({ params }: AccountParams) => {
+  const accountId = whatsappAccountId(params);
   const payload = await rpc("web.login.start", { accountId });
   return mapLoginStartResult(payload, Date.now());
-});
+};
 
-app.get("/api/channels/whatsapp/accounts/:accountId/login/wait", async (request) => {
-  const accountId = whatsappAccountId(request.params);
+const handleWhatsappLoginWait = async ({ params }: AccountParams) => {
+  const accountId = whatsappAccountId(params);
   // O wait interno (default do gateway: 120s) precisa caber no tempo de
   // resposta HTTP; um pedido ainda não concluído vira { status: "pending" }
   // — a Biblioteca API pode consultar de novo.
@@ -1929,19 +1937,23 @@ app.get("/api/channels/whatsapp/accounts/:accountId/login/wait", async (request)
   const wait = mapLoginWaitResult(payload);
   const refreshed = typeof (payload as Record<string, unknown>).qrDataUrl === "string" ? ((payload as Record<string, unknown>).qrDataUrl as string) : undefined;
   return { ...wait, ...(wait.status === "pending" && refreshed ? { qr: refreshed } : {}) };
-});
+};
 
-app.get("/api/channels/whatsapp/status", async () => {
+app.post("/api/channels/whatsapp/accounts/:accountId/login/start", accountRoute(handleWhatsappLoginStart));
+app.get("/api/channels/whatsapp/accounts/:accountId/login/wait", accountRoute(handleWhatsappLoginWait));
+
+const handleWhatsappStatus = async () => {
   const statusPayload = await rpc("channels.status", {});
   const snapshot = record(await rpc("config.get", {}));
   const config = record(snapshot.config ?? snapshot.parsed);
   return { accounts: extractWhatsappAccounts(statusPayload, config) };
-});
+};
+app.get("/api/channels/whatsapp/status", handleWhatsappStatus);
 
-app.put("/api/channels/whatsapp/accounts/:accountId/provision", async (request) => {
-  const accountId = whatsappAccountId(request.params);
-  const body = parse(WhatsappProvisionBodySchema, request.body);
-  const input: WhatsappProvisionInput = { accountId, ...body };
+const handleWhatsappProvision = async ({ params, body }: AccountParams) => {
+  const accountId = whatsappAccountId(params);
+  const parsedBody = parse(WhatsappProvisionBodySchema, body);
+  const input: WhatsappProvisionInput = { accountId, agentId: parsedBody.agentId, displayName: parsedBody.displayName };
   const agents = normalizeAgents(await rpc("agents.list", {})).agents;
   const validationError = validateProvisionInput(input, agents.map((agent) => agent.id));
   if (validationError) throw Object.assign(new Error(validationError), { code: "INVALID_REQUEST" });
@@ -1952,13 +1964,14 @@ app.put("/api/channels/whatsapp/accounts/:accountId/provision", async (request) 
     const patch = buildProvisionPatch(config, input);
     if (patch === null) return; // idempotente: conta + binding já existem
     await rpc("config.patch", { raw: patch, ...(baseHash ? { baseHash } : {}) });
-    app.log.info({ accountId, agentId: body.agentId }, "WhatsApp account provisioned (account + route binding)");
+    app.log.info({ accountId, agentId: parsedBody.agentId }, "WhatsApp account provisioned (account + route binding)");
   });
-  return { ok: true as const, accountId, agentId: body.agentId };
-});
+  return { ok: true as const, accountId, agentId: parsedBody.agentId };
+};
+app.put("/api/channels/whatsapp/accounts/:accountId/provision", accountRoute(handleWhatsappProvision));
 
-app.delete("/api/channels/whatsapp/accounts/:accountId", async (request) => {
-  const accountId = whatsappAccountId(request.params);
+const handleWhatsappDelete = async ({ params }: AccountParams) => {
+  const accountId = whatsappAccountId(params);
   let removed = false;
   await whatsappConfigWrite(async () => {
     const snapshot = record(await rpc("config.get", {}));
@@ -1971,54 +1984,60 @@ app.delete("/api/channels/whatsapp/accounts/:accountId", async (request) => {
     app.log.info({ accountId }, "WhatsApp account removed (account + route binding)");
   });
   return { ok: true as const, accountId, removed };
-});
+};
+app.delete("/api/channels/whatsapp/accounts/:accountId", accountRoute(handleWhatsappDelete));
 
 // ---------------------------------------------------------------------------
 // Alias /api/whatsapp/* — contrato consumido pela ponte da Vitrine IA
-// (Biblioteca API já validou envs/pass-through contra este prefixo). Reaproveita
-// os handlers das rotas canônicas /api/channels/whatsapp/accounts/:accountId/*
-// por lookup de rota registrada no Fastify (findRoute + handler encapsulado):
-// mesma lógica, sem duplicação; as canônicas seguem sendo o contrato oficial
-// documentado em docs/api/whatsapp-channels.md. accountId pode vir na query ou
-// no corpo; sem ele cai-se na primeira conta do canal (caso de uso típico:
-// um único WhatsApp por agente).
-const aliasWhatsappHandler = (method: "GET" | "POST" | "PUT" | "DELETE", canonicalUrl: string): RouteHandlerMethod => {
-  // findRoute exige o MESMO método da rota registrada.
-  const found = app.findRoute({ method, url: canonicalUrl }) ?? undefined;
-  if (!found?.handler) throw new Error(`Rota canônica não encontrada: ${canonicalUrl}`);
-  const handler = found.handler as unknown as RouteHandlerMethod;
-  return async function whatsappAlias(request, reply) {
-    const params = request.params as Record<string, unknown>;
-    const body = record(request.body);
-    const query = request.query as Record<string, unknown>;
-    let accountId = typeof params.accountId === "string" ? params.accountId : undefined;
-    if (!accountId && typeof query.accountId === "string") accountId = query.accountId;
-    if (!accountId && typeof body.accountId === "string") accountId = body.accountId;
-    if (!accountId) {
-      // Fallback: única conta configurada no canal (típico: 1 agente ↔ 1 número).
-      const statusPayload = record(await rpc("channels.status", {}));
-      const snapshot = record(await rpc("config.get", {}));
-      const config = record(snapshot.config ?? snapshot.parsed);
-      const accounts = extractWhatsappAccounts(statusPayload, config).map((account) => account.accountId);
-      if (accounts.length !== 1) throw Object.assign(new Error(accounts.length === 0 ? "Nenhuma conta WhatsApp configurada — informe ?accountId=" : "Múltiplas contas WhatsApp configuradas — informe ?accountId="), { code: "INVALID_REQUEST" });
-      [accountId] = accounts;
-    }
-    return await handler.call(Object.create(null) as never, { ...request, params: { accountId } }, reply);
-  };
+// (Biblioteca API já validou envs/pass-through contra este prefixo). Chama os
+// MESMOS handlers nomeados das rotas canônicas /api/channels/whatsapp/*:
+// lógica única, sem duplicação; as canônicas seguem sendo o contrato oficial
+// documentado em docs/api/whatsapp-channels.md. accountId pode vir no caminho,
+// na query ou no corpo; sem ele cai-se na única conta configurada do canal
+// (caso de uso típico: um único WhatsApp por agente).
+// Adapter fino p/ o genérico RouteGeneric do Fastify (params tipados como unknown no generic default).
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type AliasRun = (args: { params?: Record<string, string | undefined>; body?: unknown }) => Promise<any>;
+const resolveAliasAccountId = async (candidate: string | undefined): Promise<string> => {
+  if (candidate) return candidate;
+  // Fallback: única conta configurada no canal.
+  const statusPayload = record(await rpc("channels.status", {}));
+  const snapshot = record(await rpc("config.get", {}));
+  const config = record(snapshot.config ?? snapshot.parsed);
+  const accounts = extractWhatsappAccounts(statusPayload, config).map((account) => account.accountId);
+  if (accounts.length !== 1) throw Object.assign(new Error(accounts.length === 0 ? "Nenhuma conta WhatsApp configurada — informe ?accountId=" : "Múltiplas contas WhatsApp configuradas — informe ?accountId="), { code: "INVALID_REQUEST" });
+  return accounts[0];
 };
-type AliasEntry = ["GET" | "POST" | "PUT" | "DELETE", string, string];
-for (const entry of [
-  ["POST", "/api/whatsapp/accounts/:accountId/login/start", "/api/channels/whatsapp/accounts/:accountId/login/start"] as AliasEntry,
-  ["GET", "/api/whatsapp/accounts/:accountId/login/wait", "/api/channels/whatsapp/accounts/:accountId/login/wait"],
-  ["PUT", "/api/whatsapp/accounts/:accountId/provision", "/api/channels/whatsapp/accounts/:accountId/provision"],
-  ["DELETE", "/api/whatsapp/accounts/:accountId", "/api/channels/whatsapp/accounts/:accountId"],
-  ["GET", "/api/whatsapp/status", "/api/channels/whatsapp/status"],
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const aliasHandler = (run: AliasRun, needsAccount = true) => async function whatsappAlias(request: any) {
+  if (!needsAccount) return await run({ params: {}, body: request.body });
+  const pathParams = (request.params ?? {}) as Record<string, string | undefined>;
+  const query = (request.query ?? {}) as Record<string, string | undefined>;
+  const bodyRecord = record(request.body);
+  const accountId = pathParams.accountId
+    ?? (typeof query.accountId === "string" ? query.accountId : undefined)
+    ?? (typeof bodyRecord.accountId === "string" ? bodyRecord.accountId : undefined);
+  const resolved = await resolveAliasAccountId(accountId);
+  return await run({ params: { accountId: resolved }, body: request.body });
+};
+interface AliasRoute {
+  method: "GET" | "POST" | "PUT" | "DELETE";
+  url: string;
+  run: AliasRun;
+  needsAccount?: boolean;
+}
+const aliasRoutes: AliasRoute[] = [
+  { method: "POST", url: "/api/whatsapp/accounts/:accountId/login/start", run: accountRoute(handleWhatsappLoginStart) },
+  { method: "GET", url: "/api/whatsapp/accounts/:accountId/login/wait", run: accountRoute(handleWhatsappLoginWait) },
+  { method: "PUT", url: "/api/whatsapp/accounts/:accountId/provision", run: accountRoute(handleWhatsappProvision) },
+  { method: "DELETE", url: "/api/whatsapp/accounts/:accountId", run: accountRoute(handleWhatsappDelete) },
+  { method: "GET", url: "/api/whatsapp/status", run: handleWhatsappStatus, needsAccount: false },
   // Formas curtas sem segmento de conta (a ponte da Vitrine chama /api/whatsapp/login/start):
-  ["POST", "/api/whatsapp/login/start", "/api/channels/whatsapp/accounts/:accountId/login/start"],
-  ["GET", "/api/whatsapp/login/wait", "/api/channels/whatsapp/accounts/:accountId/login/wait"],
-] satisfies AliasEntry[]) {
-  const [method, url, canonical] = entry;
-  app.route({ method, url, handler: aliasWhatsappHandler(method, canonical) });
+  { method: "POST", url: "/api/whatsapp/login/start", run: accountRoute(handleWhatsappLoginStart) },
+  { method: "GET", url: "/api/whatsapp/login/wait", run: accountRoute(handleWhatsappLoginWait) },
+];
+for (const { method, url, run, needsAccount = true } of aliasRoutes) {
+  app.route({ method, url, handler: aliasHandler(run, needsAccount) });
 }
 
 app.post("/api/sessions/fork", async (request) => { const body = parse(ForkSessionRequestSchema, request.body); return mutation(await rpc("sessions.create", { ...body, agentId: canonicalAgentId(body.parentSessionKey, body.agentId), fork: true }), body.key); });
