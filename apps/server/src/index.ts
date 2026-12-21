@@ -6,6 +6,7 @@ import { createReadStream } from "node:fs";
 import { dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
+import type { RouteHandlerMethod } from "fastify";
 import fastifyStatic from "@fastify/static";
 import { z, ZodError, type ZodType } from "zod";
 import {
@@ -1971,6 +1972,54 @@ app.delete("/api/channels/whatsapp/accounts/:accountId", async (request) => {
   });
   return { ok: true as const, accountId, removed };
 });
+
+// ---------------------------------------------------------------------------
+// Alias /api/whatsapp/* — contrato consumido pela ponte da Vitrine IA
+// (Biblioteca API já validou envs/pass-through contra este prefixo). Reaproveita
+// os handlers das rotas canônicas /api/channels/whatsapp/accounts/:accountId/*
+// por lookup de rota registrada no Fastify (findRoute + handler encapsulado):
+// mesma lógica, sem duplicação; as canônicas seguem sendo o contrato oficial
+// documentado em docs/api/whatsapp-channels.md. accountId pode vir na query ou
+// no corpo; sem ele cai-se na primeira conta do canal (caso de uso típico:
+// um único WhatsApp por agente).
+const aliasWhatsappHandler = (method: "GET" | "POST" | "PUT" | "DELETE", canonicalUrl: string): RouteHandlerMethod => {
+  // findRoute exige o MESMO método da rota registrada.
+  const found = app.findRoute({ method, url: canonicalUrl }) ?? undefined;
+  if (!found?.handler) throw new Error(`Rota canônica não encontrada: ${canonicalUrl}`);
+  const handler = found.handler as unknown as RouteHandlerMethod;
+  return async function whatsappAlias(request, reply) {
+    const params = request.params as Record<string, unknown>;
+    const body = record(request.body);
+    const query = request.query as Record<string, unknown>;
+    let accountId = typeof params.accountId === "string" ? params.accountId : undefined;
+    if (!accountId && typeof query.accountId === "string") accountId = query.accountId;
+    if (!accountId && typeof body.accountId === "string") accountId = body.accountId;
+    if (!accountId) {
+      // Fallback: única conta configurada no canal (típico: 1 agente ↔ 1 número).
+      const statusPayload = record(await rpc("channels.status", {}));
+      const snapshot = record(await rpc("config.get", {}));
+      const config = record(snapshot.config ?? snapshot.parsed);
+      const accounts = extractWhatsappAccounts(statusPayload, config).map((account) => account.accountId);
+      if (accounts.length !== 1) throw Object.assign(new Error(accounts.length === 0 ? "Nenhuma conta WhatsApp configurada — informe ?accountId=" : "Múltiplas contas WhatsApp configuradas — informe ?accountId="), { code: "INVALID_REQUEST" });
+      [accountId] = accounts;
+    }
+    return await handler.call(Object.create(null) as never, { ...request, params: { accountId } }, reply);
+  };
+};
+type AliasEntry = ["GET" | "POST" | "PUT" | "DELETE", string, string];
+for (const entry of [
+  ["POST", "/api/whatsapp/accounts/:accountId/login/start", "/api/channels/whatsapp/accounts/:accountId/login/start"] as AliasEntry,
+  ["GET", "/api/whatsapp/accounts/:accountId/login/wait", "/api/channels/whatsapp/accounts/:accountId/login/wait"],
+  ["PUT", "/api/whatsapp/accounts/:accountId/provision", "/api/channels/whatsapp/accounts/:accountId/provision"],
+  ["DELETE", "/api/whatsapp/accounts/:accountId", "/api/channels/whatsapp/accounts/:accountId"],
+  ["GET", "/api/whatsapp/status", "/api/channels/whatsapp/status"],
+  // Formas curtas sem segmento de conta (a ponte da Vitrine chama /api/whatsapp/login/start):
+  ["POST", "/api/whatsapp/login/start", "/api/channels/whatsapp/accounts/:accountId/login/start"],
+  ["GET", "/api/whatsapp/login/wait", "/api/channels/whatsapp/accounts/:accountId/login/wait"],
+] satisfies AliasEntry[]) {
+  const [method, url, canonical] = entry;
+  app.route({ method, url, handler: aliasWhatsappHandler(method, canonical) });
+}
 
 app.post("/api/sessions/fork", async (request) => { const body = parse(ForkSessionRequestSchema, request.body); return mutation(await rpc("sessions.create", { ...body, agentId: canonicalAgentId(body.parentSessionKey, body.agentId), fork: true }), body.key); });
 app.patch("/api/sessions", async (request) => { const body = parse(PatchSessionRequestSchema, request.body); return mutation(await rpc("sessions.patch", { ...body, agentId: canonicalAgentId(body.key, body.agentId) }), body.key); });
