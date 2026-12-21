@@ -548,6 +548,74 @@ export const SessionsDescribeResponseSchema = z
   .passthrough();
 export type SessionsDescribeResponse = z.infer<typeof SessionsDescribeResponseSchema>;
 
+// Canal WhatsApp — pareamento e gestão de contas por tenant. O console expõe
+// o mínimo de HTTP sobre os RPCs do gateway (web.login.start / web.login.wait /
+// channels.status / config.patch); o registro número↔tenant vive no core DB da
+// Biblioteca API, nunca no console.
+export const WhatsappLoginStartResponseSchema = z
+  .object({
+    qr: NonEmptyStringSchema,
+    expiresAt: z.number().int().nonnegative(),
+  })
+  .strict();
+export type WhatsappLoginStartResponse = z.infer<typeof WhatsappLoginStartResponseSchema>;
+
+export const WhatsappLoginStatusSchema = z.enum(["pending", "paired", "expired", "failed"]);
+export type WhatsappLoginStatus = z.infer<typeof WhatsappLoginStatusSchema>;
+
+export const WhatsappLoginWaitResponseSchema = z
+  .object({
+    status: WhatsappLoginStatusSchema,
+    phone: z.string().optional(),
+  })
+  .strict();
+export type WhatsappLoginWaitResponse = z.infer<typeof WhatsappLoginWaitResponseSchema>;
+
+export const WhatsappAccountSchema = z
+  .object({
+    accountId: NonEmptyStringSchema,
+    connected: z.boolean(),
+    phone: z.string().optional(),
+    agentId: z.string().optional(),
+  })
+  .strict();
+export type WhatsappAccount = z.infer<typeof WhatsappAccountSchema>;
+
+export const WhatsappStatusResponseSchema = z
+  .object({
+    accounts: z.array(WhatsappAccountSchema),
+  })
+  .strict();
+export type WhatsappStatusResponse = z.infer<typeof WhatsappStatusResponseSchema>;
+
+export const WhatsappProvisionRequestSchema = z
+  .object({
+    agentId: NonEmptyStringSchema,
+    displayName: NonEmptyStringSchema.max(120),
+  })
+  .strict();
+export type WhatsappProvisionRequest = z.infer<typeof WhatsappProvisionRequestSchema>;
+
+export const WhatsappProvisionResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    accountId: NonEmptyStringSchema,
+    agentId: NonEmptyStringSchema,
+    // `created` discrimina provisionamento novo de re-chamada idempotente
+    // (re-chamada não duplica conta/binding).
+    created: z.boolean(),
+  })
+  .strict();
+export type WhatsappProvisionResponse = z.infer<typeof WhatsappProvisionResponseSchema>;
+
+export const WhatsappDeleteResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    accountId: NonEmptyStringSchema,
+  })
+  .strict();
+export type WhatsappDeleteResponse = z.infer<typeof WhatsappDeleteResponseSchema>;
+
 export const SessionChangedEventSchema = z.object({
   sessionKey: NonEmptyStringSchema.optional(),
   agentId: z.string().optional(),
@@ -735,3 +803,9 @@ export const UpdateModelParamsRequestSchema = z
   })
   .strict();
 export type UpdateModelParamsRequest = z.infer<typeof UpdateModelParamsRequestSchema>;
+export const BffWhatsappLoginStartResponseSchema = WhatsappLoginStartResponseSchema;
+export const BffWhatsappLoginWaitResponseSchema = WhatsappLoginWaitResponseSchema;
+export const BffWhatsappStatusResponseSchema = WhatsappStatusResponseSchema;
+export const BffWhatsappProvisionRequestSchema = WhatsappProvisionRequestSchema;
+export const BffWhatsappProvisionResponseSchema = WhatsappProvisionResponseSchema;
+export const BffWhatsappDeleteResponseSchema = WhatsappDeleteResponseSchema;

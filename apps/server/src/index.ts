@@ -23,6 +23,16 @@ import {
 import { GatewayClient, type GatewayConnectionStatus, type GatewayEventFrame } from "@alexandretorqueti/openclaw-gateway-client";
 import { normalizeAgentEvent, normalizeAgents, normalizeChatEvent, normalizeHistory, normalizeMessage, normalizeSessions, record } from "./normalizers.js";
 import { recoverOversizedMedia } from "./oversized-media.js";
+import {
+  buildDeletePatch,
+  buildProvisionPatch,
+  extractWhatsappAccounts,
+  mapLoginStartResult,
+  mapLoginWaitResult,
+  sanitizeAccountId,
+  validateProvisionInput,
+  type WhatsappProvisionInput,
+} from "./whatsapp-channel.js";
 import { buildVramPatch, ollamaModelRef, readNumGpu, shouldApplyVramPatch } from "./vram.js";
 import { providerIdOf, RunActivity } from "./activity.js";
 import {
@@ -305,7 +315,7 @@ gateway.on("event", (frame: GatewayEventFrame) => {
 });
 
 function parse<T>(schema: ZodType<T>, value: unknown): T { return schema.parse(value); }
-function rpc<T>(method: string, params?: unknown): Promise<T> { return gateway.request<T>(method, params); }
+function rpc<T>(method: string, params?: unknown, options?: { timeoutMs?: number }): Promise<T> { return gateway.request<T>(method, params, options); }
 function mutation(raw: unknown, fallbackKey?: string) {
   const value = record(raw); const key = typeof value.key === "string" ? value.key : fallbackKey;
   if (!key) throw new Error("Gateway did not return a session key");
@@ -370,7 +380,7 @@ async function ollamaModelSizes() {
 app.setErrorHandler((error, _request, reply) => {
   if (error instanceof ZodError) return reply.code(400).send({ error: { code: "VALIDATION_ERROR", message: "Invalid request", issues: error.issues.map((issue) => ({ path: issue.path.join("."), message: issue.message })) } });
   const code = typeof (error as { code?: unknown }).code === "string" ? (error as { code: string }).code : "INTERNAL_ERROR";
-  const http = code === "UNAVAILABLE" ? 503 : code === "TIMEOUT" ? 504 : code === "NOT_FOUND" ? 404 : 500;
+  const http = code === "UNAVAILABLE" ? 503 : code === "TIMEOUT" ? 504 : code === "NOT_FOUND" ? 404 : code === "INVALID_REQUEST" ? 400 : 502;
   app.log.error({ err: error, code }, "request failed");
   return reply.code(http).send({ error: { code, message: error instanceof Error ? error.message : String(error) } });
 });
@@ -1877,6 +1887,91 @@ app.post("/api/sessions", async (request) => {
   }
   return response;
 });
+// ---------------------------------------------------------------------------
+// Canal WhatsApp por tenant (Biblioteca API / isas-mt): HTTP mínimo sobre os
+// RPCs do gateway (web.login.* / channels.status / config.patch). Sem estado
+// de negócio no console — o registro número↔tenant vive no core DB da
+// Biblioteca API. Protegidas pelo hook de Bearer (OPENCLAW_CONSOLE_TOKEN).
+// ---------------------------------------------------------------------------
+const whatsappAccountId = (params: unknown): string => {
+  const value = sanitizeAccountId(typeof record(params).accountId === "string" ? (record(params) as Record<string, string>).accountId : undefined);
+  if (!value) throw Object.assign(new Error(`accountId inválido: use apenas [a-z0-9._-]+`), { code: "INVALID_REQUEST" });
+  return value;
+};
+const WhatsappProvisionBodySchema = z.object({
+  agentId: z.string().trim().min(1).max(200),
+  displayName: z.string().trim().min(1).max(120),
+}).strict();
+
+// Cadeia única de escrita de config do canal WhatsApp (mesmo padrão do
+// vramWriteChain): config.get + config.patch serializados para evitar corrida
+// entre provision/delete concorrentes (baseHash lido do snapshot da vez).
+let whatsappWriteChain: Promise<unknown> = Promise.resolve();
+function whatsappConfigWrite(run: () => Promise<void>): Promise<void> {
+  const next = whatsappWriteChain.then(run, run);
+  whatsappWriteChain = next.then(() => undefined, () => undefined);
+  return next;
+}
+
+app.post("/api/channels/whatsapp/accounts/:accountId/login/start", async (request) => {
+  const accountId = whatsappAccountId(request.params);
+  const payload = await rpc("web.login.start", { accountId });
+  return mapLoginStartResult(payload, Date.now());
+});
+
+app.get("/api/channels/whatsapp/accounts/:accountId/login/wait", async (request) => {
+  const accountId = whatsappAccountId(request.params);
+  // O wait interno (default do gateway: 120s) precisa caber no tempo de
+  // resposta HTTP; um pedido ainda não concluído vira { status: "pending" }
+  // — a Biblioteca API pode consultar de novo.
+  const payload = await rpc("web.login.wait", { accountId, timeoutMs: 50_000 }, { timeoutMs: 55_000 });
+  const wait = mapLoginWaitResult(payload);
+  const refreshed = typeof (payload as Record<string, unknown>).qrDataUrl === "string" ? ((payload as Record<string, unknown>).qrDataUrl as string) : undefined;
+  return { ...wait, ...(wait.status === "pending" && refreshed ? { qr: refreshed } : {}) };
+});
+
+app.get("/api/channels/whatsapp/status", async () => {
+  const statusPayload = await rpc("channels.status", {});
+  const snapshot = record(await rpc("config.get", {}));
+  const config = record(snapshot.config ?? snapshot.parsed);
+  return { accounts: extractWhatsappAccounts(statusPayload, config) };
+});
+
+app.put("/api/channels/whatsapp/accounts/:accountId/provision", async (request) => {
+  const accountId = whatsappAccountId(request.params);
+  const body = parse(WhatsappProvisionBodySchema, request.body);
+  const input: WhatsappProvisionInput = { accountId, ...body };
+  const agents = normalizeAgents(await rpc("agents.list", {})).agents;
+  const validationError = validateProvisionInput(input, agents.map((agent) => agent.id));
+  if (validationError) throw Object.assign(new Error(validationError), { code: "INVALID_REQUEST" });
+  await whatsappConfigWrite(async () => {
+    const snapshot = record(await rpc("config.get", {}));
+    const config = record(snapshot.config ?? snapshot.parsed);
+    const baseHash = typeof snapshot.hash === "string" ? snapshot.hash : undefined;
+    const patch = buildProvisionPatch(config, input);
+    if (patch === null) return; // idempotente: conta + binding já existem
+    await rpc("config.patch", { raw: patch, ...(baseHash ? { baseHash } : {}) });
+    app.log.info({ accountId, agentId: body.agentId }, "WhatsApp account provisioned (account + route binding)");
+  });
+  return { ok: true as const, accountId, agentId: body.agentId };
+});
+
+app.delete("/api/channels/whatsapp/accounts/:accountId", async (request) => {
+  const accountId = whatsappAccountId(request.params);
+  let removed = false;
+  await whatsappConfigWrite(async () => {
+    const snapshot = record(await rpc("config.get", {}));
+    const config = record(snapshot.config ?? snapshot.parsed);
+    const baseHash = typeof snapshot.hash === "string" ? snapshot.hash : undefined;
+    const patch = buildDeletePatch(config, accountId);
+    if (patch === null) return; // nada a remover: conta/binding já inexistem
+    removed = true;
+    await rpc("config.patch", { raw: patch, ...(baseHash ? { baseHash } : {}) });
+    app.log.info({ accountId }, "WhatsApp account removed (account + route binding)");
+  });
+  return { ok: true as const, accountId, removed };
+});
+
 app.post("/api/sessions/fork", async (request) => { const body = parse(ForkSessionRequestSchema, request.body); return mutation(await rpc("sessions.create", { ...body, agentId: canonicalAgentId(body.parentSessionKey, body.agentId), fork: true }), body.key); });
 app.patch("/api/sessions", async (request) => { const body = parse(PatchSessionRequestSchema, request.body); return mutation(await rpc("sessions.patch", { ...body, agentId: canonicalAgentId(body.key, body.agentId) }), body.key); });
 app.get("/api/sessions/describe", async (request) => {
