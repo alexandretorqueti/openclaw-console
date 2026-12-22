@@ -22,6 +22,8 @@ import { GroupsPanel, GroupChatPane, GroupFormDialog, ManageAgentsDialog, useAge
 import { ProvidersPanel } from "./ProvidersPanel";
 import { SettingsView } from "./SettingsView";
 import { loadVigiaConfig, saveVigiaConfig, vigiaSessionKeyFor, type VigiaConfig } from "./vigiaConfig";
+import { parseCodeBlock } from "./codeBlocks";
+import { CodeBlockCard } from "./CodeBlockCard";
 import { faceInterviewInstructions, faceKnownCooldownPrompt, faceKnownPrompt, faceUnknownPrompt, interviewSpeechMessage, looksLikeEcho, parseFaceMarkers, stripConsoleMarkers } from "./vigiaFaces";
 import { useTextToSpeech } from "./useTextToSpeech";
 import { MessageSpeechButton, MessageSpeechContext } from "./MessageSpeech";
@@ -385,6 +387,8 @@ function AttachmentImage({ url, source }: { url: string; source: string }) {
 
 const MessageBubble = memo(function MessageBubble({ message, agent }: { message: ApiMessage; agent: ApiAgent }) {
   const [copied, setCopied] = useState(false);
+  /* Mensagem que É um comando/bloco de código → retângulo próprio com botão copiar (não vale p/ user nem system). */
+  const codeBlock = !(message.role === "user") && !message.attachments?.length ? parseCodeBlock(messageText(message)) : null;
   const isUser = message.role === "user";
   const isSystem = message.role === "system";
   const attachments = message.attachments ?? [];
@@ -410,7 +414,7 @@ const MessageBubble = memo(function MessageBubble({ message, agent }: { message:
       </Stack>
       <iframe src={canvas.url} title={canvas.title ?? "Canvas"} className="message-canvas-frame" />
     </Box>}
-    <Typography variant="body2" className="message-content">{messageText(message)}</Typography></Box>
+    {codeBlock ? <><Typography variant="body2" className="message-content intro-text">Mensagem recebida como bloco de código:</Typography><CodeBlockCard block={codeBlock} /></> : <Typography variant="body2" className="message-content">{messageText(message)}</Typography>}</Box>
   </Box>;
 });
 async function copyText(value: string) { if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(value); return; } const area = document.createElement("textarea"); area.value = value; area.style.position = "fixed"; area.style.opacity = "0"; document.body.appendChild(area); area.select(); document.execCommand("copy"); area.remove(); }

@@ -11,8 +11,10 @@ import {
   Select, Stack, TextField, Tooltip, Typography,
 } from "@mui/material";
 import type { ApiAgent, ApiMessage } from "./api";
+import { parseCodeBlock } from "./codeBlocks";
 import { api } from "./api";
 import { MessageSpeechButton } from "./MessageSpeech";
+import { CodeBlockCard } from "./CodeBlockCard";
 import { MultiColumnStream, useColumnLayout, useMeasuredHeight } from "./MultiColumnStream";
 import type { ConsoleVoiceHandle, VoiceComposerTarget } from "./useConsoleVoice";
 
@@ -319,6 +321,9 @@ export const GroupMessageBubble = memo(function GroupMessageBubble({
   const [copied, setCopied] = useState(false);
   const isUser = message.senderType === "user";
 
+  /* Mensagem que É um comando/bloco → retângulo próprio com botão copiar (mesmo padrão do chat individual). */
+  const codeBlock = !(message.senderType === "user") ? parseCodeBlock(message.content || "") : null;
+
   return (
     <Box className={isUser ? "message-row user" : "message-row"}>
       {!isUser && (
@@ -364,9 +369,12 @@ export const GroupMessageBubble = memo(function GroupMessageBubble({
             )}
           </Stack>
         </Stack>
-        <Typography variant="body2" className="message-content">
-          {message.content}
-        </Typography>
+        {codeBlock ? (<>
+          <Typography variant="body2" className="message-content intro-text">Mensagem recebida como bloco de código:</Typography>
+          <CodeBlockCard block={codeBlock} />
+        </>) : (
+          <Typography variant="body2" className="message-content">{message.content}</Typography>
+        )}
       </Box>
     </Box>
   );
