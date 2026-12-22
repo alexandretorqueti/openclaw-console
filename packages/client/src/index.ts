@@ -68,6 +68,16 @@ import {
   type SessionsDescribeResponse,
   type SessionsResponse,
   type SessionSummariesResponse,
+  CronScheduleInputSchema,
+  CronJobCreateRequestSchema,
+  CronJobPatchRequestSchema,
+  CronJobsLooseSchema,
+  OkResultSchema,
+  CronRunAckSchema,
+  type CronJobsListResponse as ContractsCronJobsListResponse,
+  type CronJobCreateRequest as ContractsCronJobCreateRequest,
+  type CronJobPatchRequest as ContractsCronJobPatchRequest,
+  type OkLooseResponse
 } from "@alexandretorqueti/openclaw-console-contracts";
 import type { ZodTypeAny } from "zod";
 
@@ -90,6 +100,8 @@ export interface ConsoleEventHandlers {
   onOpen?: () => void;
   onError?: (error: Event | Error) => void;
 }
+
+
 
 export class ConsoleApiError extends Error {
   readonly status: number;
@@ -147,6 +159,29 @@ export class OpenClawConsoleClient {
 
   listModels(): Promise<ModelsResponse> {
     return this.get<ModelsResponse>("/models", ModelsResponseSchema);
+  }
+
+  // ── Cron (agendamentos do Gateway via BFF /api/cron/*) — pedido Alexandre 2026-12-22 ──
+  /** Lista jobs; o shape dos rows é loose (contrato vivo), total vem quando disponível. */
+  cronList(includeDisabled: boolean): Promise<ContractsCronJobsListResponse> {
+    const qs = includeDisabled ? "?includeDisabled=true" : "";
+    return this.get<ContractsCronJobsListResponse>(`/cron/jobs${qs}`, CronJobsLooseSchema);
+  }
+
+  cronCreate(input: ContractsCronJobCreateRequest): Promise<{ ok: true }> {
+    return this.mutate<{ ok: true }>("POST", "/cron/jobs", input, OkResultSchema);
+  }
+
+  cronUpdate(id: string, patch: ContractsCronJobPatchRequest["patch"]): Promise<{ ok: true }> {
+    return this.mutate<{ ok: true }>("PATCH", `/cron/jobs/${encodeURIComponent(id)}`, { patch }, OkResultSchema);
+  }
+
+  cronRemove(id: string): Promise<{ ok: true }> {
+    return this.mutate<{ ok: true }>("DELETE", `/cron/jobs/${encodeURIComponent(id)}`, {}, OkResultSchema);
+  }
+
+  cronRunNow(id: string): Promise<OkLooseResponse> {
+    return this.mutate<OkLooseResponse>("POST", `/cron/jobs/${encodeURIComponent(id)}/run`, {}, CronRunAckSchema);
   }
 
   getAgentContextFiles(agentId: string): Promise<AgentContextFilesResponse> {

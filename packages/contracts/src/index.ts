@@ -809,3 +809,64 @@ export const BffWhatsappStatusResponseSchema = WhatsappStatusResponseSchema;
 export const BffWhatsappProvisionRequestSchema = WhatsappProvisionRequestSchema;
 export const BffWhatsappProvisionResponseSchema = WhatsappProvisionResponseSchema;
 export const BffWhatsappDeleteResponseSchema = WhatsappDeleteResponseSchema;
+
+
+
+// ── Cron (agendamentos do Gateway) — pedido Alexandre 2026-12-22 ──────────────
+// O BFF faz proxy dos RPCs `cron.*` do protocolo ws do Gateway. Saída de list é
+// loose por decisão deliberada: o contrato da tela muda junto com a spec viva e
+// validar campo-a-campo aqui só quebraria o console quando o OpenClaw evoluir; as
+// ENTRADAS (criar/editar) são estritas para barrar payload malformado cedo.
+
+export const CronScheduleInputSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("at"), at: NonEmptyStringSchema }),
+  z.object({ kind: z.literal("every"), everyMs: z.number().int().positive(), anchorMs: z.number().optional() }),
+  z.object({ kind: z.literal("cron"), expr: NonEmptyStringSchema.max(80), tz: NullableNonEmptyStringSchema.optional() }),
+]);
+export type CronScheduleInput = z.infer<typeof CronScheduleInputSchema>;
+
+/** Criação aceita pelo editor da tela. Payload suporta os dois modos comuns do cron. */
+export const CronJobCreateRequestSchema = z.object({
+  name: NonEmptyStringSchema.max(120),
+  description: NullableNonEmptyStringSchema.optional(),
+  enabled: z.boolean().default(true),
+  agentId: NullableNonEmptyStringSchema.optional(),
+  sessionKey: NullableNonEmptyStringSchema.optional(),
+  schedule: CronScheduleInputSchema,
+  /** systemEvent = texto injetado na sessão principal; agentTurn = mensagem entregue a um agente isolado/corrente. */
+  payloadKind: z.enum(["systemEvent", "agentTurn"]),
+  text: z.string().max(50_000).min(1).optional(),      // obrigatório p/ systemEvent (refinado abaixo)
+  message: z.string().max(50_000).min(1).optional(),   // obrigatório p/ agentTurn (refinado abaixo)
+}).strict().superRefine((value, ctx) => {
+  // O Gateway exige o campo do kind escolhido; barrar cedo com mensagem clara (400 VALIDATION_ERROR).
+  if (value.payloadKind === "systemEvent" && !value.text?.trim()) ctx.addIssue({ code: "custom", path: ["text"], message: "texto obrigatório para eventos de sistema" });
+  if (value.payloadKind === "agentTurn" && !value.message?.trim()) ctx.addIssue({ code: "custom", path: ["message"], message: "mensagem obrigatória para turnos de agente" });
+});
+export type CronJobCreateRequest = z.infer<typeof CronJobCreateRequestSchema>;
+
+/** Patch parcial aceito pelo editor da tela (só campos que a UI edita). */
+export const CronJobPatchRequestSchema = z.object({
+  patch: z.object({
+    name: NonEmptyStringSchema.max(120).optional(),
+    description: NullableNonEmptyStringSchema.optional(),
+    enabled: z.boolean().optional(),
+    deleteAfterRun: z.boolean().nullable().optional(),
+    schedule: CronScheduleInputSchema.optional(),
+    text: NullableNonEmptyStringSchema.optional(),     // → payload.kind=systemEvent.text quando aplicável
+    message: NullableNonEmptyStringSchema.optional(),  // → payload.kind=agentTurn.message quando aplicável
+  }).strict(),
+}).strict();
+export type CronJobPatchRequest = z.infer<typeof CronJobPatchRequestSchema>;
+
+/** Saída loose de /api/cron/jobs — rows validados na borda pelo próprio Gateway. */
+export const CronJobsLooseSchema = z.object({ jobs: z.array(z.unknown()), total: z.number().int().nonnegative().optional() });
+
+/** Ack padrão das mutações do console ({ ok:true }). */
+export const OkResultSchema = z.object({ ok: z.literal(true) });
+export type OkResult = z.infer<typeof OkResultSchema>;
+
+/** Resposta de cron.run pode variar (ok/ran/reason/runId…) — aceita qualquer objeto. */
+export const CronRunAckSchema = z.record(z.string(), z.unknown());
+export type OkLooseResponse = Record<string, unknown>;
+
+export interface CronJobsListResponse { jobs: unknown[]; total?: number }

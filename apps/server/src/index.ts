@@ -14,6 +14,7 @@ import {
   ChatAbortRequestSchema, ChatHistoryQuerySchema, ChatMessageGetQuerySchema, ChatMessageGetResponseSchema, ChatSendRequestSchema, CreateSessionRequestSchema,
   CreateAgentRequestSchema, DeleteAgentRequestSchema, DeleteSessionRequestSchema, ForkSessionRequestSchema, GatewayStatusSchema, PatchSessionRequestSchema,
   ModelsResponseSchema,
+  CronJobCreateRequestSchema, CronJobPatchRequestSchema,
   ProviderContainerActionRequestSchema, ProvidersResponseSchema, UpdateModelParamsRequestSchema,
   SessionSummarySchema, SessionSummariesResponseSchema,
   NotificationItemSchema, NotificationsResponseSchema,
@@ -2079,6 +2080,66 @@ app.delete("/api/sessions", async (request) => {
   const payload = record(await rpc("sessions.delete", { key: body.key, ...(agentId ? { agentId } : {}), archivedOnly: true, deleteTranscript: true }));
   return { ok: true as const, key: typeof payload.key === "string" ? payload.key : body.key, deleted: payload.deleted === true, ...(Array.isArray(payload.archived) ? { archived: payload.archived.filter((value): value is string => typeof value === "string") } : {}) };
 });
+// ── Agendamentos (cron) — proxy dos RPCs cron.* do Gateway — pedido Alexandre 2026-12-22 ──
+// A saída do list é repassada "loose" de propósito: o contrato do cron vive no OpenClaw
+// e evolui com ele; validar campo a campo aqui quebraria o console a cada upgrade do
+// Gateway. As ENTRADAS passam pelos schemas dos contracts (payload malformado barrado cedo).
+app.get("/api/cron/jobs", async () => {
+  const page = record(await rpc("cron.list", { includeDisabled: true, limit: 200, sortDir: "asc" }));
+  const jobs = Array.isArray(page.jobs) ? page.jobs : [];
+  return { jobs, total: typeof page.total === "number" ? page.total : jobs.length };
+});
+
+app.post("/api/cron/jobs", async (request) => {
+  const body = parse(CronJobCreateRequestSchema, request.body);
+  const isSystemEvent = body.payloadKind === "systemEvent";
+  const sessionKey = body.sessionKey?.trim();
+  const params: Record<string, unknown> = {
+    name: body.name.trim(),
+    enabled: body.enabled,
+    schedule: body.schedule,
+    // systemEvent só roda na sessão principal; agentTurn isola por padrão (ou mira uma sessão nomeada).
+    sessionTarget: isSystemEvent ? "main" : sessionKey ? `session:${sessionKey}` : "isolated",
+    wakeMode: "now",
+    payload: isSystemEvent ? { kind: "systemEvent", text: (body.text ?? "").trim() } : { kind: "agentTurn", message: (body.message ?? "").trim() },
+  };
+  if (body.description?.trim()) params.description = body.description.trim();
+  if (body.agentId?.trim()) params.agentId = body.agentId.trim();
+  await rpc("cron.add", params);
+  return { ok: true as const };
+});
+
+app.patch("/api/cron/jobs/:id", async (request) => {
+  const id = decodeURIComponent((request.params as { id?: string }).id ?? "").trim();
+  const body = parse(CronJobPatchRequestSchema, request.body);
+  const patch: Record<string, unknown> = {};
+  if (body.patch.name !== undefined) patch.name = body.patch.name.trim();
+  if (body.patch.description !== undefined) patch.description = (body.patch.description ?? "").trim(); // null → "" limpa sem violar o schema do Gateway
+  if (body.patch.enabled !== undefined) patch.enabled = body.patch.enabled;
+  if (typeof body.patch.deleteAfterRun === "boolean") patch.deleteAfterRun = body.patch.deleteAfterRun;
+  if (body.patch.schedule) {
+    const schedule = body.patch.schedule;
+    // tz=null violaria additionalProperties:false do Gateway — só vai quando existir.
+    patch.schedule = schedule.kind === "cron" ? { kind: "cron", expr: schedule.expr, ...(schedule.tz ? { tz: schedule.tz } : {}) } : schedule;
+  }
+  if (body.patch.text) patch.payload = { kind: "systemEvent", text: body.patch.text };
+  else if (body.patch.message) patch.payload = { kind: "agentTurn", message: body.patch.message };
+  if (id && Object.keys(patch).length) await rpc("cron.update", { id, patch });
+  return { ok: true as const };
+});
+
+app.delete("/api/cron/jobs/:id", async (request) => {
+  const id = decodeURIComponent((request.params as { id?: string }).id ?? "").trim();
+  await rpc("cron.remove", { id });
+  return { ok: true as const };
+});
+
+app.post("/api/cron/jobs/:id/run", async (request) => {
+  const id = decodeURIComponent((request.params as { id?: string }).id ?? "").trim();
+  const result = await rpc<unknown>("cron.run", { id, mode: "force" });
+  return { ok: true as const, ...(result && typeof result === "object" ? record(result) : {}) };
+});
+
 app.get("/api/events", async (request: FastifyRequest, reply: FastifyReply) => {
   reply.hijack();
   const sseOrigin = typeof request.headers.origin === "string" ? request.headers.origin : undefined;

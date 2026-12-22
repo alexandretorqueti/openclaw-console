@@ -1,7 +1,7 @@
 import { OpenClawConsoleClient } from "@alexandretorqueti/openclaw-console-client";
 import { API_BASE_URL, getStoredToken } from "./auth";
 import type {
-  Agent, AgentContextFile, ChatEvent as ContractChatEvent, ChatActivityEvent as ContractChatActivityEvent, ChatMessage, GatewayStatus as ContractGatewayStatus, ModelChoice, ModelPreparingEvent, NotificationItem, PatchSessionRequest, ProviderInfo, ProvidersResponse, Session, SessionChangedEvent, SessionSummary,
+  Agent, AgentContextFile, ChatEvent as ContractChatEvent, ChatActivityEvent as ContractChatActivityEvent, ChatMessage, CronJobCreateRequest, CronJobPatchRequest, GatewayStatus as ContractGatewayStatus, ModelChoice, ModelPreparingEvent, NotificationItem, PatchSessionRequest, ProviderInfo, ProvidersResponse, Session, SessionChangedEvent, SessionSummary,
 } from "@alexandretorqueti/openclaw-console-contracts";
 
 export type GatewayStatus = ContractGatewayStatus & { serverVersion?: string };
@@ -306,6 +306,11 @@ export const api = {
   forkSession: (input: { parentSessionKey: string; agentId: string; label?: string }) => client.forkSession(input),
   patchSession: (input: PatchSessionRequest) => client.patchSession(input),
   deleteSession: (input: { key: string; agentId: string }) => client.deleteSession(input),
+  cronList: () => client.cronList(true),
+  cronCreate: (input: CronJobCreateRequest) => client.cronCreate(input),
+  cronUpdate: (id: string, patch: CronJobPatchRequest["patch"]) => client.cronUpdate(id, patch),
+  cronRemove: (id: string) => client.cronRemove(id),
+  cronRunNow: (id: string) => client.cronRunNow(id),
   events(handlers: { onChat: (event: ChatEvent) => void; onActivity?: (event: ApiActivityEvent) => void; onModel?: (event: ApiModelPreparingEvent) => void; onStatus: (status: GatewayStatus) => void; onSessions: (event: SessionChangedEvent) => void; onOpen?: () => void; onError?: (error: Event | Error) => void }) {
     return client.subscribeEvents({ onChat: handlers.onChat, onActivity: handlers.onActivity, onModel: handlers.onModel, onStatus: handlers.onStatus, onSessions: handlers.onSessions, onOpen: handlers.onOpen, onError: handlers.onError });
   },

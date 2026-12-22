@@ -8,7 +8,7 @@ import {
   TerminalRounded,
   VisibilityOffRounded,
   VisibilityRounded,
-  VolumeUpRounded, SearchRounded,
+  VolumeUpRounded, SearchRounded, ScheduleRounded,
   VolumeOffRounded,
 } from "@mui/icons-material";
 import {
@@ -20,6 +20,7 @@ import { API_BASE_URL, getStoredToken } from "./auth";
 import { readCachedSessions, saveSessions } from "./sessionDb";
 import { GroupsPanel, GroupChatPane, GroupFormDialog, ManageAgentsDialog, useAgentGroups } from "./AgentGroups";
 import { ProvidersPanel } from "./ProvidersPanel";
+import { CronPanel } from "./CronPanel";
 import { SettingsView } from "./SettingsView";
 import { loadVigiaConfig, saveVigiaConfig, vigiaSessionKeyFor, type VigiaConfig } from "./vigiaConfig";
 import { parseCodeBlock } from "./codeBlocks";
@@ -38,12 +39,13 @@ import { applyDictationTextTransforms, createWakeGate, createWhisperDictation, d
 import { useConsoleVoice, type ConsoleVoiceHandle, type VoiceComposerTarget } from "./useConsoleVoice";
 
 const colors = ["#7c6df2", "#24b47e", "#f0a23a", "#4c9ffe", "#e06c9f", "#27b4c8"];
-type ConsoleView = "conversations" | "agents" | "groups" | "providers" | "vigia";
+type ConsoleView = "conversations" | "agents" | "groups" | "providers" | "cron" | "vigia";
 const navigation = [
   { icon: <ChatBubbleOutlineRounded />, label: "Conversas", view: "conversations" as const },
   { icon: <SmartToyOutlined />, label: "Agentes", view: "agents" as const },
   { icon: <GroupRounded />, label: "Grupos", view: "groups" as const },
   { icon: <StorageRounded />, label: "Providers", view: "providers" as const },
+  { icon: <ScheduleRounded />, label: "Agendamentos", view: "cron" as const },
   { icon: <HubRounded />, label: "Workflows" },
   { icon: <DataObjectRounded />, label: "Contratos" },
   { icon: <TerminalRounded />, label: "Modelos" },
@@ -1187,6 +1189,7 @@ function ConsoleApp() {
   const gridColumns = useMemo(() => {
     if (view === "agents") return `${viewportWidth <= 720 ? 58 : 68}px minmax(0, 1fr)`;
     if (view === "providers") return `${viewportWidth <= 720 ? 58 : 68}px minmax(0, 1fr)`;
+    if (view === "cron") return `${viewportWidth <= 720 ? 58 : 68}px minmax(0, 1fr)`;
     if (view === "vigia") return `${viewportWidth <= 720 ? 58 : 68}px minmax(0, 1fr)`;
     if (view === "groups") return `${viewportWidth <= 720 ? 58 : 68}px minmax(240px, 300px) minmax(0, 1fr)`;
     if (isNarrow) return `${viewportWidth <= 720 ? 58 : 68}px minmax(0, 1fr)`;
@@ -2040,6 +2043,7 @@ function ConsoleApp() {
     onMarkAllRead={() => void markNotificationsRead(notifications.map((item) => item.session))} />
     {view === "agents" ? <AgentManagement agents={agents} models={models} status={status} loading={loading} onRefresh={loadRoot} onError={setError} />
     : view === "providers" ? <ProvidersPanel onError={setError} onOpenSession={(key) => { const targetAgent = agentIdFromSessionKey(key); if (targetAgent) setAgentId(targetAgent); setSessionKey(key); setView("conversations"); }} />
+    : view === "cron" ? <CronPanel agents={agents} onError={setError} />
     : view === "vigia" ? <SettingsView agents={agents} vigiaConfig={vigiaConfig} monitorMode={monitorMode} onSaveVigia={saveVigia} />
     : view === "groups" ? <>
       <GroupsPanel
