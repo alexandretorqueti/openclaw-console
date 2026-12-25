@@ -4,9 +4,10 @@
 // (2026-12-06, pedido do Alexandre)
 import { useState } from "react";
 import { Box, Tab, Tabs } from "@mui/material";
-import { MonitorRounded, VolumeUpRounded } from "@mui/icons-material";
+import { MonitorRounded, SecurityRounded, VolumeUpRounded } from "@mui/icons-material";
 import { VigiaPanel } from "./VigiaPanel";
 import { VoicePanel } from "./VoicePanel";
+import { WatchdogPanel } from "./WatchdogPanel";
 import type { VigiaConfig } from "./vigiaConfig";
 import type { ApiAgent } from "./api";
 
@@ -27,9 +28,12 @@ export function SettingsView({ agents, vigiaConfig, monitorMode, onSaveVigia }: 
     >
       <Tab icon={<MonitorRounded fontSize="small" />} iconPosition="start" label="Monitor — vigia" />
       <Tab icon={<VolumeUpRounded fontSize="small" />} iconPosition="start" label="Voz" />
+      <Tab icon={<SecurityRounded fontSize="small" />} iconPosition="start" label="Guardião" />
     </Tabs>
     {tab === 0
       ? <VigiaPanel agents={agents} config={vigiaConfig} monitorMode={monitorMode} onSave={onSaveVigia} />
-      : <VoicePanel />}
+      : tab === 1
+        ? <VoicePanel />
+        : <WatchdogPanel />}
   </Box>;
 }

@@ -624,11 +624,57 @@ export const SessionChangedEventSchema = z.object({
 }).strict();
 export type SessionChangedEvent = z.infer<typeof SessionChangedEventSchema>;
 
+// ── Guardião de execução (watchdog, 2026-12-25) ──────────────────────────────
+// Controle no BFF para dois problemas pedidos pelo Alexandre:
+//  1) loop: o agente repete a MESMA ação (ferramenta + mesmos argumentos)
+//     várias vezes num run, ou entrega o MESMO texto final várias vezes →
+//     o guardião interrompe (chat.abort) e avisa.
+//  2) erro: o run termina em state=error → o guardião manda uma mensagem de
+//     continuação ("Você parou por causa de erro, continue o que estava
+//     fazendo.") para o agente retomar sozinho, com teto de tentativas por
+//     janela para o próprio guardião não virar um loop.
+export const WatchdogConfigSchema = z
+  .object({
+    loopControlEnabled: z.boolean(),
+    loopRepeats: z.number().int().min(2).max(12),
+    errorResumeEnabled: z.boolean(),
+  })
+  .strict();
+export type WatchdogConfig = z.infer<typeof WatchdogConfigSchema>;
+
+export const WatchdogEventSchema = z
+  .object({
+    sessionKey: NonEmptyStringSchema,
+    agentId: z.string().optional(),
+    runId: z.string().optional(),
+    // loop-abort: run interrompido por repetição de ferramenta.
+    // loop-detected: mesmo final repetido (nada a abortar; sinaliza e suprime continuações).
+    // error-resume: continuação automática enviada após erro.
+    // error-resume-skipped: erro ocorreu, mas o guardião decidiu não continuar.
+    action: z.enum(["loop-abort", "loop-detected", "error-resume", "error-resume-skipped"]),
+    reason: NonEmptyStringSchema,
+    at: z.number(),
+  })
+  .strict();
+export type WatchdogEvent = z.infer<typeof WatchdogEventSchema>;
+
+export const WatchdogStateSchema = z
+  .object({
+    config: WatchdogConfigSchema,
+    recent: z.array(WatchdogEventSchema),
+  })
+  .strict();
+export type WatchdogState = z.infer<typeof WatchdogStateSchema>;
+
+export const WatchdogUpdateRequestSchema = WatchdogConfigSchema.partial();
+export type WatchdogUpdateRequest = z.infer<typeof WatchdogUpdateRequestSchema>;
+
 export const ConsoleEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("chat"), data: ChatEventSchema }).strict(),
   z.object({ type: z.literal("activity"), data: ChatActivityEventSchema }).strict(),
   z.object({ type: z.literal("status"), data: GatewayStatusSchema }).strict(),
   z.object({ type: z.literal("sessions"), data: SessionChangedEventSchema }).strict(),
+  z.object({ type: z.literal("watchdog"), data: WatchdogEventSchema }).strict(),
 ]);
 export type ConsoleEvent = z.infer<typeof ConsoleEventSchema>;
 

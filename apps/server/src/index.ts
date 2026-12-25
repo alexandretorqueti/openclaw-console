@@ -20,6 +20,7 @@ import {
   NotificationItemSchema, NotificationsResponseSchema,
   SessionChangedEventSchema, SessionsDescribeQuerySchema, SessionsQuerySchema,
   UpdateAgentContextFilesRequestSchema, UpdateAgentContextFilesResponseSchema, UpdateAgentRequestSchema,
+  WatchdogConfigSchema, WatchdogStateSchema, WatchdogUpdateRequestSchema,
   type GatewayStatus,
 } from "@alexandretorqueti/openclaw-console-contracts";
 import { GatewayClient, type GatewayConnectionStatus, type GatewayEventFrame } from "@alexandretorqueti/openclaw-gateway-client";
@@ -37,6 +38,7 @@ import {
 } from "./whatsapp-channel.js";
 import { buildVramPatch, ollamaModelRef, readNumGpu, shouldApplyVramPatch } from "./vram.js";
 import { providerIdOf, RunActivity } from "./activity.js";
+import { RunWatchdog } from "./watchdog.js";
 import {
   buildModelParamsPatch, classifyProvider, contextFromLaunchArgs, dockerContainerAction, dockerContainerCmd, dockerListContainers, dockerLogsStream,
   formatCmd, lmsLoadedModels, locationFromLaunchArgs, matchContainer, normalizeLmStudioModels, normalizeOpenAiModels, originOf,
@@ -242,7 +244,7 @@ function redactGatewayUrl(value: string) {
   try { const url = new URL(value); url.username = ""; url.password = ""; for (const key of [...url.searchParams.keys()]) if (/token|password|secret|key/i.test(key)) url.searchParams.set(key, "***"); return url.toString(); }
   catch { return "gateway"; }
 }
-function sse(event: "chat" | "activity" | "status" | "sessions" | "model", data: unknown) {
+function sse(event: "chat" | "activity" | "status" | "sessions" | "model" | "watchdog", data: unknown) {
   const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
   for (const client of sseClients) { try { client.write(frame); } catch { sseClients.delete(client); } }
 }
@@ -294,11 +296,11 @@ gateway.on("status", (_connection: GatewayConnectionStatus) => sse("status", sta
 gateway.on("connected", () => { gatewayError = undefined; sse("status", status()); void gateway.request("sessions.subscribe", {}).catch((error: unknown) => { app.log.warn({ err: error }, "failed to subscribe to session changes"); }); });
 gateway.on("error", (error: Error) => { gatewayError = error.message; sse("status", status()); });
 gateway.on("event", (frame: GatewayEventFrame) => {
-  const event = normalizeChatEvent(frame); if (event) { trackChatRun(event); runActivity.noteChat(event); sse("chat", event); }
+  const event = normalizeChatEvent(frame); if (event) { trackChatRun(event); runActivity.noteChat(event); watchdog.noteChat(event); sse("chat", event); }
   // Atividade ao vivo: ferramentas/pensamento chegam como eventos `agent` do
   // Gateway. Sem repassar, o front só os vê quando o histórico é rebuscado no
   // fim da execução (final/aborted/error) ou num F5.
-  const activity = normalizeAgentEvent(frame); if (activity) sse("activity", activity);
+  const activity = normalizeAgentEvent(frame); if (activity) { watchdog.noteActivity(activity); sse("activity", activity); }
   if (frame.event === "sessions.changed") {
     const payload = record(frame.payload);
     // O gateway aninha a sessão em payload.session (buildSessionEventSnapshot /
@@ -327,6 +329,48 @@ function canonicalAgentId(sessionKey: string, fallback?: string) {
   if (!sessionKey.startsWith("agent:")) return fallback;
   return sessionKey.split(":")[1] || fallback;
 }
+
+// ── Guardião de execução (watchdog.ts) ────────────────────────────────────────
+// (1) Interrompe o agente quando ele repete a mesma ação (ferramenta+args) por
+// loopRepeats vezes num run, ou entrega o mesmo texto final repetidas vezes;
+// (2) quando um run morre em state=error, manda "Você parou por causa de erro,
+// continue o que estava fazendo." — com teto de tentativas por janela para o
+// próprio guardião não realimentar o loop. Roda no BFF (não no browser): vale
+// também para runs disparados por voz/CLI/vigia, e sobrevive ao F5.
+// Config persistida em JSON no volume de estado da console (mesma pasta do device.json).
+const watchdogConfigPath = process.env.OPENCLAW_WATCHDOG_CONFIG_PATH?.trim() || "/data/state/watchdog.json";
+const watchdog = new RunWatchdog({
+  abortRun: async ({ sessionKey, agentId, runId }) => {
+    await rpc("chat.abort", { sessionKey, ...(runId ? { runId } : {}), agentId: canonicalAgentId(sessionKey, agentId) });
+  },
+  sendNudge: async ({ sessionKey, agentId, message }) => {
+    // chat.send cru (sem vram/modelRef): usa o modelo atual da própria sessão.
+    await rpc("chat.send", { sessionKey, message, agentId: canonicalAgentId(sessionKey, agentId), idempotencyKey: randomUUID() });
+  },
+  onEvent: (event) => {
+    app.log.info({ watchdog: { sessionKey: event.sessionKey, action: event.action, runId: event.runId } }, "watchdog action");
+    sse("watchdog", event);
+  },
+  log: (level, message, meta) => app.log[level](meta ?? {}, message),
+});
+try {
+  const parsedWatchdogConfig = WatchdogConfigSchema.safeParse(JSON.parse(fs.readFileSync(watchdogConfigPath, "utf8")) as unknown);
+  if (parsedWatchdogConfig.success) watchdog.configure(parsedWatchdogConfig.data);
+} catch {
+  // primeira execução: sem arquivo vale o padrão do módulo watchdog.ts
+}
+app.get("/api/watchdog", async () => WatchdogStateSchema.parse({ config: watchdog.config, recent: watchdog.recent() }));
+app.put("/api/watchdog", async (request) => {
+  const body = parse(WatchdogUpdateRequestSchema, request.body);
+  watchdog.configure(body);
+  try {
+    await fs.promises.mkdir(dirname(watchdogConfigPath), { recursive: true });
+    await fs.promises.writeFile(watchdogConfigPath, JSON.stringify(watchdog.config), "utf8");
+  } catch (error) {
+    app.log.warn({ err: error }, "falha ao persistir a config do guardião");
+  }
+  return WatchdogStateSchema.parse({ config: watchdog.config, recent: watchdog.recent() });
+});
 
 // Checkbox VRAM do chat (apps/server/src/vram.ts): desmarcado fixa num_gpu=0 no
 // modelo Ollama atual do Gateway (hot-reload — o provedor injeta o valor no JSON

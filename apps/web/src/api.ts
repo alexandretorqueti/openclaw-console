@@ -1,7 +1,7 @@
 import { OpenClawConsoleClient } from "@alexandretorqueti/openclaw-console-client";
 import { API_BASE_URL, getStoredToken } from "./auth";
 import type {
-  Agent, AgentContextFile, ChatEvent as ContractChatEvent, ChatActivityEvent as ContractChatActivityEvent, ChatMessage, CronJobCreateRequest, CronJobPatchRequest, GatewayStatus as ContractGatewayStatus, ModelChoice, ModelPreparingEvent, NotificationItem, PatchSessionRequest, ProviderInfo, ProvidersResponse, Session, SessionChangedEvent, SessionSummary,
+  Agent, AgentContextFile, ChatEvent as ContractChatEvent, ChatActivityEvent as ContractChatActivityEvent, ChatMessage, CronJobCreateRequest, CronJobPatchRequest, GatewayStatus as ContractGatewayStatus, ModelChoice, ModelPreparingEvent, NotificationItem, PatchSessionRequest, ProviderInfo, ProvidersResponse, Session, SessionChangedEvent, SessionSummary, WatchdogEvent, WatchdogState, WatchdogUpdateRequest,
 } from "@alexandretorqueti/openclaw-console-contracts";
 
 export type GatewayStatus = ContractGatewayStatus & { serverVersion?: string };
@@ -311,7 +311,9 @@ export const api = {
   cronUpdate: (id: string, patch: CronJobPatchRequest["patch"]) => client.cronUpdate(id, patch),
   cronRemove: (id: string) => client.cronRemove(id),
   cronRunNow: (id: string) => client.cronRunNow(id),
-  events(handlers: { onChat: (event: ChatEvent) => void; onActivity?: (event: ApiActivityEvent) => void; onModel?: (event: ApiModelPreparingEvent) => void; onStatus: (status: GatewayStatus) => void; onSessions: (event: SessionChangedEvent) => void; onOpen?: () => void; onError?: (error: Event | Error) => void }) {
-    return client.subscribeEvents({ onChat: handlers.onChat, onActivity: handlers.onActivity, onModel: handlers.onModel, onStatus: handlers.onStatus, onSessions: handlers.onSessions, onOpen: handlers.onOpen, onError: handlers.onError });
+  watchdog: (): Promise<WatchdogState> => client.getWatchdog(),
+  updateWatchdog: (input: WatchdogUpdateRequest): Promise<WatchdogState> => client.updateWatchdog(input),
+  events(handlers: { onChat: (event: ChatEvent) => void; onActivity?: (event: ApiActivityEvent) => void; onModel?: (event: ApiModelPreparingEvent) => void; onStatus: (status: GatewayStatus) => void; onSessions: (event: SessionChangedEvent) => void; onWatchdog?: (event: WatchdogEvent) => void; onOpen?: () => void; onError?: (error: Event | Error) => void }) {
+    return client.subscribeEvents({ onChat: handlers.onChat, onActivity: handlers.onActivity, onModel: handlers.onModel, onStatus: handlers.onStatus, onSessions: handlers.onSessions, onWatchdog: handlers.onWatchdog, onOpen: handlers.onOpen, onError: handlers.onError });
   },
 };

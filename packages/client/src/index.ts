@@ -34,6 +34,9 @@ import {
   SessionsDescribeResponseSchema,
   SessionsResponseSchema,
   SessionSummariesResponseSchema,
+  WatchdogEventSchema,
+  WatchdogStateSchema,
+  WatchdogUpdateRequestSchema,
   type AgentsResponse,
   type AgentMutationResponse,
   type AgentContextFilesResponse,
@@ -68,6 +71,9 @@ import {
   type SessionsDescribeResponse,
   type SessionsResponse,
   type SessionSummariesResponse,
+  type WatchdogEvent,
+  type WatchdogState,
+  type WatchdogUpdateRequest,
   CronScheduleInputSchema,
   CronJobCreateRequestSchema,
   CronJobPatchRequestSchema,
@@ -97,6 +103,7 @@ export interface ConsoleEventHandlers {
   onModel?: (event: ModelPreparingEvent) => void;
   onStatus?: (status: GatewayStatus) => void;
   onSessions?: (event: SessionChangedEvent) => void;
+  onWatchdog?: (event: WatchdogEvent) => void;
   onOpen?: () => void;
   onError?: (error: Event | Error) => void;
 }
@@ -230,6 +237,15 @@ export class OpenClawConsoleClient {
     return this.mutate<ChatAbortResponse>("POST", "/chat/abort", ChatAbortRequestSchema.parse(request), ChatAbortResponseSchema);
   }
 
+  // Guardião de execução (tela Guardião, 2026-12-25): estado/config do watchdog.
+  getWatchdog(): Promise<WatchdogState> {
+    return this.get<WatchdogState>("/watchdog", WatchdogStateSchema);
+  }
+
+  updateWatchdog(request: WatchdogUpdateRequest): Promise<WatchdogState> {
+    return this.mutate<WatchdogState>("PUT", "/watchdog", WatchdogUpdateRequestSchema.parse(request), WatchdogStateSchema);
+  }
+
   createSession(request: CreateSessionRequest = {}): Promise<SessionMutationResponse> {
     return this.mutate<SessionMutationResponse>(
       "POST",
@@ -282,6 +298,8 @@ export class OpenClawConsoleClient {
       this.handleSseData(event.data, GatewayStatusSchema, handlers.onStatus, handlers.onError);
     const sessions = (event: MessageEvent<string>) =>
       this.handleSseData(event.data, SessionChangedEventSchema, handlers.onSessions, handlers.onError);
+    const watchdog = (event: MessageEvent<string>) =>
+      this.handleSseData(event.data, WatchdogEventSchema, handlers.onWatchdog, handlers.onError);
     const open = () => handlers.onOpen?.();
     const error = (event: Event) => handlers.onError?.(event);
     source.addEventListener("chat", chat as EventListener);
@@ -289,6 +307,7 @@ export class OpenClawConsoleClient {
     source.addEventListener("model", model as EventListener);
     source.addEventListener("status", status as EventListener);
     source.addEventListener("sessions", sessions as EventListener);
+    source.addEventListener("watchdog", watchdog as EventListener);
     source.addEventListener("open", open);
     source.addEventListener("error", error);
     return () => {
@@ -297,6 +316,7 @@ export class OpenClawConsoleClient {
       source.removeEventListener("model", model as EventListener);
       source.removeEventListener("status", status as EventListener);
       source.removeEventListener("sessions", sessions as EventListener);
+      source.removeEventListener("watchdog", watchdog as EventListener);
       source.removeEventListener("open", open);
       source.removeEventListener("error", error);
       source.close();
