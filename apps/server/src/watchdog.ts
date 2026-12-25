@@ -64,6 +64,8 @@ interface SessionState {
   finalLoopFired?: number;
   /** timestamps das continuações automáticas enviadas (janela deslizante) */
   resumeTimes: number[];
+  /** runs que JÁ ganharam final — erro tardio do mesmo run é ruído, não pane */
+  finalRunIds: Set<string>;
   /** runId → tamanho do maior resultado e acumulado do run (xerife de contexto) */
   contextRuns: Map<string, { max: number; total: number }>;
   /** timestamps dos avisos de contexto enviados (janela deslizante) */
@@ -114,7 +116,7 @@ export class RunWatchdog {
   private state(sessionKey: string): SessionState {
     let state = this.sessions.get(sessionKey);
     if (!state) {
-      state = { toolCounts: new Map(), loopFired: new Set(), resumeTimes: [], contextRuns: new Map(), contextTimes: [], suppressed: false };
+      state = { toolCounts: new Map(), loopFired: new Set(), resumeTimes: [], finalRunIds: new Set(), contextRuns: new Map(), contextTimes: [], suppressed: false };
       this.sessions.set(sessionKey, state);
     }
     return state;
@@ -190,6 +192,13 @@ export class RunWatchdog {
       if (event.runId) {
         state.toolCounts.delete(event.runId);
         state.loopFired.delete(event.runId);
+        // lembra o run concluído: o gateway às vezes retransmite um "error" tardio
+        // (limpeza/conexão) DEPOIS do final — isso não é pane.
+        state.finalRunIds.add(event.runId);
+        if (state.finalRunIds.size > 32) {
+          const oldest = state.finalRunIds.values().next().value;
+          if (oldest) state.finalRunIds.delete(oldest);
+        }
       }
       this.maybeContextAdvisory(sessionKey, event.agentId, event.runId, now);
       const text = assistantText(event);
@@ -223,6 +232,21 @@ export class RunWatchdog {
       state.toolCounts.delete(event.runId);
       state.loopFired.delete(event.runId);
     }
+    // Erro que chega DEPOIS do final do mesmo run = ruído de encerramento do
+    // gateway (ex.: falha tardia de limpeza/stream). O agente TERMINOU — não cutucar.
+    if (event.runId && state.finalRunIds.has(event.runId)) {
+      this.emit({
+        sessionKey,
+        ...(event.agentId ? { agentId: event.agentId } : {}),
+        ...(event.runId ? { runId: event.runId } : {}),
+        action: "error-resume-skipped",
+        reason: "ℹ️ Erro chegou depois do final do mesmo run (ruído de encerramento) — o agente não parou, ignoro.",
+        at: now,
+      });
+      return;
+    }
+    // Erros de desconexão/abort também não são pane real (ex.: aba fechada no meio).
+    if (/\babort(ed)?\b/i.test(event.errorMessage ?? "")) return;
     this.maybeContextAdvisory(sessionKey, event.agentId, event.runId, now);
     if (!this.config.errorResumeEnabled) return;
     const kind = event.errorKind;

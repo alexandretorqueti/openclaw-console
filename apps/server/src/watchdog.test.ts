@@ -57,6 +57,24 @@ function chatEvent(state: ChatEvent["state"], extra: Partial<ChatEvent> = {}, ru
 
 const finalWith = (text: string): Partial<ChatEvent> => ({ message: { id: "m1", role: "assistant", content: text } as ChatEvent["message"] });
 
+test("final e depois error no MESMO run = ruído de encerramento → não cutuca (e repeats também não)", () => {
+  const h = harness();
+  h.watchdog.noteChat(chatEvent("final", finalWith("Pronto."), "r1"));
+  h.watchdog.noteChat(chatEvent("error", { errorKind: "unknown" }, "r1"));
+  h.watchdog.noteChat(chatEvent("error", { errorKind: "unknown" }, "r1")); // segundo atraso, idem
+  assert.equal(h.scheduled.length, 0);
+  assert.equal(h.events.filter((event) => event.action === "error-resume-skipped").length, 2);
+});
+
+test("erro SEM final continua cutucando; já erro com 'abort' na mensagem é ignorado", () => {
+  const h = harness();
+  h.watchdog.noteChat(chatEvent("error", { errorKind: "timeout" }, "r5"));
+  assert.equal(h.scheduled.length, 1);
+  const h2 = harness();
+  h2.watchdog.noteChat(chatEvent("error", { errorKind: "unknown", errorMessage: "AbortError: stream aborted" }, "r6"));
+  assert.equal(h2.scheduled.length, 0);
+});
+
 test("loop de ferramentas: aborta no N-ésimo chamado idêntico, uma única vez por run", () => {
   const h = harness();
   h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 1));
