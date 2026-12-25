@@ -6,15 +6,17 @@
 // tela só lê/edita a config e mostra as ações recentes.
 import { useCallback, useEffect, useState } from "react";
 import { Alert, Box, Button, Chip, CircularProgress, Stack, Switch, TextField, Typography } from "@mui/material";
-import { RefreshRounded, SaveRounded } from "@mui/icons-material";
+import { AutoStoriesRounded, RefreshRounded, SaveRounded } from "@mui/icons-material";
 import { api } from "./api";
+import { applyContextDiscipline } from "./contextDiscipline";
 import type { WatchdogEvent, WatchdogState } from "@alexandretorqueti/openclaw-console-contracts";
 
-const ACTION_LABEL: Record<WatchdogEvent["action"], { label: string; color: "error" | "warning" | "success" | "default" }> = {
+const ACTION_LABEL: Record<WatchdogEvent["action"], { label: string; color: "error" | "warning" | "success" | "default" | "info" }> = {
   "loop-abort": { label: "Loop interrompido", color: "error" },
   "loop-detected": { label: "Loop sinalizado", color: "warning" },
   "error-resume": { label: "Continuação enviada", color: "success" },
   "error-resume-skipped": { label: "Continuação pulada", color: "default" },
+  "context-warning": { label: "Contexto podado", color: "info" },
 };
 
 export function WatchdogPanel() {
@@ -23,6 +25,8 @@ export function WatchdogPanel() {
   const [saving, setSaving] = useState(false);
   const [justSaved, setJustSaved] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [disciplineBusy, setDisciplineBusy] = useState(false);
+  const [disciplineResult, setDisciplineResult] = useState("");
   const refresh = useCallback(() => {
     setLoading(true);
     api.watchdog()
@@ -47,6 +51,33 @@ export function WatchdogPanel() {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
+    }
+  };
+  // Insere o bloco de disciplina de contexto no AGENTS.md de todos os agentes
+  // (idempotente: substitui o bloco existente, nunca toca no resto do arquivo).
+  const applyDisciplineAll = async () => {
+    if (!window.confirm("Inserir o bloco de disciplina de contexto no AGENTS.md de TODOS os agentes? O resto do arquivo não é tocado; quem já tem o bloco só é atualizado.")) return;
+    setDisciplineBusy(true);
+    setDisciplineResult("");
+    try {
+      const agents = await api.agents();
+      let updated = 0; let skipped = 0; let failed = 0;
+      for (const agent of agents) {
+        try {
+          const result = await api.agentContextFiles(agent.id);
+          const file = result.files.find((item) => item.name === "AGENTS.md");
+          const current = file?.content ?? "";
+          const next = applyContextDiscipline(current);
+          if (!file?.missing && next === current) { skipped += 1; continue; }
+          await api.updateAgentContextFiles(agent.id, [{ name: "AGENTS.md", content: next }]);
+          updated += 1;
+        } catch { failed += 1; }
+      }
+      setDisciplineResult(`AGENTS.md atualizados: ${updated} · já em dia: ${skipped}${failed ? ` · falhas: ${failed}` : ""}. Vale a partir do próximo contexto carregado por cada agente.`);
+    } catch (err) {
+      setDisciplineResult(err instanceof Error ? `Falha: ${err.message}` : String(err));
+    } finally {
+      setDisciplineBusy(false);
     }
   };
   return <Box className="watchdog-panel" sx={{ maxWidth: { md: 1100 } }}>
@@ -83,6 +114,27 @@ export function WatchdogPanel() {
         <Typography variant="caption" sx={{ color: "text.secondary", display: "block", pl: 6.5, mb: 2.5 }}>
           Manda a mensagem de continuação ~5s após o erro (60s se for limite de requisições do provedor).
         </Typography>
+        <Stack direction="row" spacing={1.5} alignItems="center" sx={{ mb: 1 }}>
+          <Switch checked={state.config.contextGuardEnabled} onChange={(event) => set({ contextGuardEnabled: event.target.checked })} />
+          <Typography sx={{ fontWeight: 600 }}>Xerife de contexto (resultados imensos)</Typography>
+        </Stack>
+        <Stack direction="row" spacing={2} alignItems="center" sx={{ mb: 2, pl: 6.5 }}>
+          <TextField
+            type="number" size="small" label="Limite por resultado (chars)" value={state.config.contextMaxResultChars}
+            onChange={(event) => { const value = Number(event.target.value); if (Number.isInteger(value) && value >= 5_000 && value <= 500_000) set({ contextMaxResultChars: value }); }}
+            inputProps={{ min: 5_000, max: 500_000, step: 5_000 }} sx={{ width: 260 }}
+          />
+          <Typography variant="caption" sx={{ color: "text.secondary" }}>Um resultado acima disso (ou 3× somado no run) faz o guardião mandar uma repreensão de disciplina (1× por 10 min).</Typography>
+        </Stack>
+        <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 1 }}>
+          <Button variant="outlined" color="secondary" startIcon={disciplineBusy ? <CircularProgress size={16} /> : <AutoStoriesRounded />} onClick={() => void applyDisciplineAll()} disabled={disciplineBusy}>
+            Disciplina de contexto em todos os agentes
+          </Button>
+        </Stack>
+        <Typography variant="caption" sx={{ color: "text.secondary", display: "block", mb: 1 }}>
+          Escreve o bloco de regras (ler em janelas, testes com tail/grep, nunca despejo) no fim do AGENTS.md de cada agente — o mesmo conteúdo do botão do editor de agentes.
+        </Typography>
+        {disciplineResult && <Alert severity="success" sx={{ mb: 2 }} onClose={() => setDisciplineResult("")}>{disciplineResult}</Alert>}
         <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 3 }}>
           <Button variant="contained" startIcon={saving ? <CircularProgress size={16} color="inherit" /> : <SaveRounded />} onClick={() => void save()} disabled={saving}>Salvar</Button>
           <Button startIcon={<RefreshRounded />} onClick={refresh} disabled={loading}>Atualizar</Button>

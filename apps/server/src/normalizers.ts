@@ -467,6 +467,7 @@ export function normalizeAgentEvent(frame: GatewayEventFrame): ChatActivityEvent
   const agentId = text(payload.agentId);
   const seq = number(payload.seq) ?? frame.seq ?? 0;
   let message: ChatMessage | undefined;
+  let resultChars: number | undefined;
   if (stream === "tool") {
     const phase = text(data.phase)?.toLowerCase();
     const name = text(data.name) ?? text(data.toolName) ?? "ferramenta";
@@ -484,6 +485,12 @@ export function normalizeAgentEvent(frame: GatewayEventFrame): ChatActivityEvent
         id, role: "tool", content: liveResultText(data.result),
         status: bool(data.isError) ? "error" : "completed", toolName: name, runId, createdAt: ts,
       };
+      // Tamanho real do resultado (antes do truncamento de exibição) — sinal
+      // p/ o guardião detectar "arquivo inteiro/test sem filtro no contexto".
+      const rawResult = data.result;
+      resultChars = typeof rawResult === "string" ? rawResult.length : (() => {
+        try { return JSON.stringify(rawResult ?? "").length; } catch { return 0; }
+      })();
     }
   } else if (stream === "thinking") {
     const thinking = text(data.text);
@@ -492,6 +499,7 @@ export function normalizeAgentEvent(frame: GatewayEventFrame): ChatActivityEvent
   if (!message) return undefined;
   const parsed = ChatActivityEventSchema.safeParse({
     runId, sessionKey, ...(agentId ? { agentId } : {}), seq, message,
+    ...(resultChars !== undefined ? { resultChars } : {}),
   });
   return parsed.success ? parsed.data : undefined;
 }

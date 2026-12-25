@@ -20,10 +20,17 @@ import type { ChatActivityEvent, ChatEvent, WatchdogConfig, WatchdogEvent } from
 
 export const WATCHDOG_NUDGE_TEXT = "Você parou por causa de erro, continue o que estava fazendo.";
 
+// Mensagem de disciplina de contexto (pedido do Alexandre 2026-12-25: "muita vez
+// o modelo carrega resultados imensos de teste no contexto e arquivos
+// inteiros desnecessariamente").
+export const WATCHDOG_CONTEXT_TEXT = "Atenção: seu último run despejou resultados imensos no contexto. Daqui pra frente: (1) nunca leia arquivos inteiros \"para conhecer\" — localize com rg/grep e leia janelas de ~40–80 linhas; (2) rode testes/builds filtrados (ex.: `... 2>&1 | tail -n 60`, `grep -E 'FAIL|Error' -m 20`); (3) se um comando for retornar muito, corte com head/tail/wc antes; (4) resuma em poucas linhas o resultado grande que já chegou e NÃO repita a coleta. Continue o que estava fazendo seguindo essas regras.";
+
 export const DEFAULT_WATCHDOG_CONFIG: WatchdogConfig = {
   loopControlEnabled: true,
   loopRepeats: 3,
   errorResumeEnabled: true,
+  contextGuardEnabled: true,
+  contextMaxResultChars: 20_000,
 };
 
 const RESUME_WINDOW_MS = 10 * 60_000;   // janela deslizante de tentativas por sessão
@@ -33,6 +40,9 @@ const RESUME_DELAY_RATE_LIMIT_MS = 60_000; // rate limit precisa de respiro maio
 const FINAL_LOOP_WINDOW_MS = 15 * 60_000; // janela p/ detectar finals idênticos repetidos
 const SIGNATURE_LIMIT = 400;             // chars da assinatura ferramenta+args
 const RECENT_RING = 30;                  // eventos recentes expostos na UI
+const CONTEXT_WINDOW_MS = 10 * 60_000;   // janela p/ aviso de contexto (1 por sessão)
+const CONTEXT_ADVISORY_DELAY_MS = 3_000; // respiro antes de cutucar
+const CONTEXT_RUN_FACTOR = 3;            // acumulado do run = 3× o limite de um resultado
 
 export interface WatchdogDeps {
   abortRun: (input: { sessionKey: string; agentId?: string; runId?: string }) => Promise<void>;
@@ -54,8 +64,16 @@ interface SessionState {
   finalLoopFired?: number;
   /** timestamps das continuações automáticas enviadas (janela deslizante) */
   resumeTimes: number[];
+  /** runId → tamanho do maior resultado e acumulado do run (xerife de contexto) */
+  contextRuns: Map<string, { max: number; total: number }>;
+  /** timestamps dos avisos de contexto enviados (janela deslizante) */
+  contextTimes: number[];
   /** true enquanto a sessão mostra loop de finals iguais → suprime resume */
   suppressed: boolean;
+}
+
+function formatChars(value: number): string {
+  return value >= 1_000 ? `${Math.round(value / 1_000)} mil` : String(value);
 }
 
 function normalizeSignature(value: string): string {
@@ -96,7 +114,7 @@ export class RunWatchdog {
   private state(sessionKey: string): SessionState {
     let state = this.sessions.get(sessionKey);
     if (!state) {
-      state = { toolCounts: new Map(), loopFired: new Set(), resumeTimes: [], suppressed: false };
+      state = { toolCounts: new Map(), loopFired: new Set(), resumeTimes: [], contextRuns: new Map(), contextTimes: [], suppressed: false };
       this.sessions.set(sessionKey, state);
     }
     return state;
@@ -112,10 +130,18 @@ export class RunWatchdog {
     }
   }
 
-  /** Ferramentas chamadas (eventos de atividade): detecta repetição exata no run. */
+  /** Ferramentas chamadas (eventos de atividade): loops e resultados imensos. */
   noteActivity(event: ChatActivityEvent, now = Date.now()): void {
-    if (!this.config.loopControlEnabled) return;
     const message = event.message;
+    // Xerife de contexto: mede os RESULTADOS de ferramenta (completed/error) do run.
+    if (this.config.contextGuardEnabled && message.role === "tool" && (message.status === "completed" || message.status === "error")) {
+      const chars = event.resultChars ?? (message.content ?? "").length;
+      const stats = this.state(event.sessionKey).contextRuns.get(event.runId) ?? { max: 0, total: 0 };
+      stats.total += chars;
+      stats.max = Math.max(stats.max, chars);
+      this.state(event.sessionKey).contextRuns.set(event.runId, stats);
+    }
+    if (!this.config.loopControlEnabled) return;
     if (message.role !== "tool" || message.status !== "requested") return;
     const toolName = (message.toolName ?? "").trim();
     if (!toolName) return;
@@ -165,6 +191,7 @@ export class RunWatchdog {
         state.toolCounts.delete(event.runId);
         state.loopFired.delete(event.runId);
       }
+      this.maybeContextAdvisory(sessionKey, event.agentId, event.runId, now);
       const text = assistantText(event);
       if (text) {
         const hash = hashText(normalizeSignature(text));
@@ -196,6 +223,7 @@ export class RunWatchdog {
       state.toolCounts.delete(event.runId);
       state.loopFired.delete(event.runId);
     }
+    this.maybeContextAdvisory(sessionKey, event.agentId, event.runId, now);
     if (!this.config.errorResumeEnabled) return;
     const kind = event.errorKind;
     if (kind === "context_length") {
@@ -238,6 +266,33 @@ export class RunWatchdog {
       ...(event.runId ? { runId: event.runId } : {}),
       action: "error-resume",
       reason: `♻️ Agente parou por erro (${kind ?? "desconhecido"}); vou continuar cutucando em ${Math.round(delayMs / 1000)}s: "${WATCHDOG_NUDGE_TEXT}"`,
+      at: now,
+    });
+  }
+
+  /** Run terminou com resultados imensos? Manda disciplina de contexto (1×/10min). */
+  private maybeContextAdvisory(sessionKey: string, agentId: string | undefined, runId: string | undefined, now: number): void {
+    const state = this.state(sessionKey);
+    const stats = runId ? state.contextRuns.get(runId) : undefined;
+    if (runId) state.contextRuns.delete(runId);
+    if (!this.config.contextGuardEnabled || !stats) return;
+    const threshold = this.config.contextMaxResultChars;
+    if (stats.max < threshold && stats.total < threshold * CONTEXT_RUN_FACTOR) return;
+    state.contextTimes = state.contextTimes.filter((at) => now - at <= CONTEXT_WINDOW_MS);
+    if (state.contextTimes.length >= 1) return; // um aviso por janela
+    state.contextTimes.push(now);
+    const schedule = this.deps.timer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
+    schedule(() => {
+      void this.deps.sendNudge({ sessionKey, ...(agentId ? { agentId } : {}), message: WATCHDOG_CONTEXT_TEXT })
+        .then(() => this.deps.log("info", "watchdog sent context-discipline advisory", { sessionKey }))
+        .catch((error: unknown) => this.deps.log("warn", "watchdog context advisory failed", { err: String(error), sessionKey }));
+    }, CONTEXT_ADVISORY_DELAY_MS);
+    this.emit({
+      sessionKey,
+      ...(agentId ? { agentId } : {}),
+      ...(runId ? { runId } : {}),
+      action: "context-warning",
+      reason: `📏 Run com resultados imensos no contexto (maior ~${formatChars(stats.max)} chars, total ~${formatChars(stats.total)}). Enviei disciplina de contexto ao agente.`,
       at: now,
     });
   }

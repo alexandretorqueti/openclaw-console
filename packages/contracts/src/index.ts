@@ -258,6 +258,9 @@ export const ChatActivityEventSchema = z
     agentId: z.string().optional(),
     seq: z.number().int().nonnegative(),
     message: ChatMessageSchema,
+    // Tamanho REAL (chars) do resultado de ferramenta antes do truncamento de
+    // exibição — usado pelo guardião p/ detectar "resultado imenso no contexto".
+    resultChars: z.number().int().nonnegative().optional(),
   })
   .strict();
 export type ChatActivityEvent = z.infer<typeof ChatActivityEventSchema>;
@@ -638,6 +641,10 @@ export const WatchdogConfigSchema = z
     loopControlEnabled: z.boolean(),
     loopRepeats: z.number().int().min(2).max(12),
     errorResumeEnabled: z.boolean(),
+    // "xerife do contexto": avisa o agente quando um run despeja resultados
+    // imensos (arquivos inteiros/testes sem filtro) na conversa.
+    contextGuardEnabled: z.boolean(),
+    contextMaxResultChars: z.number().int().min(5_000).max(500_000),
   })
   .strict();
 export type WatchdogConfig = z.infer<typeof WatchdogConfigSchema>;
@@ -651,7 +658,7 @@ export const WatchdogEventSchema = z
     // loop-detected: mesmo final repetido (nada a abortar; sinaliza e suprime continuações).
     // error-resume: continuação automática enviada após erro.
     // error-resume-skipped: erro ocorreu, mas o guardião decidiu não continuar.
-    action: z.enum(["loop-abort", "loop-detected", "error-resume", "error-resume-skipped"]),
+    action: z.enum(["loop-abort", "loop-detected", "error-resume", "error-resume-skipped", "context-warning"]),
     reason: NonEmptyStringSchema,
     at: z.number(),
   })

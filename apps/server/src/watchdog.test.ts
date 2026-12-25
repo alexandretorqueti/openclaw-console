@@ -35,7 +35,14 @@ function harness(overrides?: Partial<WatchdogConfigLike>): Harness {
   };
 }
 
-type WatchdogConfigLike = { loopControlEnabled: boolean; loopRepeats: number; errorResumeEnabled: boolean };
+type WatchdogConfigLike = { loopControlEnabled: boolean; loopRepeats: number; errorResumeEnabled: boolean; contextGuardEnabled: boolean; contextMaxResultChars: number };
+
+function resultEvent(runId: string, chars: number): ChatActivityEvent {
+  return {
+    runId, sessionKey: KEY, seq: 1, resultChars: chars,
+    message: { id: `live-tool-${runId}-${chars}`, role: "tool", content: "saida", status: "completed", toolName: "exec", runId },
+  } as ChatActivityEvent;
+}
 
 function toolEvent(runId: string, toolName: string, args: string, seq = 1): ChatActivityEvent {
   return {
@@ -128,6 +135,44 @@ test("config desligada: nem abort, nem nudge", () => {
   for (let i = 1; i <= 4; i += 1) h.watchdog.noteActivity(toolEvent("r1", "exec", "mesmo-cmd", i));
   h.watchdog.noteChat(chatEvent("error", {}, "r1"));
   assert.equal(h.aborts.length, 0);
+  assert.equal(h.scheduled.length, 0);
+});
+
+test("xerife de contexto: resultado imenso no run → uma repreensão por janela, com a mensagem certa", () => {
+  const h = harness();
+  h.watchdog.noteActivity(resultEvent("r1", 25_000));
+  h.watchdog.noteChat(chatEvent("final", finalWith("Pronto."), "r1"));
+  assert.equal(h.scheduled.length, 1);
+  assert.equal(h.events.some((event) => event.action === "context-warning"), true);
+  h.runScheduled();
+  assert.match(h.nudges[0] ?? "", /imensos|rg\/grep|tail/i);
+  // segundo run grande na janela (10 min): silenciado
+  h.watchdog.noteActivity(resultEvent("r2", 40_000));
+  h.watchdog.noteChat(chatEvent("final", finalWith("De novo."), "r2"));
+  assert.equal(h.scheduled.length, 0);
+});
+
+test("xerife de contexto: resultados pequenos não disparam; acumulado no run dispara", () => {
+  const h = harness();
+  h.watchdog.noteActivity(resultEvent("r1", 3_000));
+  h.watchdog.noteChat(chatEvent("final", finalWith("ok."), "r1"));
+  assert.equal(h.scheduled.length, 0);
+  for (let i = 0; i < 12; i += 1) h.watchdog.noteActivity({ ...resultEvent("r2", 5_000), message: { ...resultEvent("r2", 5_000).message, id: `t${i}` } });
+  h.watchdog.noteChat(chatEvent("final", finalWith("ok tambem."), "r2"));
+  assert.equal(h.scheduled.length, 1); // 60k acumulado = 3× o limite de 20k
+});
+
+test("xerife desligado na config: nada de repreensão", () => {
+  const h = harness({ contextGuardEnabled: false });
+  h.watchdog.noteActivity(resultEvent("r1", 300_000));
+  h.watchdog.noteChat(chatEvent("final", finalWith("Pronto."), "r1"));
+  assert.equal(h.scheduled.length, 0);
+});
+
+test("aborted (ex.: loop-abort do próprio guardião) não ganha dupla mensagem de contexto", () => {
+  const h = harness();
+  h.watchdog.noteActivity(resultEvent("r1", 90_000));
+  h.watchdog.noteChat(chatEvent("aborted", {}, "r1"));
   assert.equal(h.scheduled.length, 0);
 });
 
