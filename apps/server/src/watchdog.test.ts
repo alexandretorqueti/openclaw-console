@@ -103,13 +103,12 @@ test("sem argumentos não conta (evita falso positivo)", () => {
   assert.equal(h.aborts.length, 0);
 });
 
-test("process poll repetido é espera legítima e NÃO aborta (outro tool igual continua abortando)", () => {
+test("process nunca conta como loop (espera/sondagem legítima; casos 26/12)", () => {
   const h = harness();
-  for (let i = 1; i <= 4; i += 1) h.watchdog.noteActivity(toolEvent("r1", "process", '{"action":"poll","sessionId":"tender-lagoon","timeout":30000}', i));
+  for (let i = 1; i <= 4; i += 1) h.watchdog.noteActivity(toolEvent("r1", "process", '{"action":"poll","sessionId":"tide-glade","timeout":30000}', i));
   assert.equal(h.aborts.length, 0);
-  // regressão: o resto do `process` (ex.: send/kill repetidos) continua contando
-  for (let i = 1; i <= 3; i += 1) h.watchdog.noteActivity(toolEvent("r1", "process", '{"action":"kill","sessionId":"x"}', i));
-  assert.equal(h.aborts.length, 1);
+  for (let i = 1; i <= 4; i += 1) h.watchdog.noteActivity(toolEvent("r1", "process", '{"action":"log","sessionId":"tide-glade"}', i + 10));
+  assert.equal(h.aborts.length, 0);
 });
 
 test("erro agenda continuação com a frase pedida; rate_limit espera mais", () => {
@@ -218,4 +217,39 @@ test("finals idênticos repetidos → loop-detected e supressão de continuaçõ
   h.watchdog.noteChat(chatEvent("final", finalWith("Agora sim, outro conteúdo!"), "r5"));
   h.watchdog.noteChat(chatEvent("error", {}, "r6"));
   assert.equal(h.scheduled.length, 1);
+});
+
+// ── Evidência de saída (meta colidente do Gateway 2026.7.1) ──
+function reqWithId(runId: string, toolName: string, args: string, id: string): ChatActivityEvent {
+  return { runId, sessionKey: KEY, seq: 1,
+    message: { id, role: "tool", content: `${toolName}\n${args}`, status: "requested", toolName, runId } } as ChatActivityEvent;
+}
+function doneWithId(runId: string, toolName: string, id: string, output: string): ChatActivityEvent {
+  return { runId, sessionKey: KEY, seq: 1, resultChars: output.length,
+    message: { id, role: "tool", content: output, status: "completed", toolName, runId } } as ChatActivityEvent;
+}
+
+test("assinaturas colidentes com SAÍDAS DIFERENTES = trabalhando, não aborta (sessão motor, 26/12)", () => {
+  const h = harness();
+  // mesmo prefixo longo (meta ~64 chars idêntico) → mesma assinatura; resultados mudam
+  const args = 'cd /data/workspace/projects/codigofonte/biblioteca-global/projects/gerenteagentes/motor-v3/src; grep -n "X" a.ts';
+  h.watchdog.noteActivity(reqWithId("r1", "exec", args, "c1"));
+  h.watchdog.noteActivity(doneWithId("r1", "exec", "c1", "resultado 1"));
+  h.watchdog.noteActivity(reqWithId("r1", "exec", args, "c2"));
+  h.watchdog.noteActivity(doneWithId("r1", "exec", "c2", "resultado 2"));
+  h.watchdog.noteActivity(reqWithId("r1", "exec", args, "c3"));
+  h.watchdog.noteActivity(doneWithId("r1", "exec", "c3", "resultado 3"));
+  h.watchdog.noteActivity(reqWithId("r1", "exec", args, "c4"));
+  assert.equal(h.aborts.length, 0);
+});
+
+test("repetição com SAÍDAS IDÊNTICAS aborta na terceira (loop de verdade)", () => {
+  const h = harness();
+  const args = 'cd /data/workspace/projects/codigofonte/biblioteca-global/projects/gerenteagentes/motor-v3/src; grep -n "X" a.ts';
+  h.watchdog.noteActivity(reqWithId("r1", "exec", args, "c1"));
+  h.watchdog.noteActivity(doneWithId("r1", "exec", "c1", "mesma saida"));
+  h.watchdog.noteActivity(reqWithId("r1", "exec", args, "c2"));
+  h.watchdog.noteActivity(doneWithId("r1", "exec", "c2", "mesma saida"));
+  h.watchdog.noteActivity(reqWithId("r1", "exec", args, "c3"));
+  assert.equal(h.aborts.length, 1);
 });

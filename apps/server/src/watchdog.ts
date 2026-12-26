@@ -56,6 +56,10 @@ export interface WatchdogDeps {
 interface SessionState {
   /** runId → (assinatura ferramenta+args → repetições) */
   toolCounts: Map<string, Map<string, number>>;
+  /** runId → (callId → assinatura) para o resultado do command_output achar a chamada */
+  callSignatures: Map<string, Map<string, string>>;
+  /** runId → (assinatura → hashes das últimas saídas) — evidência de progresso real */
+  runOutputs: Map<string, Map<string, string[]>>;
   /** runs já abortados por loop (dispara uma vez por run) */
   loopFired: Set<string>;
   /** hash do último final + quando ocorreu + quantas vezes seguidas */
@@ -116,7 +120,7 @@ export class RunWatchdog {
   private state(sessionKey: string): SessionState {
     let state = this.sessions.get(sessionKey);
     if (!state) {
-      state = { toolCounts: new Map(), loopFired: new Set(), resumeTimes: [], finalRunIds: new Set(), contextRuns: new Map(), contextTimes: [], suppressed: false };
+      state = { toolCounts: new Map(), callSignatures: new Map(), runOutputs: new Map(), loopFired: new Set(), resumeTimes: [], finalRunIds: new Set(), contextRuns: new Map(), contextTimes: [], suppressed: false };
       this.sessions.set(sessionKey, state);
     }
     return state;
@@ -144,26 +148,59 @@ export class RunWatchdog {
       this.state(event.sessionKey).contextRuns.set(event.runId, stats);
     }
     if (!this.config.loopControlEnabled) return;
-    if (message.role !== "tool" || message.status !== "requested") return;
+    if (message.role !== "tool") return;
+    const state = this.state(event.sessionKey);
+    // ── Saída como evidência: registramos o hash do resultado de cada chamada-shell
+    // concluída (só command_output traz resultChars). Repetição de SAÍDA é o que
+    // distingue loop de trabalho real — o `meta` do Gateway (~64 chars) colide em
+    // caminhos longos com prefixo igual e abortou a sessão 'motor' 3× (26/12 15:40).
+    if (message.status === "completed" || message.status === "error") {
+      if (event.resultChars === undefined || !message.id) return;
+      const signature = state.callSignatures.get(event.runId)?.get(message.id);
+      if (!signature) return;
+      const outputs = state.runOutputs.get(event.runId) ?? new Map<string, string[]>();
+      const hashes = outputs.get(signature) ?? [];
+      hashes.push(hashText(message.content ?? ""));
+      if (hashes.length > 4) hashes.shift();
+      outputs.set(signature, hashes);
+      state.runOutputs.set(event.runId, outputs);
+      return;
+    }
+    if (message.status !== "requested") return;
     const toolName = (message.toolName ?? "").trim();
     if (!toolName) return;
     // args = conteúdo após a primeira linha (o normalizador monta "nome\nargs").
     const args = (message.content ?? "").slice(toolName.length).trim();
     if (!args) return; // sem argumentos não há sinal confiável de repetição
-    // `process poll` é ESPERA declarada por processo em segundo plano — repetir
-    // com os mesmos args é comportamento normal (polls de 30s ≠ loop). Contar
-    // como loop abortou o técnico-universal no meio de uma espera legítima (26/12).
-    if (toolName.toLowerCase() === "process" && /\bpoll\b/i.test(args)) return;
+    // `process` é o tool de ESPERA/sondagem de background (poll/log/list) — repetir é
+    // o padrão NORMAL de monitorar. Dois falsos positivos hoje abortaram sessões vivas:
+    // técnico-universal (10:51, polls idênticos) e 'motor' (18:35, polls com timeouts
+    // DIFERENTES que colidem no `meta` humanizado de ~64 chars do Gateway). O detector
+    // interno do Gateway e o detector de finals idênticos seguem cobrindo loops reais.
+    if (toolName.toLowerCase() === "process") return;
     const signature = `${toolName.toLowerCase()}|${normalizeSignature(args)}`;
-    const state = this.state(event.sessionKey);
+    if (message.id) {
+      const calls = state.callSignatures.get(event.runId) ?? new Map<string, string>();
+      calls.set(message.id, signature);
+      const firstKey = calls.keys().next().value;
+      if (calls.size > 300 && firstKey !== undefined) calls.delete(firstKey);
+      state.callSignatures.set(event.runId, calls);
+    }
     const bySignature = state.toolCounts.get(event.runId) ?? new Map<string, number>();
     const count = (bySignature.get(signature) ?? 0) + 1;
     bySignature.set(signature, count);
     state.toolCounts.set(event.runId, bySignature);
     if (count < this.config.loopRepeats) return;
     if (state.loopFired.has(event.runId)) return; // já abortou este run
+    // Evidência de progresso: as últimas SAÍDAS desta assinatura foram DIFERENTES?
+    // Então o agente está trabalhando (ex.: greps na mesma pasta, arquivos que
+    // mudaram) apesar das assinaturas colidentes — não aborta.
+    const outputs = state.runOutputs.get(event.runId)?.get(signature);
+    if (outputs && outputs.length >= 2 && outputs[outputs.length - 1] !== outputs[outputs.length - 2]) return;
     state.loopFired.add(event.runId);
     state.toolCounts.delete(event.runId);
+    state.runOutputs.delete(event.runId);
+    state.callSignatures.delete(event.runId);
     const reason = `🛑 Loop interrompido: ${toolName} chamado ${count}× com os mesmos argumentos.`;
     this.emit({
       sessionKey: event.sessionKey,
@@ -188,6 +225,8 @@ export class RunWatchdog {
       if (event.runId) {
         state.toolCounts.delete(event.runId);
         state.loopFired.delete(event.runId);
+        state.runOutputs.delete(event.runId);
+        state.callSignatures.delete(event.runId);
       }
       return;
     }
@@ -196,6 +235,8 @@ export class RunWatchdog {
       if (event.runId) {
         state.toolCounts.delete(event.runId);
         state.loopFired.delete(event.runId);
+        state.runOutputs.delete(event.runId);
+        state.callSignatures.delete(event.runId);
         // lembra o run concluído: o gateway às vezes retransmite um "error" tardio
         // (limpeza/conexão) DEPOIS do final — isso não é pane.
         state.finalRunIds.add(event.runId);
