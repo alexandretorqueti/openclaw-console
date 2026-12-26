@@ -197,6 +197,11 @@ export class RunWatchdog {
     // mudaram) apesar das assinaturas colidentes — não aborta.
     const outputs = state.runOutputs.get(event.runId)?.get(signature);
     if (outputs && outputs.length >= 2 && outputs[outputs.length - 1] !== outputs[outputs.length - 2]) return;
+    // Ferramentas SEM saída no stream ao vivo (edit/write/browser): não há
+    // evidência de progresso disponível, e a colisão de `meta` é a NORMA (mesmo
+    // arquivo → mesmo prefixo de ~64 chars). Abar maior antes de cortar (26/12,
+    // 'motor' abortada por 3 edits colidentes às 17:12).
+    if ((!outputs || outputs.length < 2) && count < this.config.loopRepeats * 2) return;
     state.loopFired.add(event.runId);
     state.toolCounts.delete(event.runId);
     state.runOutputs.delete(event.runId);

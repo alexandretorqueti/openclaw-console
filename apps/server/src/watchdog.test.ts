@@ -75,17 +75,23 @@ test("erro SEM final continua cutucando; já erro com 'abort' na mensagem é ign
   assert.equal(h2.scheduled.length, 0);
 });
 
-test("loop de ferramentas: aborta no N-ésimo chamado idêntico, uma única vez por run", () => {
+test("sem evidência de saída: barra maior (2×N) e aborta uma única vez por run", () => {
   const h = harness();
   h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 1));
   h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 2));
   assert.equal(h.aborts.length, 0);
+  // sem command_output não há prova de estagnação: 3× NÃO basta mais (colisão de meta)
   h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 3));
+  assert.equal(h.aborts.length, 0);
+  h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 4));
+  h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 5));
+  assert.equal(h.aborts.length, 0);
+  h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 6));
   assert.equal(h.aborts.length, 1);
   assert.equal(h.aborts[0]!.runId, "r1");
   assert.equal(h.events[0]?.action, "loop-abort");
-  // quarta repetição não reaborta o mesmo run
-  h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 4));
+  // sétima repetição não reaborta o mesmo run
+  h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 7));
   assert.equal(h.aborts.length, 1);
 });
 
