@@ -515,20 +515,22 @@ export function normalizeAgentEvent(frame: GatewayEventFrame): ChatActivityEvent
     // id do card da tool faz upsert no front e devolve o `resultChars` que o
     // xerife de contexto usa.
     const phase = text(data.phase)?.toLowerCase();
-    const name = text(data.name) ?? text(data.toolName) ?? "ferramenta";
+    // command_output NÃO traz `name`; não fabricar "ferramenta" no upsert — o
+    // card já foi criado pelo item(start) com o nome real.
+    const name = text(data.name) ?? text(data.toolName) ?? "";
     const toolCallId = text(data.toolCallId) ?? text(data.itemId)?.replace(/^[^:]+:/, "") ?? `${runId}:${seq}`;
     if (phase === "end") {
       const rawOutput = data.output;
       message = {
         id: `live-tool-${toolCallId}`, role: "tool", content: liveResultText(rawOutput),
-        status: bool(data.isError) || text(data.status)?.toLowerCase() === "error" ? "error" : "completed", toolName: name, runId, createdAt: ts,
+        status: bool(data.isError) || text(data.status)?.toLowerCase() === "error" ? "error" : "completed", ...(name ? { toolName: name } : {}), runId, createdAt: ts,
       };
       resultChars = typeof rawOutput === "string" ? rawOutput.length : (() => {
         try { return JSON.stringify(rawOutput ?? "").length; } catch { return 0; }
       })();
     } else if (phase === "delta" && data.output !== undefined) {
       // Progresso ao vivo do comando (equivalente ao antigo tool/update).
-      message = { id: `live-tool-${toolCallId}`, role: "tool", content: liveResultText(data.output), status: "running", toolName: name, runId, createdAt: ts };
+      message = { id: `live-tool-${toolCallId}`, role: "tool", content: liveResultText(data.output), status: "running", ...(name ? { toolName: name } : {}), runId, createdAt: ts };
     }
   } else if (stream === "thinking") {
     const thinking = text(data.text);
