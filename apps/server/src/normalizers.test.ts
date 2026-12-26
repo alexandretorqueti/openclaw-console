@@ -590,3 +590,35 @@ test("preserva fragmentos vazios/whitespace sem colapsar palavras e mantém tool
   assert.equal(history.messages[0]?.content, "Primeira linha\nsegunda linha");
   assert.equal(history.messages[1]?.content, "saída-a\nsaída-b");
 });
+
+// ── Gateway 2026.7.1: turno incompleto por teto de saída (stopReason=length) ──
+// Chega como chat/state=error SEM errorKind (ou "unknown"); o watchdog cutucava
+// "continue" 2× à toa (task-p2-1359, 26/12). Classificar como context_length.
+test("erro com stopReason=length sem errorKind vira context_length", () => {
+  const out = normalizeChatEvent({
+    type: "event", event: "chat",
+    payload: {
+      state: "error", runId: "run-length", sessionKey: "agent:programador-senior:dev-x",
+      stopReason: "length", errorMessage: "⚠️ Agent couldn't generate a response. Please try again.",
+    },
+  });
+  assert.equal(out?.state, "error");
+  assert.equal((out as { errorKind?: string }).errorKind, "context_length");
+});
+
+test("errorKind declarado tem prioridade sobre o palpite do stopReason", () => {
+  const out = normalizeChatEvent({
+    type: "event", event: "chat",
+    payload: { state: "error", runId: "run-timeout", sessionKey: "agent:x:y", stopReason: "length", errorKind: "timeout" },
+  });
+  assert.equal((out as { errorKind?: string }).errorKind, "timeout");
+});
+
+test("erro sem stopReason=length mantém unknown/ausente", () => {
+  const out = normalizeChatEvent({
+    type: "event", event: "chat",
+    payload: { state: "error", runId: "run-e", sessionKey: "agent:x:y", errorMessage: "boom" },
+  });
+  const kind = (out as { errorKind?: string }).errorKind;
+  assert.ok(kind === undefined || kind === "unknown");
+});

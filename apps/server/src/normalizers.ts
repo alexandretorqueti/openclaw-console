@@ -549,14 +549,24 @@ export function normalizeChatEvent(frame: GatewayEventFrame): ChatEvent | undefi
   const payload = record(frame.payload); const state = text(payload.state);
   if (!state || !["delta", "final", "aborted", "error"].includes(state)) return undefined;
   const message = payload.message === undefined ? undefined : normalizeMessage(payload.message);
+  const stopReasonOut = ["final", "aborted", "error"].includes(state) ? text(payload.stopReason) : undefined;
+  const declaredErrorKind = ["refusal", "timeout", "rate_limit", "context_length", "unknown"].includes(String(payload.errorKind))
+    ? String(payload.errorKind)
+    : undefined;
+  // Gateway 2026.7.1 marca turno incompleto por teto de saída como stopReason="length"
+  // sem errorKind (ou "unknown"). Cutucar "continue" não resolve limite de tamanho —
+  // classifica como context_length para o watchdog pular a continuação e logar o motivo.
+  const errorKindOut = state === "error"
+    ? (declaredErrorKind && declaredErrorKind !== "unknown" ? declaredErrorKind : stopReasonOut === "length" ? "context_length" : declaredErrorKind)
+    : undefined;
   const candidate = {
     runId: text(payload.runId), sessionKey: text(payload.sessionKey), agentId: text(payload.agentId),
     seq: number(payload.seq) ?? frame.seq ?? 0, state,
     ...(message ? { message } : {}),
     ...(state === "delta" ? { deltaText: typeof payload.deltaText === "string" ? payload.deltaText : "", replace: bool(payload.replace) } : {}),
-    ...(["final", "aborted", "error"].includes(state) ? { stopReason: text(payload.stopReason) } : {}),
+    ...(stopReasonOut !== undefined ? { stopReason: stopReasonOut } : {}),
     ...(["aborted", "error"].includes(state) ? { errorMessage: text(payload.errorMessage) } : {}),
-    ...(state === "error" && ["refusal", "timeout", "rate_limit", "context_length", "unknown"].includes(String(payload.errorKind)) ? { errorKind: payload.errorKind } : {}),
+    ...(errorKindOut ? { errorKind: errorKindOut } : {}),
   };
   const parsed = ChatEventSchema.safeParse(candidate);
   return parsed.success ? parsed.data : undefined;
