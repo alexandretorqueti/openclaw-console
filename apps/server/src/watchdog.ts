@@ -150,6 +150,10 @@ export class RunWatchdog {
     // args = conteúdo após a primeira linha (o normalizador monta "nome\nargs").
     const args = (message.content ?? "").slice(toolName.length).trim();
     if (!args) return; // sem argumentos não há sinal confiável de repetição
+    // `process poll` é ESPERA declarada por processo em segundo plano — repetir
+    // com os mesmos args é comportamento normal (polls de 30s ≠ loop). Contar
+    // como loop abortou o técnico-universal no meio de uma espera legítima (26/12).
+    if (toolName.toLowerCase() === "process" && /\bpoll\b/i.test(args)) return;
     const signature = `${toolName.toLowerCase()}|${normalizeSignature(args)}`;
     const state = this.state(event.sessionKey);
     const bySignature = state.toolCounts.get(event.runId) ?? new Map<string, number>();

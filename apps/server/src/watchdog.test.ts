@@ -103,6 +103,15 @@ test("sem argumentos não conta (evita falso positivo)", () => {
   assert.equal(h.aborts.length, 0);
 });
 
+test("process poll repetido é espera legítima e NÃO aborta (outro tool igual continua abortando)", () => {
+  const h = harness();
+  for (let i = 1; i <= 4; i += 1) h.watchdog.noteActivity(toolEvent("r1", "process", '{"action":"poll","sessionId":"tender-lagoon","timeout":30000}', i));
+  assert.equal(h.aborts.length, 0);
+  // regressão: o resto do `process` (ex.: send/kill repetidos) continua contando
+  for (let i = 1; i <= 3; i += 1) h.watchdog.noteActivity(toolEvent("r1", "process", '{"action":"kill","sessionId":"x"}', i));
+  assert.equal(h.aborts.length, 1);
+});
+
 test("erro agenda continuação com a frase pedida; rate_limit espera mais", () => {
   const h = harness();
   h.watchdog.noteChat(chatEvent("error", { errorKind: "timeout" }));
