@@ -492,6 +492,44 @@ export function normalizeAgentEvent(frame: GatewayEventFrame): ChatActivityEvent
         try { return JSON.stringify(rawResult ?? "").length; } catch { return 0; }
       })();
     }
+  } else if (stream === "item") {
+    // Gateway 2026.7.1+ emite ferramentas como `stream:"item"` (kind "tool" e
+    // um espelho kind "command") em vez de `stream:"tool"`. Sem este ramo o
+    // guardião ficava CEGO para tool-calls (loop de tool nunca contava) e a
+    // atividade ao vivo do chat parava de aparecer. `meta` traz o resumo dos
+    // argumentos (humano, ~64 chars) — único sinal de args no broadcast.
+    const kind = text(data.kind)?.toLowerCase();
+    const phase = text(data.phase)?.toLowerCase();
+    const name = text(data.name) ?? text(data.toolName) ?? "ferramenta";
+    const toolCallId = text(data.toolCallId) ?? text(data.itemId)?.replace(/^[^:]+:/, "") ?? `${runId}:${seq}`;
+    const id = `live-tool-${toolCallId}`;
+    if (kind === "tool" && phase === "start") {
+      const args = liveArgsText(data.meta);
+      message = { id, role: "tool", content: args ? `${name}\n${args}` : name, status: "requested", toolName: name, runId, createdAt: ts };
+    } else if (kind === "tool" && phase === "end") {
+      const status = text(data.status)?.toLowerCase();
+      message = { id, role: "tool", content: "", status: status === "error" || status === "failed" ? "error" : "completed", toolName: name, runId, createdAt: ts };
+    }
+  } else if (stream === "command_output") {
+    // Saída real do comando (só existe no stream de command_output): o mesmo
+    // id do card da tool faz upsert no front e devolve o `resultChars` que o
+    // xerife de contexto usa.
+    const phase = text(data.phase)?.toLowerCase();
+    const name = text(data.name) ?? text(data.toolName) ?? "ferramenta";
+    const toolCallId = text(data.toolCallId) ?? text(data.itemId)?.replace(/^[^:]+:/, "") ?? `${runId}:${seq}`;
+    if (phase === "end") {
+      const rawOutput = data.output;
+      message = {
+        id: `live-tool-${toolCallId}`, role: "tool", content: liveResultText(rawOutput),
+        status: bool(data.isError) || text(data.status)?.toLowerCase() === "error" ? "error" : "completed", toolName: name, runId, createdAt: ts,
+      };
+      resultChars = typeof rawOutput === "string" ? rawOutput.length : (() => {
+        try { return JSON.stringify(rawOutput ?? "").length; } catch { return 0; }
+      })();
+    } else if (phase === "delta" && data.output !== undefined) {
+      // Progresso ao vivo do comando (equivalente ao antigo tool/update).
+      message = { id: `live-tool-${toolCallId}`, role: "tool", content: liveResultText(data.output), status: "running", toolName: name, runId, createdAt: ts };
+    }
   } else if (stream === "thinking") {
     const thinking = text(data.text);
     if (thinking) message = { id: `live-thinking-${runId}`, role: "assistant", content: "", thinking: truncate(thinking, LIVE_THINKING_LIMIT), runId, createdAt: ts };

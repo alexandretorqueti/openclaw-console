@@ -247,6 +247,67 @@ test("live agent activity: tool update keeps the card alive and truncates huge p
   assert.ok(update.message.content.length < 20_000 && update.message.content.endsWith("(truncado)"));
 });
 
+test("live agent activity: gateway 2026.7.1 `item`/`command_output` streams feed the watchdog", () => {
+  //shape real observado no Gateway 2026.7.1: ferramentas chegam como stream:"item"
+  // (kind "tool" + espelho kind "command") e a saída em stream:"command_output".
+  // Sem este mapeamento o guardião de loop nunca via tool-call.
+  const start = normalizeAgentEvent({
+    type: "event",
+    event: "agent",
+    seq: 11,
+    payload: {
+      runId: "run-item", sessionKey: "agent:main:dashboard:item", agentId: "main", ts: 1_700_000_000_011,
+      stream: "item",
+      data: { itemId: "tool:call-a1", kind: "tool", phase: "start", status: "running", name: "exec", meta: "run echo x → pipe wc", toolCallId: "call-a1" },
+    },
+  });
+  assert.ok(start);
+  assert.deepEqual({ id: start.message.id, role: start.message.role, status: start.message.status, toolName: start.message.toolName, content: start.message.content }, {
+    id: "live-tool-call-a1", role: "tool", status: "requested", toolName: "exec", content: "exec\nrun echo x → pipe wc",
+  });
+
+  // O espelho kind "command" NÃO pode gerar segundo evento (contaria 2× por call).
+  const mirror = normalizeAgentEvent({
+    type: "event",
+    event: "agent",
+    seq: 12,
+    payload: {
+      runId: "run-item", sessionKey: "agent:main:dashboard:item", ts: 1_700_000_000_012,
+      stream: "item",
+      data: { itemId: "command:call-a1", kind: "command", phase: "start", status: "running", name: "exec", meta: "run echo x → pipe wc", toolCallId: "call-a1" },
+    },
+  });
+  assert.equal(mirror, undefined);
+
+  const end = normalizeAgentEvent({
+    type: "event",
+    event: "agent",
+    seq: 13,
+    payload: {
+      runId: "run-item", sessionKey: "agent:main:dashboard:item", ts: 1_700_000_000_013,
+      stream: "item",
+      data: { itemId: "tool:call-a1", kind: "tool", phase: "end", status: "completed", name: "exec", toolCallId: "call-a1" },
+    },
+  });
+  assert.ok(end);
+  assert.deepEqual({ id: end.message.id, status: end.message.status }, { id: "live-tool-call-a1", status: "completed" });
+
+  const output = normalizeAgentEvent({
+    type: "event",
+    event: "agent",
+    seq: 14,
+    payload: {
+      runId: "run-item", sessionKey: "agent:main:dashboard:item", ts: 1_700_000_000_014,
+      stream: "command_output",
+      data: { itemId: "command:call-a1", phase: "end", status: "completed", name: "exec", toolCallId: "call-a1", output: "x".repeat(500) },
+    },
+  });
+  assert.ok(output);
+  assert.equal(output.message.id, "live-tool-call-a1"); // upsert no mesmo card
+  assert.equal(output.resultChars, 500); // sinal do xerife de contexto
+  assert.equal(output.message.status, "completed");
+});
+
 test("normalizes media://inbound refs in user content into attachments", () => {
   const msg = normalizeMessage({
     id: "m-media-1",
