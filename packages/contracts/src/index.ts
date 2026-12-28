@@ -122,6 +122,11 @@ export const SessionSchema = z
     lastReadAt: OptionalTimestampSchema,
     lastActivityAt: OptionalTimestampSchema,
     hasActiveRun: z.boolean().default(false),
+    // Ciclo de vida informado pelo Gateway (running|done|failed|killed|timeout).
+    // O console usa para não exibir como "em execução" sessão já encerrada cujo
+    // registro de run ficou preso na memória do Gateway (bug 2026-12-28).
+    status: z.string().optional(),
+    endedAt: OptionalTimestampSchema,
     parentSessionKey: z.string().optional(),
     spawnedBy: z.string().optional(),
     model: z.string().optional(),

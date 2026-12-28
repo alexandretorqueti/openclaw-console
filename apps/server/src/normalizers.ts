@@ -314,6 +314,7 @@ export function normalizeSessions(payload: unknown): SessionsResponse {
       updatedAt: timestamp(row.updatedAt) ?? timestamp(row.updatedAtMs), createdAt: timestamp(row.createdAt) ?? timestamp(row.createdAtMs),
       archived, pinned: bool(row.pinned) ?? false, unread: bool(row.unread) ?? false,
       lastReadAt: timestamp(row.lastReadAt), lastActivityAt: timestamp(row.lastActivityAt), hasActiveRun: active,
+      status: text(row.status), endedAt: timestamp(row.endedAt) ?? timestamp(row.endedAtMs),
       parentSessionKey: text(row.parentSessionKey) ?? text(row.forkedFromParent), spawnedBy: text(row.spawnedBy),
       model: normalizeModel(row.model), modelProvider: text(row.modelProvider), contextTokens, totalTokens,
       contextPercent: Math.max(0, Math.min(100, contextPercent)),

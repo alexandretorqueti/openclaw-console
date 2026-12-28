@@ -22,10 +22,12 @@ import {
   UpdateAgentContextFilesRequestSchema, UpdateAgentContextFilesResponseSchema, UpdateAgentRequestSchema,
   WatchdogConfigSchema, WatchdogStateSchema, WatchdogUpdateRequestSchema,
   type GatewayStatus,
+  type SessionsResponse,
 } from "@alexandretorqueti/openclaw-console-contracts";
 import { GatewayClient, type GatewayConnectionStatus, type GatewayEventFrame } from "@alexandretorqueti/openclaw-gateway-client";
 import { normalizeAgentEvent, normalizeAgents, normalizeChatEvent, normalizeHistory, normalizeMessage, normalizeSessions, record } from "./normalizers.js";
 import { recoverOversizedMedia } from "./oversized-media.js";
+import { applyStaleRunGuard, DEFAULT_STALE_RUN_MS } from "./stale-runs.js";
 import {
   buildDeletePatch,
   buildProvisionPatch,
@@ -312,7 +314,7 @@ gateway.on("event", (frame: GatewayEventFrame) => {
       : undefined;
     const sessionSource = nestedSession ?? payload;
     const hasSessionData = ["active", "hasActiveRun", "model", "modelProvider", "label", "displayName", "title", "sessionId", "updatedAt", "updatedAtMs", "contextTokens", "totalTokens", "unread", "lastReadAt", "lastActivityAt", "lastMessagePreview", "archived"].some((key) => key in sessionSource);
-    const normalized = hasSessionData ? normalizeSessions({ sessions: [sessionSource] }).sessions[0] : undefined;
+    const normalized = hasSessionData ? guardStaleRuns(normalizeSessions({ sessions: [sessionSource] })).sessions[0] : undefined;
     const changed = SessionChangedEventSchema.safeParse({ sessionKey: typeof payload.sessionKey === "string" ? payload.sessionKey : typeof payload.key === "string" ? payload.key : undefined, agentId: typeof payload.agentId === "string" ? payload.agentId : undefined, reason: typeof payload.reason === "string" ? payload.reason : "changed", ...(normalized ? { session: normalized } : {}) });
     if (changed.success) sse("sessions", changed.data);
   }
@@ -320,6 +322,25 @@ gateway.on("event", (frame: GatewayEventFrame) => {
 
 function parse<T>(schema: ZodType<T>, value: unknown): T { return schema.parse(value); }
 function rpc<T>(method: string, params?: unknown, options?: { timeoutMs?: number }): Promise<T> { return gateway.request<T>(method, params, options); }
+
+// ── Guarda de runs fantasmas (stale-runs.ts) ──────────────────────────────────
+// O Gateway 2026.7.1 pode manter `hasActiveRun: true` para sempre quando o run
+// encerra por erro sem o evento terminal esperado (ex.: "Context overflow" no
+// mid-turn precheck): a entrada fica presa no Map `chatAbortControllers` e a
+// sessão persistida já está como done/killed há horas. Aqui o BFF desmente o
+// flag usando `status`/`endedAt`/`updatedAt` do próprio Gateway. Ver comentário
+// completo em stale-runs.ts.
+const staleRunMs = (() => {
+  const raw = Number(process.env.OPENCLAW_CONSOLE_STALE_RUN_MS);
+  return Number.isFinite(raw) && raw >= 60_000 ? raw : DEFAULT_STALE_RUN_MS;
+})();
+function guardStaleRuns<T extends { sessions: SessionsResponse["sessions"] }>(response: T): T {
+  const { sessions, rescued } = applyStaleRunGuard(response.sessions, { now: Date.now(), staleMs: staleRunMs });
+  for (const item of rescued) {
+    app.log.warn({ ...item, idleMin: Math.round(item.idleMs / 60_000) }, "run fantasma: sessão marcada como ociosa (hasActiveRun sem atividade)");
+  }
+  return { ...response, sessions };
+}
 function mutation(raw: unknown, fallbackKey?: string) {
   const value = record(raw); const key = typeof value.key === "string" ? value.key : fallbackKey;
   if (!key) throw new Error("Gateway did not return a session key");
@@ -1584,7 +1605,7 @@ app.get("/api/providers", async () => {
   // Falha aqui não derruba a tela — atividade fica zerada.
   let sessions: ProvidersSnapshotSession[] = [];
   try {
-    sessions = normalizeSessions(await rpc("sessions.list", { limit: 1000, offset: 0, configuredAgentsOnly: true, includeDerivedTitles: false, includeLastMessage: false })).sessions;
+    sessions = guardStaleRuns(normalizeSessions(await rpc("sessions.list", { limit: 1000, offset: 0, configuredAgentsOnly: true, includeDerivedTitles: false, includeLastMessage: false }))).sessions;
   } catch (error) {
     app.log.warn({ err: error }, "providers: sessions.list indisponível (atividade limitada)");
   }
@@ -1758,7 +1779,7 @@ app.put("/api/agents/:agentId/files", async (request) => {
 });
 app.get("/api/sessions", async (request) => {
   const query = parse(SessionsQuerySchema, request.query);
-  return normalizeSessions(await rpc("sessions.list", { ...query, configuredAgentsOnly: true, includeDerivedTitles: true, includeLastMessage: true }));
+  return guardStaleRuns(normalizeSessions(await rpc("sessions.list", { ...query, configuredAgentsOnly: true, includeDerivedTitles: true, includeLastMessage: true })));
 });
 app.get("/api/sessions/summary", async (request) => {
   const raw = record(request.query);
@@ -1766,7 +1787,7 @@ app.get("/api/sessions/summary", async (request) => {
   const agents = requested.length ? requested : normalizeAgents(await rpc("agents.list", {})).agents.map((agent) => agent.id);
   const pages = await Promise.all(agents.map(async (agentId) => {
     const payload = await rpc("sessions.list", { agentId, limit: 1000, offset: 0, configuredAgentsOnly: true, includeDerivedTitles: true, includeLastMessage: false });
-    return { agentId, sessions: normalizeSessions(payload).sessions };
+    return { agentId, sessions: guardStaleRuns(normalizeSessions(payload)).sessions };
   }));
   const summaries = pages.map(({ agentId, sessions }) => {
     const counts = { chats: 0, tasks: 0, groups: 0, subagents: 0, archived: 0 };
@@ -1790,7 +1811,7 @@ app.get("/api/notifications", async () => {
     const agent = agents[index];
     const result = pages[index];
     if (!agent || result.status !== "fulfilled") continue;
-    const normalized = normalizeSessions(result.value);
+    const normalized = guardStaleRuns(normalizeSessions(result.value));
     for (const session of normalized.sessions) {
       if (session.archived) continue;
       const unread = session.unread === true || (session.lastReadAt === undefined && session.lastActivityAt !== undefined);
@@ -2115,6 +2136,11 @@ app.get("/api/sessions/describe", async (request) => {
   const body: Record<string, unknown> = {};
   for (const [field, value] of Object.entries(session)) if (value !== null && value !== undefined) body[field] = value;
   if (typeof body.key !== "string" || body.key.length === 0) body.key = query.key;
+  // Mesma verdade do list: hasActiveRun vindo do Map do Gateway pode ser fantasma.
+  if (body.hasActiveRun === true) {
+    const [guarded] = guardStaleRuns(normalizeSessions({ sessions: [body] })).sessions;
+    if (guarded && !guarded.hasActiveRun) body.hasActiveRun = false;
+  }
   return body;
 });
 app.delete("/api/sessions", async (request) => {
