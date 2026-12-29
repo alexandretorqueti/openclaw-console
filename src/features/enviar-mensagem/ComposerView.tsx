@@ -24,6 +24,7 @@ import {
   formatAttachmentSize,
   useAttachments,
 } from './attachments';
+import { clearDraft, loadDraft, saveDraft } from './composerDrafts';
 import {
   ChatSendRequestSchema,
   ChatSendResponseSchema,
@@ -71,7 +72,7 @@ export function ComposerView({
   onSendError,
   onAbort,
 }: ComposerViewProps) {
-  const [texto, setTexto] = useState('');
+  const [texto, setTexto] = useState(() => loadDraft(sessionKey));
   const [enviando, setEnviando] = useState(false);
   const [capturandoPrint, setCapturandoPrint] = useState(false);
   const [models, setModels] = useState<ModelItem[]>([]);
@@ -81,6 +82,15 @@ export function ComposerView({
   );
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const prevSessionKeyRef = useRef(sessionKey);
+
+  // Ao trocar de sessão, restaura o rascunho persistido daquela sessão
+  // (o rascunho da sessão anterior já foi salvo a cada tecla digitada).
+  useEffect(() => {
+    if (prevSessionKeyRef.current === sessionKey) return;
+    prevSessionKeyRef.current = sessionKey;
+    setTexto(loadDraft(sessionKey));
+  }, [sessionKey]);
   const {
     items: attachmentItems,
     processing: attachmentsProcessing,
@@ -216,6 +226,7 @@ export function ComposerView({
 
       const data = ChatSendResponseSchema.parse(await res.json());
       if (pendingAttachments.length > 0) clearAttachments();
+      clearDraft(targetSessionKey);
       onSent(data.runId, idempotencyKey, targetSessionKey);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -319,7 +330,10 @@ export function ComposerView({
 
       <textarea
         value={texto}
-        onChange={(e) => setTexto(e.target.value)}
+        onChange={(e) => {
+          setTexto(e.target.value);
+          saveDraft(sessionKey, e.target.value);
+        }}
         onKeyDown={handleKeyDown}
         onPaste={handlePaste}
         placeholder={
