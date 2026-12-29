@@ -38,6 +38,11 @@ import {
   validateProvisionInput,
   type WhatsappProvisionInput,
 } from "./whatsapp-channel.js";
+import {
+  buildChannelConfigPatch,
+  buildChannelsOverview,
+  sanitizeChannelId,
+} from "./channels.js";
 import { buildVramPatch, ollamaModelRef, readNumGpu, shouldApplyVramPatch } from "./vram.js";
 import { providerIdOf, RunActivity } from "./activity.js";
 import { RunWatchdog } from "./watchdog.js";
@@ -1914,6 +1919,7 @@ app.post("/api/chat/send", async (request) => {
   // vram/modelRef são do console (checkbox VRAM) — o chat.send do Gateway tem
   // schema fechado e rejeitaria campos extras, então são removidos do payload.
   const { vram, modelRef, ...chatParams } = body;
+  watchdog.cancelPending(body.sessionKey);
   if (modelRef) runActivity.noteSend(body.sessionKey, modelRef);
   if (vram !== undefined) await applyVramLoading(vram, modelRef);
   // Anexos do console: o BFF traduz para a forma do Gateway ({type, mimeType,
@@ -1933,6 +1939,7 @@ app.post("/api/chat/send", async (request) => {
 });
 app.post("/api/chat/abort", async (request) => {
   const body = parse(ChatAbortRequestSchema, request.body);
+  watchdog.cancelPending(body.sessionKey);
   const payload = record(await rpc("chat.abort", { ...body, agentId: canonicalAgentId(body.sessionKey, body.agentId) }));
   const runIds = Array.isArray(payload.runIds) ? payload.runIds.filter((value): value is string => typeof value === "string") : undefined;
   return { ok: typeof payload.ok === "boolean" ? payload.ok : true, aborted: typeof payload.aborted === "boolean" ? payload.aborted : (runIds?.length ?? 0) > 0, ...(runIds ? { runIds } : {}) };
@@ -1954,6 +1961,64 @@ app.post("/api/sessions", async (request) => {
   }
   return response;
 });
+// ---------------------------------------------------------------------------
+// Gestão genérica de conexões/canais (Telegram, Slack, WhatsApp, Discord, etc.)
+// ---------------------------------------------------------------------------
+const ChannelPatchBodySchema = z.object({
+  enabled: z.boolean().optional(),
+  dmPolicy: z.enum(["open", "pairing", "allowlist", "disabled"]).optional(),
+  groupPolicy: z.enum(["open", "allowlist", "disabled"]).optional(),
+  requireMention: z.boolean().optional(),
+  allowFrom: z.array(z.string().max(120)).max(200).optional(),
+  groupAllowFrom: z.array(z.string().max(120)).max(200).optional(),
+  defaultTo: z.string().max(120).nullable().optional(),
+  debounceMs: z.number().int().min(0).max(30_000).optional(),
+  mediaMaxMb: z.number().int().min(1).max(500).optional(),
+  mode: z.string().trim().min(1).max(40).optional(),
+  botToken: z.string().max(500).optional(),
+  appToken: z.string().max(500).optional(),
+  agentId: z.string().max(200).nullable().optional(),
+}).strict();
+
+async function fetchChannelsOverview() {
+  const [statusPayload, snapshotRaw] = await Promise.all([
+    rpc("channels.status", {}).catch(() => ({})),
+    rpc("config.get", {}),
+  ]);
+  const snapshot = record(snapshotRaw);
+  const config = record(snapshot.config ?? snapshot.parsed);
+  return { channels: buildChannelsOverview(statusPayload, config) };
+}
+
+app.get("/api/channels", async () => fetchChannelsOverview());
+
+app.patch("/api/channels/:channelId", async (request) => {
+  const params = record(request.params);
+  const channelId = sanitizeChannelId(params.channelId);
+  if (!channelId) {
+    throw Object.assign(new Error("channelId inválido: use apenas [a-z0-9_-]"), { code: "INVALID_REQUEST" });
+  }
+  const body = parse(ChannelPatchBodySchema, request.body);
+  if (body.agentId) {
+    const agents = normalizeAgents(await rpc("agents.list", {})).agents;
+    if (!agents.some((agent) => agent.id === body.agentId)) {
+      throw Object.assign(new Error(`Agente inexistente: "${body.agentId}"`), { code: "INVALID_REQUEST" });
+    }
+  }
+  await whatsappConfigWrite(async () => {
+    const snapshot = record(await rpc("config.get", {}));
+    const config = record(snapshot.config ?? snapshot.parsed);
+    const baseHash = typeof snapshot.hash === "string" ? snapshot.hash : undefined;
+    const patch = buildChannelConfigPatch(config, channelId, body);
+    if (patch === null) return;
+    await rpc("config.patch", { raw: patch, ...(baseHash ? { baseHash } : {}) });
+    app.log.info({ channelId }, "channel config updated");
+  });
+  const overview = await fetchChannelsOverview();
+  const channel = overview.channels.find((item) => item.id === channelId);
+  return { ok: true as const, ...(channel ? { channel } : {}), channels: overview.channels };
+});
+
 // ---------------------------------------------------------------------------
 // Canal WhatsApp por tenant (Biblioteca API / isas-mt): HTTP mínimo sobre os
 // RPCs do gateway (web.login.* / channels.status / config.patch). Sem estado

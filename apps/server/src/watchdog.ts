@@ -40,9 +40,13 @@ const RESUME_DELAY_RATE_LIMIT_MS = 60_000; // rate limit precisa de respiro maio
 const FINAL_LOOP_WINDOW_MS = 15 * 60_000; // janela p/ detectar finals idênticos repetidos
 const SIGNATURE_LIMIT = 400;             // chars da assinatura ferramenta+args
 const RECENT_RING = 30;                  // eventos recentes expostos na UI
+const RUN_ID_RING = 32;                  // histórico de runIds vistos por sessão
 const CONTEXT_WINDOW_MS = 10 * 60_000;   // janela p/ aviso de contexto (1 por sessão)
-const CONTEXT_ADVISORY_DELAY_MS = 3_000; // respiro antes de cutucar
 const CONTEXT_RUN_FACTOR = 3;            // acumulado do run = 3× o limite de um resultado
+const SESSION_TTL_MS = 2 * 60 * 60_000;  // expira estado de sessões ociosas após 2h
+const SESSION_PRUNE_INTERVAL_MS = 10 * 60_000;
+const SESSION_MAX_ENTRIES = 500;
+const SILENT_FINAL_RE = /^(NO_REPLY|HEARTBEAT_OK)$/i;
 
 export interface WatchdogDeps {
   abortRun: (input: { sessionKey: string; agentId?: string; runId?: string }) => Promise<void>;
@@ -51,6 +55,13 @@ export interface WatchdogDeps {
   log: (level: "info" | "warn", message: string, meta?: Record<string, unknown>) => void;
   /** Injetável p/ teste: agendador da continuação (default setTimeout). */
   timer?: (fn: () => void, ms: number) => unknown;
+  /** Injetável p/ teste: cancelador de timer (default clearTimeout). */
+  clearTimer?: (handle: unknown) => void;
+}
+
+interface PendingTimer {
+  handle: unknown;
+  epoch: number;
 }
 
 interface SessionState {
@@ -64,18 +75,24 @@ interface SessionState {
   loopFired: Set<string>;
   /** hash do último final + quando ocorreu + quantas vezes seguidas */
   lastFinal?: { hash: string; at: number; repeats: number };
-  /** final repetido já sinalizado (não repete o aviso a cada nova repetição) */
-  finalLoopFired?: number;
   /** timestamps das continuações automáticas enviadas (janela deslizante) */
   resumeTimes: number[];
   /** runs que JÁ ganharam final — erro tardio do mesmo run é ruído, não pane */
   finalRunIds: Set<string>;
+  /** runs que JÁ tiveram evento error processado/ignorado — evita duplicatas e bypass */
+  handledErrorRunIds: Set<string>;
   /** runId → tamanho do maior resultado e acumulado do run (xerife de contexto) */
   contextRuns: Map<string, { max: number; total: number }>;
-  /** timestamps dos avisos de contexto enviados (janela deslizante) */
+  /** timestamps dos avisos de contexto emitidos (janela deslizante) */
   contextTimes: number[];
   /** true enquanto a sessão mostra loop de finals iguais → suprime resume */
   suppressed: boolean;
+  /** contador monotônico incrementado ao cancelar/iniciar novo turno (invalida timers obsoletos) */
+  epoch: number;
+  /** timer pendente de retomada após erro (cancelável) */
+  pendingResume?: PendingTimer;
+  /** última atividade observada na sessão (para limpeza de memória) */
+  lastSeenAt: number;
 }
 
 function formatChars(value: number): string {
@@ -106,24 +123,112 @@ export class RunWatchdog {
   config: WatchdogConfig = { ...DEFAULT_WATCHDOG_CONFIG };
   private sessions = new Map<string, SessionState>();
   private recentEvents: WatchdogEvent[] = [];
+  private lastPruneAt = 0;
 
   constructor(private readonly deps: WatchdogDeps) {}
 
   configure(config: Partial<WatchdogConfig>): void {
     this.config = { ...this.config, ...config };
+    if (!this.config.errorResumeEnabled) {
+      for (const sessionKey of this.sessions.keys()) {
+        this.cancelPending(sessionKey);
+      }
+    }
   }
 
   recent(): WatchdogEvent[] {
     return [...this.recentEvents];
   }
 
-  private state(sessionKey: string): SessionState {
+  /** Quantidade de sessões rastreadas em memória (útil para diagnósticos/testes). */
+  sessionCount(): number {
+    return this.sessions.size;
+  }
+
+  /** Cancela qualquer retomada agendada para esta sessão (ex.: usuário enviou mensagem ou clicou Parar). */
+  cancelPending(sessionKey: string): void {
+    const state = this.sessions.get(sessionKey);
+    if (!state) return;
+    state.epoch += 1;
+    if (state.pendingResume) {
+      this.clearHandle(state.pendingResume.handle);
+      state.pendingResume = undefined;
+    }
+  }
+
+  private clearHandle(handle: unknown): void {
+    if (handle === undefined || handle === null) return;
+    if (this.deps.clearTimer) {
+      this.deps.clearTimer(handle);
+      return;
+    }
+    if (!this.deps.timer) {
+      clearTimeout(handle as ReturnType<typeof setTimeout>);
+    }
+  }
+
+  private state(sessionKey: string, now: number): SessionState {
     let state = this.sessions.get(sessionKey);
     if (!state) {
-      state = { toolCounts: new Map(), callSignatures: new Map(), runOutputs: new Map(), loopFired: new Set(), resumeTimes: [], finalRunIds: new Set(), contextRuns: new Map(), contextTimes: [], suppressed: false };
+      state = {
+        toolCounts: new Map(),
+        callSignatures: new Map(),
+        runOutputs: new Map(),
+        loopFired: new Set(),
+        resumeTimes: [],
+        finalRunIds: new Set(),
+        handledErrorRunIds: new Set(),
+        contextRuns: new Map(),
+        contextTimes: [],
+        suppressed: false,
+        epoch: 0,
+        lastSeenAt: now,
+      };
       this.sessions.set(sessionKey, state);
+    } else {
+      state.lastSeenAt = now;
+    }
+    if (this.sessions.size > SESSION_MAX_ENTRIES || (this.sessions.size > 1 && now - this.lastPruneAt >= SESSION_PRUNE_INTERVAL_MS)) {
+      this.pruneSessions(now, sessionKey);
     }
     return state;
+  }
+
+  private pruneSessions(now: number, keepSessionKey?: string): void {
+    this.lastPruneAt = now;
+    for (const [key, entry] of this.sessions) {
+      if (key === keepSessionKey || entry.pendingResume) continue;
+      if (now - entry.lastSeenAt > SESSION_TTL_MS) {
+        this.sessions.delete(key);
+      }
+    }
+    if (this.sessions.size <= SESSION_MAX_ENTRIES) return;
+    const candidates = [...this.sessions.entries()]
+      .filter(([key, entry]) => key !== keepSessionKey && !entry.pendingResume)
+      .sort((a, b) => a[1].lastSeenAt - b[1].lastSeenAt);
+    let excess = this.sessions.size - SESSION_MAX_ENTRIES;
+    for (const [key] of candidates) {
+      if (excess <= 0) break;
+      this.sessions.delete(key);
+      excess -= 1;
+    }
+  }
+
+  private clearRunState(state: SessionState, runId?: string): void {
+    if (!runId) return;
+    state.toolCounts.delete(runId);
+    state.loopFired.delete(runId);
+    state.runOutputs.delete(runId);
+    state.callSignatures.delete(runId);
+    state.contextRuns.delete(runId);
+  }
+
+  private rememberRunId(set: Set<string>, runId: string): void {
+    set.add(runId);
+    if (set.size > RUN_ID_RING) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
   }
 
   private emit(event: WatchdogEvent): void {
@@ -139,17 +244,21 @@ export class RunWatchdog {
   /** Ferramentas chamadas (eventos de atividade): loops e resultados imensos. */
   noteActivity(event: ChatActivityEvent, now = Date.now()): void {
     const message = event.message;
+    const state = this.state(event.sessionKey, now);
+    // Se uma ferramenta começou a rodar, já existe run ativo — cancela retomada pendente.
+    if (message.role === "tool" && message.status === "requested" && state.pendingResume) {
+      this.cancelPending(event.sessionKey);
+    }
     // Xerife de contexto: mede os RESULTADOS de ferramenta (completed/error) do run.
     if (this.config.contextGuardEnabled && message.role === "tool" && (message.status === "completed" || message.status === "error")) {
       const chars = event.resultChars ?? (message.content ?? "").length;
-      const stats = this.state(event.sessionKey).contextRuns.get(event.runId) ?? { max: 0, total: 0 };
+      const stats = state.contextRuns.get(event.runId) ?? { max: 0, total: 0 };
       stats.total += chars;
       stats.max = Math.max(stats.max, chars);
-      this.state(event.sessionKey).contextRuns.set(event.runId, stats);
+      state.contextRuns.set(event.runId, stats);
     }
     if (!this.config.loopControlEnabled) return;
     if (message.role !== "tool") return;
-    const state = this.state(event.sessionKey);
     // ── Saída como evidência: registramos o hash do resultado de cada chamada-shell
     // concluída (só command_output traz resultChars). Repetição de SAÍDA é o que
     // distingue loop de trabalho real — o `meta` do Gateway (~64 chars) colide em
@@ -223,35 +332,37 @@ export class RunWatchdog {
   noteChat(event: ChatEvent, now = Date.now()): void {
     const sessionKey = event.sessionKey;
     if (!sessionKey) return;
-    const state = this.state(sessionKey);
-    if (event.state === "delta") return;
-
-    if (event.state === "aborted") {
-      if (event.runId) {
-        state.toolCounts.delete(event.runId);
-        state.loopFired.delete(event.runId);
-        state.runOutputs.delete(event.runId);
-        state.callSignatures.delete(event.runId);
+    if (event.state === "delta") {
+      // Caminho rápido O(1): só cancela se houver timer pendente nesta sessão.
+      const existing = this.sessions.get(sessionKey);
+      if (existing) {
+        existing.lastSeenAt = now;
+        if (existing.pendingResume) this.cancelPending(sessionKey);
       }
       return;
     }
 
+    const state = this.state(sessionKey, now);
+
+    if (event.state === "aborted") {
+      this.cancelPending(sessionKey);
+      this.clearRunState(state, event.runId);
+      return;
+    }
+
     if (event.state === "final") {
+      this.cancelPending(sessionKey);
+      const contextStats = event.runId ? state.contextRuns.get(event.runId) : undefined;
+      this.clearRunState(state, event.runId);
       if (event.runId) {
-        state.toolCounts.delete(event.runId);
-        state.loopFired.delete(event.runId);
-        state.runOutputs.delete(event.runId);
-        state.callSignatures.delete(event.runId);
         // lembra o run concluído: o gateway às vezes retransmite um "error" tardio
         // (limpeza/conexão) DEPOIS do final — isso não é pane.
-        state.finalRunIds.add(event.runId);
-        if (state.finalRunIds.size > 32) {
-          const oldest = state.finalRunIds.values().next().value;
-          if (oldest) state.finalRunIds.delete(oldest);
-        }
+        this.rememberRunId(state.finalRunIds, event.runId);
       }
-      this.maybeContextAdvisory(sessionKey, event.agentId, event.runId, now);
+      // Emite alerta de contexto para visibilidade, sem reativar a sessão já encerrada.
+      this.recordContextWarning(sessionKey, event.agentId, event.runId, contextStats, now, false);
       const text = assistantText(event);
+      const meaningful = text.length > 0 && !SILENT_FINAL_RE.test(text);
       if (text) {
         const hash = hashText(normalizeSignature(text));
         const previous = state.lastFinal;
@@ -259,7 +370,7 @@ export class RunWatchdog {
         state.lastFinal = { hash, at: now, repeats };
         if (state.suppressed) {
           // texto diferente = agente saiu do loop → liberar novamente
-          if (repeats === 1) { state.suppressed = false; state.finalLoopFired = undefined; }
+          if (repeats === 1) state.suppressed = false;
         } else if (repeats >= this.config.loopRepeats) {
           state.suppressed = true; // mesma resposta repetida = agente preso; não cutucar
           this.emit({
@@ -272,16 +383,16 @@ export class RunWatchdog {
           });
         }
       }
-      // concluiu com sucesso: libera o resume novamente
-      state.resumeTimes = [];
+      // Só zera a cota de retomadas quando o turno concluiu com conteúdo real.
+      if (meaningful && !state.suppressed) {
+        state.resumeTimes = [];
+      }
       return;
     }
 
     // state === "error"
-    if (event.runId) {
-      state.toolCounts.delete(event.runId);
-      state.loopFired.delete(event.runId);
-    }
+    const contextStats = event.runId ? state.contextRuns.get(event.runId) : undefined;
+    this.clearRunState(state, event.runId);
     // Erro que chega DEPOIS do final do mesmo run = ruído de encerramento do
     // gateway (ex.: falha tardia de limpeza/stream). O agente TERMINOU — não cutucar.
     if (event.runId && state.finalRunIds.has(event.runId)) {
@@ -295,27 +406,39 @@ export class RunWatchdog {
       });
       return;
     }
+    // Deduplica eventos `error` repetidos para o mesmo runId (evita nudge duplo
+    // e impede que um segundo `error` sem errorKind burle o filtro de context_length).
+    if (event.runId) {
+      if (state.handledErrorRunIds.has(event.runId)) return;
+      this.rememberRunId(state.handledErrorRunIds, event.runId);
+    }
     // Erros de desconexão/abort também não são pane real (ex.: aba fechada no meio).
-    if (/\babort(ed)?\b/i.test(event.errorMessage ?? "")) return;
-    this.maybeContextAdvisory(sessionKey, event.agentId, event.runId, now);
-    if (!this.config.errorResumeEnabled) return;
-    const kind = event.errorKind;
-    if (kind === "context_length") {
-      this.emit({
-        sessionKey,
-        ...(event.agentId ? { agentId: event.agentId } : {}),
-        ...(event.runId ? { runId: event.runId } : {}),
-        action: "error-resume-skipped",
-        reason: "⚠️ Erro por contexto cheio — continuação automática não resolveria (novo chat ou modelo maior).",
-        at: now,
-      });
+    if (/\babort(ed)?\b/i.test(event.errorMessage ?? "")) {
+      this.cancelPending(sessionKey);
       return;
     }
-    if (kind === "refusal") return; // recusa não é pane: não cutucar
-    if (state.suppressed) return;   // sessão em loop de finals iguais: não cutucar
+
+    const kind = event.errorKind;
+    const willSkipForKind = kind === "context_length" || kind === "refusal";
+    if (!this.config.errorResumeEnabled || willSkipForKind || state.suppressed) {
+      this.recordContextWarning(sessionKey, event.agentId, event.runId, contextStats, now, false);
+      if (this.config.errorResumeEnabled && kind === "context_length") {
+        this.emit({
+          sessionKey,
+          ...(event.agentId ? { agentId: event.agentId } : {}),
+          ...(event.runId ? { runId: event.runId } : {}),
+          action: "error-resume-skipped",
+          reason: "⚠️ Erro por contexto cheio — continuação automática não resolveria (novo chat ou modelo maior).",
+          at: now,
+        });
+      }
+      return;
+    }
+
     const attempts = state.resumeTimes.filter((at) => now - at <= RESUME_WINDOW_MS);
     state.resumeTimes = attempts;
     if (attempts.length >= RESUME_MAX) {
+      this.recordContextWarning(sessionKey, event.agentId, event.runId, contextStats, now, false);
       this.emit({
         sessionKey,
         ...(event.agentId ? { agentId: event.agentId } : {}),
@@ -326,14 +449,28 @@ export class RunWatchdog {
       });
       return;
     }
+
+    // Se o run que falhou também despejou resultados imensos, incorpora a disciplina
+    // de contexto no MESMO nudge de retomada (evita 2 chat.send concorrentes).
+    const includeContextAdvice = this.recordContextWarning(sessionKey, event.agentId, event.runId, contextStats, now, true);
+    const message = includeContextAdvice ? `${WATCHDOG_NUDGE_TEXT}\n\n${WATCHDOG_CONTEXT_TEXT}` : WATCHDOG_NUDGE_TEXT;
+
     const delayMs = kind === "rate_limit" ? RESUME_DELAY_RATE_LIMIT_MS : RESUME_DELAY_MS;
     const schedule = this.deps.timer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
-    state.resumeTimes.push(now); // conta já no agendamento (dois erros seguidos não disparam 2 nudges)
-    schedule(() => {
-      void this.deps.sendNudge({ sessionKey, ...(event.agentId ? { agentId: event.agentId } : {}), message: WATCHDOG_NUDGE_TEXT })
+    this.cancelPending(sessionKey);
+    const scheduledEpoch = state.epoch;
+    state.resumeTimes.push(now); // conta já no agendamento
+    const handle = schedule(() => {
+      if (state.pendingResume?.epoch === scheduledEpoch) {
+        state.pendingResume = undefined;
+      }
+      if (state.epoch !== scheduledEpoch) return;
+      if (!this.config.errorResumeEnabled || state.suppressed) return;
+      void this.deps.sendNudge({ sessionKey, ...(event.agentId ? { agentId: event.agentId } : {}), message })
         .then(() => this.deps.log("info", "watchdog sent error-resume nudge", { sessionKey }))
         .catch((error: unknown) => this.deps.log("warn", "watchdog nudge failed", { err: String(error), sessionKey }));
     }, delayMs);
+    state.pendingResume = { handle, epoch: scheduledEpoch };
     this.emit({
       sessionKey,
       ...(event.agentId ? { agentId: event.agentId } : {}),
@@ -344,30 +481,32 @@ export class RunWatchdog {
     });
   }
 
-  /** Run terminou com resultados imensos? Manda disciplina de contexto (1×/10min). */
-  private maybeContextAdvisory(sessionKey: string, agentId: string | undefined, runId: string | undefined, now: number): void {
-    const state = this.state(sessionKey);
-    const stats = runId ? state.contextRuns.get(runId) : undefined;
-    if (runId) state.contextRuns.delete(runId);
-    if (!this.config.contextGuardEnabled || !stats) return;
+  /** Run terminou com resultados imensos? Emite aviso (1×/10min) e informa se deve compor o nudge. */
+  private recordContextWarning(
+    sessionKey: string,
+    agentId: string | undefined,
+    runId: string | undefined,
+    stats: { max: number; total: number } | undefined,
+    now: number,
+    mergedIntoResume: boolean,
+  ): boolean {
+    if (!this.config.contextGuardEnabled || !stats) return false;
     const threshold = this.config.contextMaxResultChars;
-    if (stats.max < threshold && stats.total < threshold * CONTEXT_RUN_FACTOR) return;
+    if (stats.max < threshold && stats.total < threshold * CONTEXT_RUN_FACTOR) return false;
+    const state = this.state(sessionKey, now);
     state.contextTimes = state.contextTimes.filter((at) => now - at <= CONTEXT_WINDOW_MS);
-    if (state.contextTimes.length >= 1) return; // um aviso por janela
+    if (state.contextTimes.length >= 1) return false; // um aviso por janela
     state.contextTimes.push(now);
-    const schedule = this.deps.timer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
-    schedule(() => {
-      void this.deps.sendNudge({ sessionKey, ...(agentId ? { agentId } : {}), message: WATCHDOG_CONTEXT_TEXT })
-        .then(() => this.deps.log("info", "watchdog sent context-discipline advisory", { sessionKey }))
-        .catch((error: unknown) => this.deps.log("warn", "watchdog context advisory failed", { err: String(error), sessionKey }));
-    }, CONTEXT_ADVISORY_DELAY_MS);
     this.emit({
       sessionKey,
       ...(agentId ? { agentId } : {}),
       ...(runId ? { runId } : {}),
       action: "context-warning",
-      reason: `📏 Run com resultados imensos no contexto (maior ~${formatChars(stats.max)} chars, total ~${formatChars(stats.total)}). Enviei disciplina de contexto ao agente.`,
+      reason: mergedIntoResume
+        ? `📏 Run com resultados imensos no contexto (maior ~${formatChars(stats.max)} chars, total ~${formatChars(stats.total)}). Disciplina de contexto incluída na retomada.`
+        : `📏 Run com resultados imensos no contexto (maior ~${formatChars(stats.max)} chars, total ~${formatChars(stats.total)}).`,
       at: now,
     });
+    return true;
   }
 }
