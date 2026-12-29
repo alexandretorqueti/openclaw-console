@@ -45,21 +45,39 @@ async function readOpenClawConfig(
   const rawProviders = asRecord(asRecord(root.models).providers);
   const rawModelsMap = asRecord(agentsDefaults.models);
 
+  const positiveInt = (value: unknown): number | null =>
+    typeof value === 'number' && Number.isFinite(value) && value > 0
+      ? Math.round(value)
+      : null;
+
   const providers: OpenClawProviderTimeout[] = Object.entries(rawProviders)
     .map(([id, entry]) => {
       const p = asRecord(entry);
       const modelsArr = Array.isArray(p.models) ? p.models : [];
+      const providerModels = modelsArr.flatMap((rawModel, index) => {
+        const m = asRecord(rawModel);
+        if (typeof m.id !== 'string' || !m.id.trim()) return [];
+        return [
+          {
+            index,
+            id: m.id.trim(),
+            ...(typeof m.name === 'string' && m.name.trim()
+              ? { name: m.name.trim() }
+              : {}),
+            contextWindow: positiveInt(m.contextWindow),
+            maxTokens: positiveInt(m.maxTokens),
+          },
+        ];
+      });
       return {
         id,
         ...(typeof p.api === 'string' ? { api: p.api } : {}),
         ...(typeof p.baseUrl === 'string' ? { baseUrl: p.baseUrl } : {}),
-        timeoutSeconds:
-          typeof p.timeoutSeconds === 'number' &&
-          Number.isFinite(p.timeoutSeconds) &&
-          p.timeoutSeconds > 0
-            ? Math.round(p.timeoutSeconds)
-            : null,
+        timeoutSeconds: positiveInt(p.timeoutSeconds),
+        contextWindow: positiveInt(p.contextWindow),
+        maxTokens: positiveInt(p.maxTokens),
         modelCount: modelsArr.length,
+        models: providerModels,
       };
     })
     .sort((a, b) => a.id.localeCompare(b.id));

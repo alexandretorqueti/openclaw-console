@@ -1,0 +1,18 @@
+services:
+  painel-bff:
+    image: node:22-bookworm-slim
+    container_name: painel-bff
+    restart: unless-stopped
+    working_dir: /app
+    ports:
+      - "3015:3015"
+    environment:
+      PORT: "3015"
+      NODE_ENV: production
+    volumes:
+      - ./:/app
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /usr/bin/docker:/usr/local/bin/docker:ro
+    command: ["./node_modules/.bin/tsx", "src/server/index.ts"]
+    labels:
+      - "com.globaltecnologia.projeto=painel"

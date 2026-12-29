@@ -4,6 +4,7 @@ import {
   WatchdogStateSchema,
   buildOpenClawBatchUpdates,
   formatSecondsHuman,
+  formatTokensHuman,
   type OpenClawConfigResponse,
   type UpdateOpenClawConfigRequest,
 } from './schema';
@@ -31,13 +32,38 @@ const sampleConfig: OpenClawConfigResponse = {
       api: 'openai-completions',
       baseUrl: 'http://vllm:8000/v1',
       timeoutSeconds: 10800,
+      contextWindow: 262144,
+      maxTokens: 8192,
       modelCount: 1,
+      models: [
+        {
+          index: 0,
+          id: 'qwen4-35b-a3b',
+          name: 'Qwen4 GPU',
+          contextWindow: 262144,
+          maxTokens: 8192,
+        },
+      ],
     },
     {
       id: 'alibaba',
       api: 'openai-completions',
       timeoutSeconds: 1800,
       modelCount: 2,
+      models: [
+        {
+          index: 0,
+          id: 'qwen4-max',
+          contextWindow: 262144,
+          maxTokens: 16384,
+        },
+        {
+          index: 1,
+          id: 'qwen3.8-flash',
+          contextWindow: 262144,
+          maxTokens: 16384,
+        },
+      ],
     },
   ],
   models: [
@@ -112,6 +138,50 @@ describe('configuracoes (OpenClaw + Guardião)', () => {
     expect(formatSecondsHuman(1800)).toBe('30min');
     expect(formatSecondsHuman(10800)).toBe('3h');
     expect(formatSecondsHuman(null)).toBe('padrão');
+    expect(formatTokensHuman(8192)).toBe('8k');
+    expect(formatTokensHuman(262144)).toBe('256k');
+    expect(formatTokensHuman(1_000_000)).toBe('1M');
+    expect(formatTokensHuman(null)).toBe('padrão');
+
+    const withLimits: UpdateOpenClawConfigRequest = {
+      maxConcurrent: 8,
+      timeoutSeconds: 10800,
+      primaryModel: 'llama-gpu-qwen4/qwen4-35b-a3b',
+      fallbackModels: ['alibaba/qwen3.8-flash'],
+      imageModel: 'llama-gpu-qwen4/qwen4-35b-a3b',
+      toolResultMaxChars: 100000,
+      userTimezone: 'America/Sao_Paulo',
+      compaction: { ...sampleConfig.compaction },
+      providerTimeouts: { 'llama-gpu-qwen4': 10800, alibaba: 1800 },
+      modelLimits: {
+        'llama-gpu-qwen4/qwen4-35b-a3b': {
+          contextWindow: 262144,
+          maxTokens: 32768,
+        },
+        'alibaba/qwen3.8-flash': {
+          contextWindow: 131072,
+          maxTokens: null,
+        },
+      },
+    };
+    const limitsDiff = buildOpenClawBatchUpdates(sampleConfig, withLimits);
+    expect(limitsDiff.updates).toEqual([
+      {
+        path: 'models.providers.llama-gpu-qwen4.models.0.maxTokens',
+        value: 32768,
+      },
+      {
+        path: 'models.providers.llama-gpu-qwen4.maxTokens',
+        value: 32768,
+      },
+      {
+        path: 'models.providers.alibaba.models.1.contextWindow',
+        value: 131072,
+      },
+    ]);
+    expect(limitsDiff.unsetPaths).toEqual([
+      'models.providers.alibaba.models.1.maxTokens',
+    ]);
 
     expect(
       WatchdogStateSchema.safeParse({

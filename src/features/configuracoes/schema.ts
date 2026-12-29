@@ -1,11 +1,25 @@
 import { z } from 'zod';
 
+export const OpenClawProviderModelLimitsSchema = z.object({
+  index: z.number().int().nonnegative(),
+  id: z.string().min(1),
+  name: z.string().optional(),
+  contextWindow: z.number().int().positive().nullable(),
+  maxTokens: z.number().int().positive().nullable(),
+});
+export type OpenClawProviderModelLimits = z.infer<
+  typeof OpenClawProviderModelLimitsSchema
+>;
+
 export const OpenClawProviderTimeoutSchema = z.object({
   id: z.string().min(1),
   api: z.string().optional(),
   baseUrl: z.string().optional(),
   timeoutSeconds: z.number().int().positive().nullable(),
+  contextWindow: z.number().int().positive().nullable().optional(),
+  maxTokens: z.number().int().positive().nullable().optional(),
   modelCount: z.number().int().nonnegative(),
+  models: z.array(OpenClawProviderModelLimitsSchema).default([]),
 });
 export type OpenClawProviderTimeout = z.infer<
   typeof OpenClawProviderTimeoutSchema
@@ -59,6 +73,15 @@ export const UpdateOpenClawConfigRequestSchema = z.object({
     z.string().min(1),
     z.number().int().min(10).max(86_400).nullable(),
   ),
+  modelLimits: z
+    .record(
+      z.string().min(1),
+      z.object({
+        contextWindow: z.number().int().min(1024).max(4_000_000).nullable(),
+        maxTokens: z.number().int().min(256).max(500_000).nullable(),
+      }),
+    )
+    .optional(),
 });
 export type UpdateOpenClawConfigRequest = z.infer<
   typeof UpdateOpenClawConfigRequestSchema
@@ -214,13 +237,14 @@ export function buildOpenClawBatchUpdates(
 
   // Timeouts por provider (apenas providers existentes na config)
   const currentProviders = new Map(
-    current.providers.map((p) => [p.id, p.timeoutSeconds]),
+    current.providers.map((p) => [p.id, p]),
   );
   for (const [providerId, nextTimeout] of Object.entries(
     next.providerTimeouts,
   )) {
-    if (!currentProviders.has(providerId)) continue;
-    const prevTimeout = currentProviders.get(providerId) ?? null;
+    const provider = currentProviders.get(providerId);
+    if (!provider) continue;
+    const prevTimeout = provider.timeoutSeconds ?? null;
     if (nextTimeout === prevTimeout) continue;
 
     const path = `models.providers.${providerId}.timeoutSeconds`;
@@ -231,7 +255,69 @@ export function buildOpenClawBatchUpdates(
     }
   }
 
+  // Limites por modelo (contextWindow e maxTokens em models.providers.<id>.models.<idx>.*)
+  if (next.modelLimits) {
+    for (const provider of current.providers) {
+      for (const model of provider.models) {
+        const ref = `${provider.id}/${model.id}`;
+        const nextLimit = next.modelLimits[ref];
+        if (!nextLimit) continue;
+
+        const prevCtx = model.contextWindow ?? null;
+        if (nextLimit.contextWindow !== prevCtx) {
+          const path = `models.providers.${provider.id}.models.${model.index}.contextWindow`;
+          if (nextLimit.contextWindow === null) {
+            unsetPaths.push(path);
+          } else {
+            updates.push({ path, value: nextLimit.contextWindow });
+          }
+          if (provider.models.length === 1 && provider.contextWindow != null) {
+            const pPath = `models.providers.${provider.id}.contextWindow`;
+            if (nextLimit.contextWindow === null) {
+              unsetPaths.push(pPath);
+            } else {
+              updates.push({ path: pPath, value: nextLimit.contextWindow });
+            }
+          }
+        }
+
+        const prevMax = model.maxTokens ?? null;
+        if (nextLimit.maxTokens !== prevMax) {
+          const path = `models.providers.${provider.id}.models.${model.index}.maxTokens`;
+          if (nextLimit.maxTokens === null) {
+            unsetPaths.push(path);
+          } else {
+            updates.push({ path, value: nextLimit.maxTokens });
+          }
+          if (provider.models.length === 1 && provider.maxTokens != null) {
+            const pPath = `models.providers.${provider.id}.maxTokens`;
+            if (nextLimit.maxTokens === null) {
+              unsetPaths.push(pPath);
+            } else {
+              updates.push({ path: pPath, value: nextLimit.maxTokens });
+            }
+          }
+        }
+      }
+    }
+  }
+
   return { updates, unsetPaths };
+}
+
+export function formatTokensHuman(tokens: number | null | undefined): string {
+  if (tokens === null || tokens === undefined || !Number.isFinite(tokens)) {
+    return 'padrão';
+  }
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000;
+    return Number.isInteger(m) ? `${m}M` : `${m.toFixed(1)}M`;
+  }
+  if (tokens >= 1024) {
+    const k = Math.round(tokens / 1024);
+    return `${k}k`;
+  }
+  return String(tokens);
 }
 
 export function formatSecondsHuman(seconds: number | null | undefined): string {

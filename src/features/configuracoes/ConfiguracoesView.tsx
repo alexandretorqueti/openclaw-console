@@ -24,6 +24,7 @@ import {
 } from './api';
 import {
   formatSecondsHuman,
+  formatTokensHuman,
   type OpenClawConfigResponse,
   type UpdateOpenClawConfigRequest,
   type WatchdogConfig,
@@ -32,6 +33,11 @@ import {
 } from './schema';
 
 type SettingsTab = 'openclaw' | 'guardiao';
+
+interface ModelLimitDraft {
+  contextWindow: number | null;
+  maxTokens: number | null;
+}
 
 interface OpenClawDraft {
   maxConcurrent: number;
@@ -43,6 +49,7 @@ interface OpenClawDraft {
   userTimezone: string;
   compaction: OpenClawConfigResponse['compaction'];
   providerTimeouts: Record<string, number | null>;
+  modelLimits: Record<string, ModelLimitDraft>;
 }
 
 const TIMEOUT_PRESETS = [
@@ -50,6 +57,13 @@ const TIMEOUT_PRESETS = [
   { label: '30m', seconds: 1800 },
   { label: '1h', seconds: 3600 },
   { label: '3h', seconds: 10800 },
+];
+
+const MAX_TOKENS_PRESETS = [
+  { label: '8k', tokens: 8192 },
+  { label: '16k', tokens: 16384 },
+  { label: '32k', tokens: 32768 },
+  { label: '64k', tokens: 65536 },
 ];
 
 const CONCURRENCY_PRESETS = [3, 6, 8, 12];
@@ -92,8 +106,15 @@ const WATCHDOG_ACTION_META: Record<
 
 function draftFromConfig(cfg: OpenClawConfigResponse): OpenClawDraft {
   const providerTimeouts: Record<string, number | null> = {};
+  const modelLimits: Record<string, ModelLimitDraft> = {};
   for (const p of cfg.providers) {
     providerTimeouts[p.id] = p.timeoutSeconds;
+    for (const m of p.models) {
+      modelLimits[`${p.id}/${m.id}`] = {
+        contextWindow: m.contextWindow,
+        maxTokens: m.maxTokens,
+      };
+    }
   }
   return {
     maxConcurrent: cfg.maxConcurrent,
@@ -105,6 +126,7 @@ function draftFromConfig(cfg: OpenClawConfigResponse): OpenClawDraft {
     userTimezone: cfg.userTimezone,
     compaction: { ...cfg.compaction },
     providerTimeouts,
+    modelLimits,
   };
 }
 
@@ -202,6 +224,7 @@ function OpenClawSettingsTab() {
         userTimezone: draft.userTimezone,
         compaction: draft.compaction,
         providerTimeouts: draft.providerTimeouts,
+        modelLimits: draft.modelLimits,
       };
       const updated = await saveOpenClawConfig(payload);
       setConfig(updated);
@@ -476,17 +499,18 @@ function OpenClawSettingsTab() {
         </div>
       </section>
 
-      {/* Card 2: Timeouts por Provider / Modelo */}
+      {/* Card 2: Timeouts, Contexto e Max Tokens por Provider / Modelo */}
       <section style={styles.card}>
         <div style={styles.cardHeader}>
           <Clock size={15} color="#38bdf8" />
           <div>
             <div style={styles.cardTitle}>
-              Timeouts por Provider / Modelo (<code>models.providers.*.timeoutSeconds</code>)
+              Providers e Limites de Modelos (Timeout, Contexto e Max Tokens)
             </div>
             <div style={styles.cardSub}>
-              Define o timeout HTTP/stream de cada provider configurado. Deixe em
-              branco para usar o padrão do Gateway.
+              Ajuste o timeout HTTP/stream por provider e a janela de contexto (
+              <code>contextWindow</code>) + limite de saída (
+              <code>maxTokens</code>) de cada modelo.
             </div>
           </div>
         </div>
@@ -495,85 +519,229 @@ function OpenClawSettingsTab() {
           {config.providers.map((provider) => {
             const val = draft.providerTimeouts[provider.id] ?? null;
             return (
-              <div key={provider.id} style={styles.providerRow}>
-                <div style={styles.providerInfo}>
-                  <div style={styles.providerTitleRow}>
-                    <span style={styles.providerId}>{provider.id}</span>
-                    <span style={styles.miniTag}>
-                      {provider.modelCount} modelo
-                      {provider.modelCount === 1 ? '' : 's'}
-                    </span>
-                    {provider.api && (
-                      <span style={styles.miniTagMuted}>{provider.api}</span>
+              <div key={provider.id} style={styles.providerBlock}>
+                <div style={styles.providerRow}>
+                  <div style={styles.providerInfo}>
+                    <div style={styles.providerTitleRow}>
+                      <span style={styles.providerId}>{provider.id}</span>
+                      <span style={styles.miniTag}>
+                        {provider.modelCount} modelo
+                        {provider.modelCount === 1 ? '' : 's'}
+                      </span>
+                      {provider.api && (
+                        <span style={styles.miniTagMuted}>{provider.api}</span>
+                      )}
+                    </div>
+                    {provider.baseUrl && (
+                      <div style={styles.providerUrl}>{provider.baseUrl}</div>
                     )}
                   </div>
-                  {provider.baseUrl && (
-                    <div style={styles.providerUrl}>{provider.baseUrl}</div>
-                  )}
-                </div>
 
-                <div style={styles.providerControl}>
-                  <input
-                    type="number"
-                    min={10}
-                    max={86400}
-                    step={60}
-                    placeholder="padrão"
-                    value={val ?? ''}
-                    onChange={(e) => {
-                      const raw = e.target.value.trim();
-                      const nextVal =
-                        raw === ''
-                          ? null
-                          : Math.max(10, Math.min(86400, Math.round(Number(raw))));
-                      setDraft((curr) =>
-                        curr
-                          ? {
-                              ...curr,
-                              providerTimeouts: {
-                                ...curr.providerTimeouts,
-                                [provider.id]: Number.isFinite(nextVal)
-                                  ? nextVal
-                                  : null,
-                              },
-                            }
-                          : curr,
-                      );
-                      setSavedNotice(false);
-                    }}
-                    style={{ ...styles.numberInput, width: '104px' }}
-                    aria-label={`Timeout em segundos do provider ${provider.id}`}
-                  />
-                  <span style={styles.humanBadge}>{formatSecondsHuman(val)}</span>
-                  <div style={styles.presetsRow}>
-                    {TIMEOUT_PRESETS.map((p) => (
-                      <button
-                        key={p.seconds}
-                        type="button"
-                        onClick={() => {
-                          setDraft((curr) =>
-                            curr
-                              ? {
-                                  ...curr,
-                                  providerTimeouts: {
-                                    ...curr.providerTimeouts,
-                                    [provider.id]: p.seconds,
-                                  },
-                                }
-                              : curr,
-                          );
-                          setSavedNotice(false);
-                        }}
-                        style={{
-                          ...styles.presetBtn,
-                          ...(val === p.seconds ? styles.presetBtnActive : {}),
-                        }}
-                      >
-                        {p.label}
-                      </button>
-                    ))}
+                  <div style={styles.providerControl}>
+                    <span style={styles.controlLabel}>Timeout (s)</span>
+                    <input
+                      type="number"
+                      min={10}
+                      max={86400}
+                      step={60}
+                      placeholder="padrão"
+                      value={val ?? ''}
+                      onChange={(e) => {
+                        const raw = e.target.value.trim();
+                        const nextVal =
+                          raw === ''
+                            ? null
+                            : Math.max(
+                                10,
+                                Math.min(86400, Math.round(Number(raw))),
+                              );
+                        setDraft((curr) =>
+                          curr
+                            ? {
+                                ...curr,
+                                providerTimeouts: {
+                                  ...curr.providerTimeouts,
+                                  [provider.id]: Number.isFinite(nextVal)
+                                    ? nextVal
+                                    : null,
+                                },
+                              }
+                            : curr,
+                        );
+                        setSavedNotice(false);
+                      }}
+                      style={{ ...styles.numberInput, width: '96px' }}
+                      aria-label={`Timeout em segundos do provider ${provider.id}`}
+                    />
+                    <span style={styles.humanBadge}>
+                      {formatSecondsHuman(val)}
+                    </span>
+                    <div style={styles.presetsRow}>
+                      {TIMEOUT_PRESETS.map((p) => (
+                        <button
+                          key={p.seconds}
+                          type="button"
+                          onClick={() => {
+                            setDraft((curr) =>
+                              curr
+                                ? {
+                                    ...curr,
+                                    providerTimeouts: {
+                                      ...curr.providerTimeouts,
+                                      [provider.id]: p.seconds,
+                                    },
+                                  }
+                                : curr,
+                            );
+                            setSavedNotice(false);
+                          }}
+                          style={{
+                            ...styles.presetBtn,
+                            ...(val === p.seconds ? styles.presetBtnActive : {}),
+                          }}
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
+
+                {provider.models.length > 0 && (
+                  <div style={styles.modelLimitsList}>
+                    {provider.models.map((model) => {
+                      const ref = `${provider.id}/${model.id}`;
+                      const limits = draft.modelLimits[ref] ?? {
+                        contextWindow: model.contextWindow,
+                        maxTokens: model.maxTokens,
+                      };
+                      const updateModelLimit = (
+                        patch: Partial<ModelLimitDraft>,
+                      ) => {
+                        setDraft((curr) =>
+                          curr
+                            ? {
+                                ...curr,
+                                modelLimits: {
+                                  ...curr.modelLimits,
+                                  [ref]: {
+                                    contextWindow: limits.contextWindow,
+                                    maxTokens: limits.maxTokens,
+                                    ...patch,
+                                  },
+                                },
+                              }
+                            : curr,
+                        );
+                        setSavedNotice(false);
+                      };
+
+                      return (
+                        <div key={ref} style={styles.modelLimitRow}>
+                          <div style={styles.modelLimitName} title={ref}>
+                            <span style={styles.modelLimitId}>{model.id}</span>
+                            {model.name && model.name !== model.id && (
+                              <span style={styles.miniTagMuted}>
+                                {model.name}
+                              </span>
+                            )}
+                          </div>
+
+                          <div style={styles.modelLimitControls}>
+                            <div style={styles.limitInputGroup}>
+                              <span style={styles.controlLabel}>Contexto</span>
+                              <input
+                                type="number"
+                                min={1024}
+                                max={4000000}
+                                step={4096}
+                                placeholder="padrão"
+                                value={limits.contextWindow ?? ''}
+                                onChange={(e) => {
+                                  const raw = e.target.value.trim();
+                                  const nextVal =
+                                    raw === ''
+                                      ? null
+                                      : Math.max(
+                                          1024,
+                                          Math.min(
+                                            4_000_000,
+                                            Math.round(Number(raw)),
+                                          ),
+                                        );
+                                  updateModelLimit({
+                                    contextWindow: Number.isFinite(nextVal)
+                                      ? nextVal
+                                      : null,
+                                  });
+                                }}
+                                style={{ ...styles.numberInput, width: '104px' }}
+                                aria-label={`Contexto (contextWindow) do modelo ${ref}`}
+                              />
+                              <span style={styles.humanBadge}>
+                                {formatTokensHuman(limits.contextWindow)}
+                              </span>
+                            </div>
+
+                            <div style={styles.limitInputGroup}>
+                              <span style={styles.controlLabel}>Max tokens</span>
+                              <input
+                                type="number"
+                                min={256}
+                                max={500000}
+                                step={1024}
+                                placeholder="padrão"
+                                value={limits.maxTokens ?? ''}
+                                onChange={(e) => {
+                                  const raw = e.target.value.trim();
+                                  const nextVal =
+                                    raw === ''
+                                      ? null
+                                      : Math.max(
+                                          256,
+                                          Math.min(
+                                            500_000,
+                                            Math.round(Number(raw)),
+                                          ),
+                                        );
+                                  updateModelLimit({
+                                    maxTokens: Number.isFinite(nextVal)
+                                      ? nextVal
+                                      : null,
+                                  });
+                                }}
+                                style={{ ...styles.numberInput, width: '92px' }}
+                                aria-label={`Max tokens de saída do modelo ${ref}`}
+                              />
+                              <span style={styles.humanBadge}>
+                                {formatTokensHuman(limits.maxTokens)}
+                              </span>
+                              <div style={styles.presetsRow}>
+                                {MAX_TOKENS_PRESETS.map((p) => (
+                                  <button
+                                    key={p.tokens}
+                                    type="button"
+                                    onClick={() =>
+                                      updateModelLimit({ maxTokens: p.tokens })
+                                    }
+                                    style={{
+                                      ...styles.presetBtn,
+                                      ...(limits.maxTokens === p.tokens
+                                        ? styles.presetBtnActive
+                                        : {}),
+                                    }}
+                                  >
+                                    {p.label}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             );
           })}
@@ -1459,7 +1627,15 @@ const styles: Record<string, React.CSSProperties> = {
   providerTable: {
     display: 'flex',
     flexDirection: 'column',
-    gap: '8px',
+    gap: '10px',
+  },
+  providerBlock: {
+    display: 'flex',
+    flexDirection: 'column',
+    borderRadius: '9px',
+    border: '1px solid #27272a',
+    backgroundColor: '#111114',
+    overflow: 'hidden',
   },
   providerRow: {
     display: 'flex',
@@ -1468,9 +1644,52 @@ const styles: Record<string, React.CSSProperties> = {
     gap: '12px',
     flexWrap: 'wrap',
     padding: '10px 12px',
-    borderRadius: '9px',
-    border: '1px solid #27272a',
-    backgroundColor: '#111114',
+  },
+  controlLabel: {
+    fontSize: '11px',
+    color: '#a1a1aa',
+    whiteSpace: 'nowrap',
+  },
+  modelLimitsList: {
+    display: 'flex',
+    flexDirection: 'column',
+    borderTop: '1px solid #27272a',
+    backgroundColor: '#0c0c0f',
+  },
+  modelLimitRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: '12px',
+    flexWrap: 'wrap',
+    padding: '8px 12px',
+    borderBottom: '1px solid #18181b',
+  },
+  modelLimitName: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
+    minWidth: '180px',
+    flex: 1,
+    flexWrap: 'wrap',
+  },
+  modelLimitId: {
+    fontSize: '12px',
+    fontFamily: 'monospace',
+    fontWeight: 600,
+    color: '#e4e4e7',
+  },
+  modelLimitControls: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '14px',
+    flexWrap: 'wrap',
+  },
+  limitInputGroup: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '6px',
+    flexWrap: 'wrap',
   },
   providerInfo: {
     display: 'flex',
