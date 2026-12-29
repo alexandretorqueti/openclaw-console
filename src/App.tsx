@@ -1,0 +1,1014 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ConsoleLayout } from './layouts/ConsoleLayout';
+import { AgenteSelect } from './features/listar-agentes/AgenteSelect';
+import { SessaoListView } from './features/listar-sessoes/SessaoListView';
+import { HistoricoView } from './features/exibir-historico/HistoricoView';
+import { ComposerView } from './features/enviar-mensagem/ComposerView';
+import { ProvidersView } from './features/listar-providers/ProvidersView';
+import { AgentesView } from './features/manutencao-agentes/AgentesView';
+import { AgendamentosView } from './features/agendamentos/AgendamentosView';
+import { ConfiguracoesView } from './features/configuracoes/ConfiguracoesView';
+import { ConexoesView } from './features/gerenciar-conexoes/ConexoesView';
+import {
+  NotificationBell,
+  NotificationToast,
+} from './features/notificacoes-chat/NotificationCenter';
+import { useChatNotifications } from './features/notificacoes-chat/useChatNotifications';
+import {
+  ChatAbortRequestSchema,
+  ChatAbortResponseSchema,
+} from './features/enviar-mensagem/schema';
+import {
+  useChatStream,
+  type LiveActivityEvent,
+} from './features/enviar-mensagem/useChatStream';
+import {
+  PENDING_STORAGE_KEY,
+  extractThinkingFromActivity,
+  loadPersistedRuns,
+  mergeThinkingChunk,
+  normalizeToolActivity,
+  reconcilePendingWithHistory,
+  savePersistedRuns,
+  upsertLiveActivity,
+  type PendingUserMessage,
+  type PersistedSessionRun,
+} from './features/enviar-mensagem/pendingMessages';
+import type { ChatMessage } from './features/exibir-historico/schema';
+import {
+  ListarSessoesResponseSchema,
+  type SessaoItem,
+} from './features/listar-sessoes/schema';
+
+interface SessionRuntimeState {
+  processing: boolean;
+  aborting: boolean;
+  activeRunId?: string;
+  userAbortedAt?: number;
+  startedAt?: number;
+  liveText: string;
+  liveThinking: string;
+  liveActivities: LiveActivityEvent[];
+  pendingMessages: PendingUserMessage[];
+  reloadKey: number;
+  error: string | null;
+  lastEventAt?: number;
+  lastHistoryMessageId?: string | null;
+}
+
+const EMPTY_SESSION_STATE: SessionRuntimeState = {
+  processing: false,
+  aborting: false,
+  liveText: '',
+  liveThinking: '',
+  liveActivities: [],
+  pendingMessages: [],
+  reloadKey: 0,
+  error: null,
+};
+
+function createEmptySessionState(): SessionRuntimeState {
+  return {
+    ...EMPTY_SESSION_STATE,
+    liveActivities: [],
+    pendingMessages: [],
+  };
+}
+
+function hydrateInitialStates(): Record<string, SessionRuntimeState> {
+  const persisted = loadPersistedRuns();
+  const initial: Record<string, SessionRuntimeState> = {};
+  for (const [sessionKey, run] of Object.entries(persisted)) {
+    initial[sessionKey] = {
+      ...createEmptySessionState(),
+      processing: run.processing,
+      startedAt: run.startedAt,
+      pendingMessages: run.pendingMessages,
+    };
+  }
+  return initial;
+}
+
+function toPersistedMap(
+  states: Record<string, SessionRuntimeState>,
+): Record<string, PersistedSessionRun> {
+  const now = Date.now();
+  const map: Record<string, PersistedSessionRun> = {};
+  for (const [sessionKey, state] of Object.entries(states)) {
+    if (state.pendingMessages.length === 0 && !state.processing) continue;
+    map[sessionKey] = {
+      pendingMessages: state.pendingMessages,
+      processing: state.processing,
+      startedAt: state.startedAt ?? now,
+      updatedAt: now,
+    };
+  }
+  return map;
+}
+
+function normalizeTimestampMs(ts?: number): number | undefined {
+  if (typeof ts !== 'number' || !Number.isFinite(ts)) return undefined;
+  return ts < 10_000_000_000 ? ts * 1000 : ts;
+}
+
+function extractAgentId(
+  sessionKey: string,
+  explicitAgentId?: string,
+): string | undefined {
+  if (explicitAgentId) return explicitAgentId;
+  const match = /^agent:([^:]+):/.exec(sessionKey);
+  return match?.[1];
+}
+
+export function App() {
+  const [activeNav, setActiveNav] = useState('sessoes');
+  const [agentId, setAgentId] = useState('');
+  const [autoSelectFirstForAgent, setAutoSelectFirstForAgent] = useState<
+    string | null
+  >(null);
+  const [agentsVersion, setAgentsVersion] = useState(0);
+  const [sessionsVersion, setSessionsVersion] = useState(0);
+  const [agentLastActivity, setAgentLastActivity] = useState<
+    Record<string, number>
+  >({});
+  const [sessaoAtiva, setSessaoAtiva] = useState<SessaoItem | null>(null);
+  const [sessionStates, setSessionStates] = useState<
+    Record<string, SessionRuntimeState>
+  >(() => hydrateInitialStates());
+
+  const {
+    notifications,
+    toast,
+    dismissToast,
+    markRead,
+    notifyChatFinal,
+    notifySessionEvent,
+  } = useChatNotifications({
+    activeNav,
+    activeSessionKey: sessaoAtiva?.key ?? null,
+  });
+
+  const touchAgentActivity = useCallback((targetAgentId: string | undefined, ts: number) => {
+    if (!targetAgentId || !Number.isFinite(ts) || ts <= 0) return;
+    setAgentLastActivity((current) =>
+      (current[targetAgentId] ?? 0) < ts
+        ? { ...current, [targetAgentId]: ts }
+        : current,
+    );
+  }, []);
+
+  const sessionStatesRef = useRef(sessionStates);
+  useEffect(() => {
+    sessionStatesRef.current = sessionStates;
+  }, [sessionStates]);
+
+  const updateSessionState = useCallback(
+    (
+      sessionKey: string,
+      updater: (prev: SessionRuntimeState) => SessionRuntimeState,
+      persist = false,
+    ) => {
+      setSessionStates((prevMap) => {
+        const current = prevMap[sessionKey] ?? createEmptySessionState();
+        const next = updater(current);
+        if (next === current) return prevMap;
+        const nextMap = { ...prevMap, [sessionKey]: next };
+        if (persist) {
+          savePersistedRuns(toPersistedMap(nextMap));
+        }
+        return nextMap;
+      });
+    },
+    [],
+  );
+
+  // Sincroniza mensagens pendentes entre abas do mesmo navegador
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== PENDING_STORAGE_KEY) return;
+      const persisted = loadPersistedRuns();
+      setSessionStates((prevMap) => {
+        const nextMap = { ...prevMap };
+        for (const [key, run] of Object.entries(persisted)) {
+          const existing = nextMap[key] ?? createEmptySessionState();
+          nextMap[key] = {
+            ...existing,
+            pendingMessages: run.pendingMessages,
+            processing: existing.processing || run.processing,
+            startedAt: existing.startedAt ?? run.startedAt,
+          };
+        }
+        return nextMap;
+      });
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
+
+  const verifyRemoteSessionStatus = useCallback(
+    async (sessionKey: string, targetAgentId: string, signal?: AbortSignal) => {
+      if (!sessionKey || !targetAgentId) return;
+      try {
+        const params = new URLSearchParams({
+          agentId: targetAgentId,
+          limit: '200',
+          offset: '0',
+        });
+        const res = await fetch(`/api/sessoes?${params.toString()}`, { signal });
+        if (!res.ok) return;
+        const parsed = ListarSessoesResponseSchema.safeParse(await res.json());
+        if (!parsed.success) return;
+
+        const match = parsed.data.sessions.find((s) => s.key === sessionKey);
+        if (!match) return;
+
+        const now = Date.now();
+        updateSessionState(
+          sessionKey,
+          (prev) => {
+            if (match.hasActiveRun) {
+              if (prev.processing) return prev;
+              return {
+                ...prev,
+                processing: true,
+                startedAt:
+                  prev.startedAt ??
+                  normalizeTimestampMs(match.lastActivityAt ?? match.updatedAt) ??
+                  now,
+              };
+            }
+
+            // Só limpa processing com base em hasActiveRun=false se não houve envio ou evento recente
+            const recentEvent =
+              prev.lastEventAt !== undefined && now - prev.lastEventAt < 5000;
+            const recentSend = prev.pendingMessages.some(
+              (m) => now - m.sentAt < 5000,
+            );
+            if (!prev.processing || recentEvent || recentSend) {
+              return prev;
+            }
+
+            return {
+              ...prev,
+              processing: false,
+              startedAt: undefined,
+              liveText: '',
+              liveThinking: '',
+              liveActivities: [],
+              reloadKey: prev.reloadKey + 1,
+            };
+          },
+          true,
+        );
+      } catch {
+        // Ignora abort ou falha temporária de rede na verificação auxiliar
+      }
+    },
+    [updateSessionState],
+  );
+
+  // Stream SSE global: acompanha todas as sessões sem perder eventos ao trocar de chat
+  useChatStream({
+    enabled: true,
+    onSessionActivity: (activityAgentId, activityAt) => {
+      touchAgentActivity(activityAgentId, activityAt);
+    },
+    onSessionUpdate: (session) => {
+      notifySessionEvent(session);
+    },
+    onDelta: (sessionKey, delta, replace, ev) => {
+      const now = Date.now();
+      touchAgentActivity(extractAgentId(sessionKey, ev.agentId), now);
+      const thinkingChunk =
+        typeof ev.deltaThinking === 'string' && ev.deltaThinking
+          ? { chunk: ev.deltaThinking, isDelta: true }
+          : typeof ev.thinking === 'string' && ev.thinking
+            ? { chunk: ev.thinking, isDelta: false }
+            : typeof ev.message?.thinking === 'string' && ev.message.thinking
+              ? { chunk: ev.message.thinking, isDelta: false }
+              : null;
+
+      updateSessionState(
+        sessionKey,
+        (prev) => ({
+          ...prev,
+          processing: true,
+          aborting: false,
+          activeRunId: ev.runId ?? prev.activeRunId,
+          startedAt: prev.startedAt ?? now,
+          lastEventAt: now,
+          liveText: replace ? delta : prev.liveText + delta,
+          liveThinking: thinkingChunk
+            ? mergeThinkingChunk(
+                prev.liveThinking,
+                thinkingChunk.chunk,
+                thinkingChunk.isDelta,
+              )
+            : prev.liveThinking,
+        }),
+        false,
+      );
+    },
+    onActivity: (sessionKey, ev) => {
+      const now = Date.now();
+      const nestedPhase =
+        typeof ev.data?.phase === 'string' ? ev.data.phase : undefined;
+      const phase = (ev.phase ?? nestedPhase ?? '').toLowerCase();
+      if (ev.stream === 'lifecycle' && (phase === 'end' || phase === 'error')) {
+        return;
+      }
+
+      const { chunk, isDelta, replace } = extractThinkingFromActivity(ev);
+      const activityItem = normalizeToolActivity(ev);
+
+      updateSessionState(
+        sessionKey,
+        (prev) => ({
+          ...prev,
+          processing: true,
+          aborting: false,
+          activeRunId: ev.runId ?? prev.activeRunId,
+          startedAt: prev.startedAt ?? now,
+          lastEventAt: now,
+          liveThinking: chunk
+            ? replace
+              ? chunk
+              : mergeThinkingChunk(prev.liveThinking, chunk, isDelta)
+            : prev.liveThinking,
+          liveActivities: activityItem
+            ? upsertLiveActivity(
+                prev.liveActivities,
+                activityItem as LiveActivityEvent,
+              )
+            : prev.liveActivities,
+        }),
+        false,
+      );
+    },
+    onTerminal: (sessionKey, ev) => {
+      const now = Date.now();
+      const ownerAgentId = extractAgentId(sessionKey, ev.agentId);
+      touchAgentActivity(ownerAgentId, now);
+      const isError = ev.state === 'error' || ev.state === 'aborted';
+
+      if (ev.state === 'final' && ownerAgentId) {
+        const fallbackText =
+          !ev.message || ev.message.role === 'assistant'
+            ? sessionStatesRef.current[sessionKey]?.liveText
+            : undefined;
+        notifyChatFinal({
+          sessionKey,
+          agentId: ownerAgentId,
+          role: ev.message?.role,
+          content: ev.message?.content || fallbackText,
+        });
+      }
+
+      updateSessionState(
+        sessionKey,
+        (prev) => {
+          const wasUserAbort =
+            ev.state === 'aborted' &&
+            prev.userAbortedAt !== undefined &&
+            now - prev.userAbortedAt < 10_000;
+
+          return {
+            ...prev,
+            processing: false,
+            aborting: false,
+            activeRunId: undefined,
+            startedAt: undefined,
+            lastEventAt: now,
+            liveText: '',
+            liveThinking: '',
+            liveActivities: [],
+            reloadKey: prev.reloadKey + 1,
+            error:
+              isError && !wasUserAbort
+                ? (ev.errorMessage ?? `Execução encerrada (${ev.state}).`)
+                : null,
+          };
+        },
+        true,
+      );
+
+      // Aguarda um instante para o Gateway persistir o turno antes de reconciliar o histórico
+      window.setTimeout(() => {
+        updateSessionState(sessionKey, (prev) => ({
+          ...prev,
+          reloadKey: prev.reloadKey + 1,
+        }));
+      }, 900);
+
+      window.setTimeout(() => {
+        updateSessionState(sessionKey, (prev) => {
+          if (prev.pendingMessages.length === 0) return prev;
+          return {
+            ...prev,
+            reloadKey: prev.reloadKey + 1,
+          };
+        });
+      }, 2200);
+    },
+  });
+
+  // Verifica status remoto ao abrir/trocar de sessão
+  useEffect(() => {
+    if (!sessaoAtiva) return;
+    const controller = new AbortController();
+    const { key, agentId: targetAgentId } = sessaoAtiva;
+    const timer = window.setTimeout(() => {
+      void verifyRemoteSessionStatus(key, targetAgentId, controller.signal);
+    }, 0);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [sessaoAtiva, verifyRemoteSessionStatus]);
+
+  const activeState = sessaoAtiva
+    ? (sessionStates[sessaoAtiva.key] ?? EMPTY_SESSION_STATE)
+    : EMPTY_SESSION_STATE;
+
+  // Polling leve de reconciliação apenas enquanto a sessão aberta está processando sem SSE recente
+  useEffect(() => {
+    if (!sessaoAtiva || !activeState.processing) return;
+    const targetKey = sessaoAtiva.key;
+    const targetAgent = sessaoAtiva.agentId;
+
+    const timer = window.setInterval(() => {
+      const current = sessionStatesRef.current[targetKey];
+      if (!current?.processing) return;
+      const idleMs = Date.now() - (current.lastEventAt ?? 0);
+      if (idleMs < 3500) return;
+
+      updateSessionState(targetKey, (prev) => ({
+        ...prev,
+        reloadKey: prev.reloadKey + 1,
+      }));
+      void verifyRemoteSessionStatus(targetKey, targetAgent);
+    }, 4000);
+
+    return () => window.clearInterval(timer);
+  }, [
+    sessaoAtiva,
+    activeState.processing,
+    updateSessionState,
+    verifyRemoteSessionStatus,
+  ]);
+
+  const handleSelectSessao = useCallback(
+    (sessao: SessaoItem) => {
+      setSessaoAtiva(sessao);
+
+      updateSessionState(
+        sessao.key,
+        (prev) => {
+          const shouldMarkProcessing = prev.processing || sessao.hasActiveRun;
+          return {
+            ...prev,
+            error: null,
+            processing: shouldMarkProcessing,
+            startedAt: shouldMarkProcessing
+              ? (prev.startedAt ??
+                normalizeTimestampMs(
+                  sessao.lastActivityAt ?? sessao.updatedAt,
+                ) ??
+                Date.now())
+              : undefined,
+          };
+        },
+        false,
+      );
+    },
+    [updateSessionState],
+  );
+
+  const handleHistoryLoaded = useCallback(
+    (sessionKey: string, rawMessages: ChatMessage[]) => {
+      const lastId = rawMessages.length > 0 ? rawMessages[rawMessages.length - 1].id : null;
+
+      updateSessionState(
+        sessionKey,
+        (prev) => {
+          const reconciled = reconcilePendingWithHistory(
+            prev.pendingMessages,
+            rawMessages,
+          );
+
+          const pendingChanged =
+            reconciled.unansweredPending.length !== prev.pendingMessages.length;
+          const shouldStopProcessing =
+            reconciled.allAnswered &&
+            prev.processing &&
+            (prev.lastEventAt === undefined || Date.now() - prev.lastEventAt > 2000);
+
+          if (
+            !pendingChanged &&
+            !shouldStopProcessing &&
+            prev.lastHistoryMessageId === lastId
+          ) {
+            return prev;
+          }
+
+          return {
+            ...prev,
+            lastHistoryMessageId: lastId,
+            pendingMessages: reconciled.unansweredPending,
+            ...(shouldStopProcessing
+              ? {
+                  processing: false,
+                  startedAt: undefined,
+                  liveText: '',
+                  liveThinking: '',
+                  liveActivities: [],
+                }
+              : {}),
+          };
+        },
+        true,
+      );
+    },
+    [updateSessionState],
+  );
+
+  const handleAbortSession = useCallback(
+    async (targetSessionKey: string, targetAgentId: string) => {
+      const current = sessionStatesRef.current[targetSessionKey];
+      if (!targetSessionKey || current?.aborting) return;
+
+      const runId =
+        current?.activeRunId ??
+        current?.pendingMessages.findLast((m) => Boolean(m.runId))?.runId;
+
+      const payload = ChatAbortRequestSchema.parse({
+        sessionKey: targetSessionKey,
+        ...(targetAgentId ? { agentId: targetAgentId } : {}),
+        ...(runId ? { runId } : {}),
+      });
+
+      updateSessionState(targetSessionKey, (prev) => ({
+        ...prev,
+        aborting: true,
+        error: null,
+      }));
+
+      try {
+        const res = await fetch('/api/chat/abort', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+
+        if (!res.ok) {
+          const detail = await res.text().catch(() => '');
+          throw new Error(
+            `HTTP ${res.status}${detail ? `: ${detail.slice(0, 140)}` : ''}`,
+          );
+        }
+
+        const rawText = await res.text().catch(() => '');
+        if (rawText.trim()) {
+          try {
+            ChatAbortResponseSchema.safeParse(JSON.parse(rawText));
+          } catch {
+            // Resposta não-JSON válida é aceita quando status HTTP é 2xx
+          }
+        }
+
+        const now = Date.now();
+        updateSessionState(
+          targetSessionKey,
+          (prev) => ({
+            ...prev,
+            processing: false,
+            aborting: false,
+            activeRunId: undefined,
+            userAbortedAt: now,
+            startedAt: undefined,
+            lastEventAt: now,
+            liveText: '',
+            liveThinking: '',
+            liveActivities: [],
+            reloadKey: prev.reloadKey + 1,
+            error: null,
+          }),
+          true,
+        );
+
+        window.setTimeout(() => {
+          updateSessionState(targetSessionKey, (prev) => ({
+            ...prev,
+            reloadKey: prev.reloadKey + 1,
+          }));
+        }, 900);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        updateSessionState(targetSessionKey, (prev) => ({
+          ...prev,
+          aborting: false,
+          error: `Falha ao parar sessão: ${msg}`,
+        }));
+      }
+    },
+    [updateSessionState],
+  );
+
+  const handleCreateNewChat = useCallback(async () => {
+    if (!agentId) return;
+    const stamp = new Date().toLocaleTimeString('pt-BR', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+    const label = `Chat ${stamp}`;
+    try {
+      const res = await fetch('/api/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agentId, label }),
+      });
+      if (!res.ok) return;
+      const json = (await res.json()) as { key?: string };
+      if (typeof json.key === 'string' && json.key) {
+        setSessionsVersion((v) => v + 1);
+        setSessaoAtiva({
+          key: json.key,
+          agentId,
+          title: label,
+          label,
+          state: 'idle',
+          archived: false,
+          pinned: false,
+          unread: false,
+          hasActiveRun: false,
+          contextPercent: 0,
+        });
+      }
+    } catch {
+      // Ignora erro silencioso se criação falhar
+    }
+  }, [agentId]);
+
+  const handleOpenSessionFromProviders = useCallback(
+    async (sessionKey: string, explicitAgentId?: string) => {
+      const targetAgent =
+        extractAgentId(sessionKey, explicitAgentId) ?? agentId ?? 'main';
+
+      setActiveNav('sessoes');
+      setAutoSelectFirstForAgent(null);
+      setAgentId(targetAgent);
+      setSessaoAtiva((prev) =>
+        prev?.key === sessionKey
+          ? prev
+          : {
+              key: sessionKey,
+              agentId: targetAgent,
+              title: sessionKey,
+              state: 'active',
+              archived: false,
+              pinned: false,
+              unread: false,
+              hasActiveRun: true,
+              contextPercent: 0,
+            },
+      );
+
+      try {
+        const params = new URLSearchParams({
+          agentId: targetAgent,
+          limit: '200',
+          offset: '0',
+        });
+        const res = await fetch(`/api/sessoes?${params.toString()}`);
+        if (!res.ok) return;
+        const parsed = ListarSessoesResponseSchema.safeParse(await res.json());
+        if (!parsed.success) return;
+        const found = parsed.data.sessions.find((s) => s.key === sessionKey);
+        if (found) {
+          setSessaoAtiva(found);
+        }
+      } catch {
+        // Mantém a sessão mínima já aberta se a busca de metadados falhar
+      }
+    },
+    [agentId],
+  );
+
+  const handleAgentSelectChange = useCallback(
+    (nextAgentId: string) => {
+      if (!nextAgentId || nextAgentId === agentId) return;
+      setAgentId(nextAgentId);
+      setSessaoAtiva(null);
+      setAutoSelectFirstForAgent(nextAgentId);
+    },
+    [agentId],
+  );
+
+  const handleFirstSessionReady = useCallback(
+    (loadedAgentId: string, first: SessaoItem | null) => {
+      if (autoSelectFirstForAgent !== loadedAgentId) return;
+      setAutoSelectFirstForAgent(null);
+      if (first) {
+        handleSelectSessao(first);
+      }
+    },
+    [autoSelectFirstForAgent, handleSelectSessao],
+  );
+
+  const handleSessionRenamed = useCallback(
+    (sessionKey: string, label: string) => {
+      setSessaoAtiva((prev) =>
+        prev && prev.key === sessionKey
+          ? { ...prev, label, title: label }
+          : prev,
+      );
+    },
+    [],
+  );
+
+  const handleSessionDeleted = useCallback(
+    (sessionKey: string, nextSession: SessaoItem | null) => {
+      if (sessaoAtiva?.key !== sessionKey) return;
+      if (nextSession) {
+        handleSelectSessao(nextSession);
+      } else {
+        setSessaoAtiva(null);
+      }
+    },
+    [sessaoAtiva, handleSelectSessao],
+  );
+
+  function handleModelChanged(modelRef: string) {
+    if (!sessaoAtiva) return;
+    const slash = modelRef.indexOf('/');
+    const modelProvider = slash > 0 ? modelRef.slice(0, slash) : undefined;
+    const model = slash > 0 ? modelRef.slice(slash + 1) : modelRef;
+    setSessaoAtiva((prev) =>
+      prev ? { ...prev, model, ...(modelProvider ? { modelProvider } : {}) } : prev,
+    );
+  }
+
+  const currentModelRef = sessaoAtiva?.model
+    ? sessaoAtiva.model.includes('/')
+      ? sessaoAtiva.model
+      : sessaoAtiva.modelProvider
+        ? `${sessaoAtiva.modelProvider}/${sessaoAtiva.model}`
+        : sessaoAtiva.model
+    : undefined;
+
+  const composerProcessingLabel = activeState.liveText.trim()
+    ? 'Respondendo…'
+    : activeState.liveThinking.trim()
+      ? 'Raciocinando…'
+      : 'Pensando…';
+
+  const pageTitle =
+    activeNav === 'providers'
+      ? 'Providers'
+      : activeNav === 'conexoes'
+        ? 'Conexões'
+        : activeNav === 'agentes'
+          ? 'Manutenção de Agentes'
+          : activeNav === 'agendamentos'
+            ? 'Agendamentos'
+            : activeNav === 'configuracoes'
+              ? 'Configurações'
+              : activeNav === 'sessoes'
+                ? (sessaoAtiva ? sessaoAtiva.title : 'Sessões OpenClaw')
+                : activeNav;
+
+  return (
+    <ConsoleLayout
+      activeNav={activeNav}
+      onSelectNav={setActiveNav}
+      title={pageTitle}
+      headerRight={
+        <NotificationBell
+          notifications={notifications}
+          onSelectNotification={(item) => {
+            void markRead([
+              { key: item.session.key, agentId: item.session.agentId },
+            ]);
+            void handleOpenSessionFromProviders(
+              item.session.key,
+              item.session.agentId,
+            );
+          }}
+          onMarkAllRead={() => {
+            void markRead(
+              notifications.map((n) => ({
+                key: n.session.key,
+                agentId: n.session.agentId,
+              })),
+            );
+          }}
+        />
+      }
+    >
+      {activeNav === 'sessoes' ? (
+        <div
+          style={{
+            display: 'flex',
+            gap: '16px',
+            height: '100%',
+            minWidth: 0,
+            overflow: 'hidden',
+          }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '12px',
+              width: '260px',
+              flexShrink: 0,
+              minHeight: 0,
+              overflowY: 'auto',
+            }}
+          >
+            <AgenteSelect
+              key={agentsVersion}
+              value={agentId}
+              onChange={handleAgentSelectChange}
+              recentActivity={agentLastActivity}
+            />
+            {agentId && (
+              <SessaoListView
+                key={`${agentId}:${sessionsVersion}`}
+                agente={agentId}
+                selectedId={sessaoAtiva?.key}
+                onSelectSessao={handleSelectSessao}
+                onFirstSessionReady={handleFirstSessionReady}
+                onSessionRenamed={handleSessionRenamed}
+                onSessionDeleted={handleSessionDeleted}
+                onNovoChat={() => void handleCreateNewChat()}
+              />
+            )}
+          </div>
+
+          {sessaoAtiva ? (
+            <div
+              style={{
+                flex: 1,
+                display: 'flex',
+                flexDirection: 'column',
+                height: '100%',
+                minWidth: 0,
+                gap: '8px',
+              }}
+            >
+              <HistoricoView
+                key={sessaoAtiva.key}
+                sessionKey={sessaoAtiva.key}
+                agentId={sessaoAtiva.agentId}
+                title={sessaoAtiva.label ?? sessaoAtiva.title}
+                liveText={activeState.liveText}
+                liveThinking={activeState.liveThinking}
+                liveActivities={activeState.liveActivities}
+                pendingMessages={activeState.pendingMessages}
+                processing={activeState.processing}
+                processingStartedAt={activeState.startedAt}
+                aborting={activeState.aborting}
+                onAbort={() => {
+                  void handleAbortSession(sessaoAtiva.key, sessaoAtiva.agentId);
+                }}
+                reloadKey={activeState.reloadKey}
+                onHistoryLoaded={handleHistoryLoaded}
+              />
+              {activeState.error && (
+                <div
+                  style={{
+                    fontSize: '12px',
+                    color: '#f87171',
+                    padding: '6px 10px',
+                    background: '#2a1215',
+                    borderRadius: '6px',
+                  }}
+                >
+                  {activeState.error}
+                </div>
+              )}
+              <ComposerView
+                sessionKey={sessaoAtiva.key}
+                agentId={sessaoAtiva.agentId}
+                modelRef={currentModelRef}
+                processing={activeState.processing}
+                processingLabel={composerProcessingLabel}
+                aborting={activeState.aborting}
+                onAbort={() => {
+                  void handleAbortSession(sessaoAtiva.key, sessaoAtiva.agentId);
+                }}
+                onModelChange={handleModelChanged}
+                onStartSend={(text, clientMessageId, targetSessionKey) => {
+                  const now = Date.now();
+                  touchAgentActivity(sessaoAtiva.agentId, now);
+                  updateSessionState(
+                    targetSessionKey,
+                    (prev) => ({
+                      ...prev,
+                      error: null,
+                      liveText: '',
+                      liveThinking: '',
+                      liveActivities: [],
+                      processing: true,
+                      startedAt: now,
+                      pendingMessages: [
+                        ...prev.pendingMessages,
+                        {
+                          id: clientMessageId,
+                          text,
+                          sentAt: now,
+                          lastHistoryMessageId: prev.lastHistoryMessageId,
+                        },
+                      ],
+                    }),
+                    true,
+                  );
+                }}
+                onSent={(runId, clientMessageId, targetSessionKey) => {
+                  updateSessionState(
+                    targetSessionKey,
+                    (prev) => ({
+                      ...prev,
+                      activeRunId: runId,
+                      pendingMessages: prev.pendingMessages.map((m) =>
+                        m.id === clientMessageId ? { ...m, runId } : m,
+                      ),
+                    }),
+                    true,
+                  );
+                }}
+                onSendError={(msg, clientMessageId, targetSessionKey) => {
+                  updateSessionState(
+                    targetSessionKey,
+                    (prev) => {
+                      const remaining = clientMessageId
+                        ? prev.pendingMessages.filter((m) => m.id !== clientMessageId)
+                        : prev.pendingMessages;
+                      return {
+                        ...prev,
+                        processing: remaining.length > 0 ? prev.processing : false,
+                        startedAt: remaining.length > 0 ? prev.startedAt : undefined,
+                        pendingMessages: remaining,
+                        error: msg,
+                      };
+                    },
+                    true,
+                  );
+                }}
+              />
+            </div>
+          ) : (
+            <div style={{ flex: 1, color: '#a1a1aa', fontSize: '14px' }}>
+              Selecione uma sessão à esquerda.
+            </div>
+          )}
+        </div>
+      ) : activeNav === 'providers' ? (
+        <ProvidersView
+          onOpenSession={(sessionKey, targetAgentId) => {
+            void handleOpenSessionFromProviders(sessionKey, targetAgentId);
+          }}
+          onAbortSession={(sessionKey, targetAgentId) =>
+            handleAbortSession(
+              sessionKey,
+              extractAgentId(sessionKey, targetAgentId) ?? agentId,
+            )
+          }
+        />
+      ) : activeNav === 'conexoes' ? (
+        <ConexoesView />
+      ) : activeNav === 'agentes' ? (
+        <AgentesView
+          onAgentsChanged={() => setAgentsVersion((v) => v + 1)}
+        />
+      ) : activeNav === 'agendamentos' ? (
+        <AgendamentosView />
+      ) : activeNav === 'configuracoes' ? (
+        <ConfiguracoesView />
+      ) : (
+        <div style={{ color: '#a1a1aa', fontSize: '14px' }}>
+          Em breve: fatia <strong>{activeNav}</strong>.
+        </div>
+      )}
+
+      <NotificationToast
+        item={toast}
+        onOpen={(item) => {
+          dismissToast();
+          void markRead([
+            { key: item.session.key, agentId: item.session.agentId },
+          ]);
+          void handleOpenSessionFromProviders(
+            item.session.key,
+            item.session.agentId,
+          );
+        }}
+        onDismiss={dismissToast}
+      />
+    </ConsoleLayout>
+  );
+}
+
+export default App;
