@@ -49,7 +49,8 @@ if (!process.env.PAINEL_AUTH_TOKEN?.trim()) {
 }
 app.post(
   '/api/auth/login',
-  express.json({ type: ['application/json', 'application/x-www-form-urlencoded'], limit: '16kb' }),
+  express.json({ limit: '16kb' }),
+  express.urlencoded({ extended: false, limit: '16kb' }),
   handleLogin,
 );
 app.post('/api/auth/logout', handleLogout);
