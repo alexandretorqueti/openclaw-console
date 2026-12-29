@@ -8,16 +8,11 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { promisify } from 'node:util';
 import {
   OpenClawConfigResponseSchema,
-  UpdateOpenClawConfigRequestSchema,
-  buildOpenClawBatchUpdates,
   type OpenClawConfigResponse,
   type OpenClawModelOption,
   type OpenClawProviderTimeout,
 } from '../features/configuracoes/schema.ts';
 import {
-  ChannelIdSchema,
-  UpdateChannelRequestSchema,
-  buildChannelBatchUpdates,
   buildChannelsOverviewFromRaw,
   type ChannelsOverviewResponse,
 } from '../features/gerenciar-conexoes/schema.ts';

@@ -15,6 +15,12 @@ import path from 'node:path';
 import fs from 'node:fs';
 import express from 'express';
 import { installOpenClawRoutes } from './routes-openclaw.ts';
+import {
+  handleAuthCheck,
+  handleLogin,
+  handleLogout,
+  requireAuth,
+} from './auth.ts';
 
 const app = express();
 
@@ -33,6 +39,22 @@ app.get('/api/health', (_req, res) => {
     timestamp: new Date().toISOString(),
   });
 });
+
+// --- autenticação (token compartilhado PAINEL_AUTH_TOKEN) --------------------
+// Falha fechada: sem token no .env, tudo (menos health/check) é recusado.
+if (!process.env.PAINEL_AUTH_TOKEN?.trim()) {
+  console.error(
+    '[painel-bff] ⚠ PAINEL_AUTH_TOKEN ausente — o painel vai RECUSAR todas as requisições (exceto /api/health e /api/auth/check). Configure o .env.',
+  );
+}
+app.post(
+  '/api/auth/login',
+  express.json({ type: ['application/json', 'application/x-www-form-urlencoded'], limit: '16kb' }),
+  handleLogin,
+);
+app.post('/api/auth/logout', handleLogout);
+app.get('/api/auth/check', handleAuthCheck);
+app.use(requireAuth);
 
 // --- rotas portadas do dev middleware (precisam vir ANTES do proxy) ---------
 installOpenClawRoutes(app);
@@ -58,7 +80,7 @@ app.use('/api', express.raw({ type: () => true, limit: '32mb' }), async (req, re
     const upstreamRes = await fetch(targetUrl, {
       method: req.method,
       headers,
-      body: hasBody ? (req.body as Buffer) : undefined,
+      body: hasBody ? new Uint8Array(req.body) : undefined,
       redirect: 'manual',
     });
 
