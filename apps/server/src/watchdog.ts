@@ -1,8 +1,9 @@
 // Guardião de execução (watchdog) do BFF — 2026-12-25, pedido do Alexandre:
 //
 //  1. CONTROLE DE LOOP: o agente repete a mesma ação (mesma ferramenta com
-//     mesmos argumentos) várias vezes dentro de um run → interrompe (chat.abort)
-//     e emite evento. Também detecta o MESMO texto final repetido entre runs
+//     mesmos argumentos) várias vezes dentro de um run → NÃO interrompe mais a
+//     sessão; envia "Você entrou em loop, verifique." via chat.send e emite evento.
+//     (Mudança do Alexandre 2026-12-29 — antes fazia chat.abort.) Também detecta o MESMO texto final repetido entre runs
 //     (sinal de "continua e repete") — nesse caso nada a abortar: emite
 //     loop-detected e suprime continuações automáticas da sessão.
 //  2. CONTINUAÇÃO APÓS ERRO: run terminal com state=error → agenda e envia
@@ -18,7 +19,10 @@
 
 import type { ChatActivityEvent, ChatEvent, WatchdogConfig, WatchdogEvent } from "@alexandretorqueti/openclaw-console-contracts";
 
-export const WATCHDOG_NUDGE_TEXT = "Você parou por causa de erro, continue o que estava fazendo.";
+export const WATCHDOG_NUDGE_TEXT = "Você parou por causa de erro, continue o que estava fazendo."
+// Mensagem enviada ao detectar loop de ferramenta (pedido do Alexandre 2026-12-29:
+// avisar em vez de abortar a sessão).
+export const WATCHDOG_LOOP_TEXT = "Você entrou em loop, verifique";
 
 // Mensagem de disciplina de contexto (pedido do Alexandre 2026-12-25: "muita vez
 // o modelo carrega resultados imensos de teste no contexto e arquivos
@@ -311,21 +315,22 @@ export class RunWatchdog {
     // arquivo → mesmo prefixo de ~64 chars). Abar maior antes de cortar (26/12,
     // 'motor' abortada por 3 edits colidentes às 17:12).
     if ((!outputs || outputs.length < 2) && count < this.config.loopRepeats * 2) return;
-    state.loopFired.add(event.runId);
+    state.loopFired.add(event.runId); // aviso único por run (antes era abort único)
     state.toolCounts.delete(event.runId);
     state.runOutputs.delete(event.runId);
     state.callSignatures.delete(event.runId);
-    const reason = `🛑 Loop interrompido: ${toolName} chamado ${count}× com os mesmos argumentos.`;
+    const reason = `🔁 Loop detectado (${toolName} chamado ${count}× com os mesmos argumentos): agente avisado para verificar — sessão não interrompida.`;
     this.emit({
       sessionKey: event.sessionKey,
       ...(event.agentId ? { agentId: event.agentId } : {}),
       runId: event.runId,
-      action: "loop-abort",
+      action: "loop-detected",
       reason,
       at: now,
     });
-    void this.deps.abortRun({ sessionKey: event.sessionKey, ...(event.agentId ? { agentId: event.agentId } : {}), runId: event.runId })
-      .catch((error: unknown) => this.deps.log("warn", "watchdog abort failed", { err: String(error), sessionKey: event.sessionKey, runId: event.runId }));
+    // Em vez de chat.abort (comportamento antigo até 29/12): manda mensagem ao próprio agente.
+    void this.deps.sendNudge({ sessionKey: event.sessionKey, ...(event.agentId ? { agentId: event.agentId } : {}), message: WATCHDOG_LOOP_TEXT })
+      .catch((error: unknown) => this.deps.log("warn", "watchdog loop nudge failed", { err: String(error), sessionKey: event.sessionKey, runId: event.runId }));
   }
 
   /** Eventos de chat (delta/final/aborted/error): loops de texto e resume por erro. */

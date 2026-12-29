@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ChatActivityEvent, ChatEvent, WatchdogEvent } from "@alexandretorqueti/openclaw-console-contracts";
-import { RunWatchdog, WATCHDOG_NUDGE_TEXT, type WatchdogDeps } from "./watchdog.js";
+import { RunWatchdog, WATCHDOG_LOOP_TEXT, WATCHDOG_NUDGE_TEXT, type WatchdogDeps } from "./watchdog.js";
 
 const KEY = "***";
 
@@ -88,24 +88,25 @@ test("erro SEM final continua cutucando; já erro com 'abort' na mensagem é ign
   assert.equal(h2.scheduled.length, 0);
 });
 
-test("sem evidência de saída: barra maior (2×N) e aborta uma única vez por run", () => {
+test("sem evidência de saída: barra maior (2×N), avisa uma única vez por run e NUNCA aborta a sessão", () => {
   const h = harness();
   h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 1));
   h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 2));
-  assert.equal(h.aborts.length, 0);
+  assert.equal(h.nudges.length, 0);
   // sem command_output não há prova de estagnação: 3× NÃO basta mais (colisão de meta)
   h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 3));
-  assert.equal(h.aborts.length, 0);
+  assert.equal(h.nudges.length, 0);
   h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 4));
   h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 5));
-  assert.equal(h.aborts.length, 0);
+  assert.equal(h.nudges.length, 0);
   h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 6));
-  assert.equal(h.aborts.length, 1);
-  assert.equal(h.aborts[0]!.runId, "r1");
-  assert.equal(h.events[0]?.action, "loop-abort");
-  // sétima repetição não reaborta o mesmo run
+  // desde 29/12 o guardião AVISA em vez de abortar: mensagem ao agente, evento loop-detected.
+  assert.deepEqual(h.aborts, []);
+  assert.deepEqual(h.nudges, [WATCHDOG_LOOP_TEXT]);
+  assert.equal(h.events[0]?.action, "loop-detected");
+  // sétima repetição não reavisa o mesmo run (loopFired continua valendo)
   h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 7));
-  assert.equal(h.aborts.length, 1);
+  assert.equal(h.nudges.length, 1);
 });
 
 test("assinatura considera argumentos: ferramentas diferentes (ou args diferentes) não disparam", () => {
@@ -280,7 +281,7 @@ test("assinaturas colidentes com SAÍDAS DIFERENTES = trabalhando, não aborta (
   assert.equal(h.aborts.length, 0);
 });
 
-test("repetição com SAÍDAS IDÊNTICAS aborta na terceira (loop de verdade)", () => {
+test("repetição com SAÍDAS IDÊNTICAS avisa o agente na terceira (não interrompe mais a sessão)", () => {
   const h = harness();
   const args = 'cd /data/workspace/projects/codigofonte/biblioteca-global/projects/gerenteagentes/motor-v3/src; grep -n "X" a.ts';
   h.watchdog.noteActivity(reqWithId("r1", "exec", args, "c1"));
@@ -288,7 +289,9 @@ test("repetição com SAÍDAS IDÊNTICAS aborta na terceira (loop de verdade)", 
   h.watchdog.noteActivity(reqWithId("r1", "exec", args, "c2"));
   h.watchdog.noteActivity(doneWithId("r1", "exec", "c2", "mesma saida"));
   h.watchdog.noteActivity(reqWithId("r1", "exec", args, "c3"));
-  assert.equal(h.aborts.length, 1);
+  // desde 29/12: aviso via mensagem em vez de chat.abort (pedido do Alexandre)
+  assert.deepEqual(h.aborts, []);
+  assert.deepEqual(h.nudges, [WATCHDOG_LOOP_TEXT]);
 });
 
 // ── Regressões dos bugs corrigidos (dedup de error, cancelamento de timers, cota, memória) ──
