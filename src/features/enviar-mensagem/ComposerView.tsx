@@ -20,10 +20,12 @@ import {
   X,
 } from 'lucide-react';
 import {
-  captureScreenshotFile,
+  captureScreenshot,
   formatAttachmentSize,
   useAttachments,
+  type ScreenshotCapture,
 } from './attachments';
+import { ScreenshotCropModal } from './ScreenshotCropModal';
 import { clearDraft, loadDraft, saveDraft } from './composerDrafts';
 import {
   ChatSendRequestSchema,
@@ -75,6 +77,8 @@ export function ComposerView({
   const [texto, setTexto] = useState(() => loadDraft(sessionKey));
   const [enviando, setEnviando] = useState(false);
   const [capturandoPrint, setCapturandoPrint] = useState(false);
+  // Prévia do print com seleção de área (Opção A): null = sem modal aberto.
+  const [printCaptura, setPrintCaptura] = useState<ScreenshotCapture | null>(null);
   const [models, setModels] = useState<ModelItem[]>([]);
   const [trocandoModelo, setTrocandoModelo] = useState(false);
   const [sendShortcut, setSendShortcut] = useState<SendShortcut>(() =>
@@ -167,13 +171,34 @@ export function ComposerView({
     if (capturandoPrint || ocupado) return;
     setCapturandoPrint(true);
     try {
-      const file = await captureScreenshotFile();
-      await attachFiles([file]);
+      const shot = await captureScreenshot();
+      setPrintCaptura(shot);
     } catch (err) {
       setAttachmentError(err instanceof Error ? err.message : String(err));
     } finally {
       setCapturandoPrint(false);
     }
+  }
+
+  // "Tela toda": anexa o print bruto sem recorte.
+  async function handleAttachFullPrint() {
+    const shot = printCaptura;
+    setPrintCaptura(null);
+    if (!shot) return;
+    try {
+      const bytes = Uint8Array.from(atob(shot.base64), (ch) => ch.charCodeAt(0));
+      const file = new File([bytes], shot.name, { type: 'image/jpeg' });
+      await attachFiles([file]);
+    } catch (err) {
+      setAttachmentError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleAttachCroppedPrint(file: File) {
+    setPrintCaptura(null);
+    await attachFiles([file]).catch((err: unknown) =>
+      setAttachmentError(err instanceof Error ? err.message : String(err)),
+    );
   }
 
   function handlePaste(e: ClipboardEvent<HTMLTextAreaElement>) {
@@ -273,6 +298,7 @@ export function ComposerView({
   }
 
   return (
+    <>
     <form onSubmit={handleSubmit} style={styles.form}>
       <input
         ref={fileInputRef}
@@ -376,7 +402,7 @@ export function ComposerView({
               ...styles.toolIconBtn,
               opacity: ocupado || capturandoPrint ? 0.5 : 1,
             }}
-            title="Tirar print da tela e anexar à mensagem"
+            title="Tirar print da tela — dá pra recortar um pedaço ou enviar inteira"
             aria-label="Tirar print da tela"
           >
             {capturandoPrint ? (
@@ -510,6 +536,15 @@ export function ComposerView({
         )}
       </div>
     </form>
+    {printCaptura && (
+      <ScreenshotCropModal
+        capture={printCaptura}
+        onCropped={(f) => void handleAttachCroppedPrint(f)}
+        onFull={() => void handleAttachFullPrint()}
+        onCancel={() => setPrintCaptura(null)}
+      />
+    )}
+    </>
   );
 }
 

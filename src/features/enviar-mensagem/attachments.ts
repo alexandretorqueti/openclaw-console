@@ -98,7 +98,13 @@ async function fileToItem(file: File): Promise<AttachmentItem> {
   };
 }
 
-export async function captureScreenshotFile(): Promise<File> {
+export interface ScreenshotCapture {
+  name: string;
+  base64: string;
+}
+
+/** Print bruto via BFF (tela inteira do servidor) — consumido pelo modal de recorte. */
+export async function captureScreenshot(): Promise<ScreenshotCapture> {
   const res = await fetch('/api/screenshot', { method: 'POST' });
   const raw = (await res.json().catch(() => null)) as {
     name?: string;
@@ -115,10 +121,10 @@ export async function captureScreenshotFile(): Promise<File> {
   }
 
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
-  const name = parsed.data.name || `print-tela-${stamp}.jpg`;
-  const binary = atob(parsed.data.base64);
-  const bytes = Uint8Array.from(binary, (ch) => ch.charCodeAt(0));
-  return new File([bytes], name, { type: 'image/jpeg' });
+  return {
+    name: parsed.data.name || `print-tela-${stamp}.jpg`,
+    base64: parsed.data.base64,
+  };
 }
 
 export function useAttachments() {
