@@ -3,9 +3,11 @@ import {
   AlertCircle,
   ArrowDown,
   Bot,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Copy,
   Image as ImageIcon,
   Loader2,
   Sparkles,
@@ -284,6 +286,71 @@ function ToolBlock({ msg }: { msg: ChatMessage }) {
   );
 }
 
+async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // contexto inseguro (túnel) ou negado: cai no fallback legado
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function CopyResponseButton({ text }: { text: string }) {
+  const [copiado, setCopiado] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    },
+    [],
+  );
+
+  const handleClick = () => {
+    void copyToClipboard(text).then((ok) => {
+      if (!ok) return; // falha silenciosa: não quebra a UI
+      setCopiado(true);
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => setCopiado(false), 2000);
+    });
+  };
+
+  return (
+    <div style={styles.copyRow}>
+      <button
+        type="button"
+        onClick={handleClick}
+        style={{
+          ...styles.copyBtn,
+          ...(copiado ? styles.copyBtnCopied : {}),
+        }}
+        title="Copiar resposta"
+        aria-label="Copiar resposta"
+      >
+        {copiado ? <Check size={12} /> : <Copy size={12} />}
+        <span>{copiado ? 'Copiado' : 'Copiar'}</span>
+      </button>
+    </div>
+  );
+}
+
 function MessageBubble({
   msg,
   agentId,
@@ -360,6 +427,7 @@ function MessageBubble({
         )}
 
         {cleanContent && <div style={styles.content}>{cleanContent}</div>}
+        {!isUser && cleanContent && <CopyResponseButton text={cleanContent} />}
       </div>
 
       {isUser && (
@@ -743,6 +811,7 @@ export function HistoricoView({
                     </div>
                   )
                 )}
+                {liveText && <CopyResponseButton text={liveText} />}
               </div>
             </div>
           )}
@@ -1107,6 +1176,27 @@ const styles: Record<string, React.CSSProperties> = {
     color: '#e4e4e7',
     whiteSpace: 'pre-wrap',
     wordBreak: 'break-word',
+  },
+  copyRow: {
+    display: 'flex',
+    justifyContent: 'flex-end',
+    marginTop: '6px',
+  },
+  copyBtn: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '4px',
+    fontSize: '11px',
+    color: '#71717a',
+    background: 'transparent',
+    border: '1px solid #27272a',
+    borderRadius: '6px',
+    padding: '2px 8px',
+    cursor: 'pointer',
+  },
+  copyBtnCopied: {
+    color: '#38bdf8',
+    borderColor: '#1e3a5f',
   },
   thinking: {
     marginBottom: '8px',
