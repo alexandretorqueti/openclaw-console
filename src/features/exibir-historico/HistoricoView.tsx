@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowDown,
@@ -286,6 +286,96 @@ function ToolBlock({ msg }: { msg: ChatMessage }) {
   );
 }
 
+export interface ToolRunGroup {
+  type: 'tool-run';
+  items: ChatMessage[];
+}
+
+export type HistoryRenderItem = ChatMessage | ToolRunGroup;
+
+// Colapsa sequências consecutivas de mensagens role='tool' em um único grupo
+// {type:'tool-run', items}; demais mensagens mantêm ordem e posição originais.
+export function groupToolRuns(messages: ChatMessage[]): HistoryRenderItem[] {
+  const out: HistoryRenderItem[] = [];
+  for (const msg of messages) {
+    if (msg.role === 'tool') {
+      const last = out[out.length - 1];
+      if (last && 'items' in last) {
+        last.items.push(msg);
+      } else {
+        out.push({ type: 'tool-run', items: [msg] });
+      }
+    } else {
+      out.push(msg);
+    }
+  }
+  return out;
+}
+
+// Container único para um run de comandos: nasce minimizado, sem persistência.
+function ToolRunContainer({ items }: { items: ChatMessage[] }) {
+  const [aberto, setAberto] = useState(false);
+  return (
+    <div style={styles.toolRunContainer}>
+      <button
+        type="button"
+        onClick={() => setAberto((v) => !v)}
+        style={styles.toolRunHeader}
+        aria-expanded={aberto}
+        title={aberto ? 'Minimizar comandos executados' : 'Maximizar comandos executados'}
+      >
+        {aberto ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        <Terminal size={13} color="#a1a1aa" />
+        <span style={styles.toolRunTitle}>Comandos executados ({items.length})</span>
+      </button>
+      {aberto && (
+        <div style={styles.toolRunBody}>
+          {items.map((msg) => (
+            <ToolBlock key={msg.id} msg={msg} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Atividades ao vivo no mesmo princípio: container minimizado por padrão com contador.
+function LiveActivitiesGroup({
+  activities,
+  processing,
+}: {
+  activities: LiveActivityItem[];
+  processing: boolean;
+}) {
+  const [aberto, setAberto] = useState(false);
+  return (
+    <div style={{ ...styles.toolRunContainer, marginBottom: '8px' }}>
+      <button
+        type="button"
+        onClick={() => setAberto((v) => !v)}
+        style={styles.activityGroupHeader}
+        aria-expanded={aberto}
+        title={aberto ? 'Minimizar atividades' : 'Maximizar atividades'}
+      >
+        {aberto ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+        <Terminal size={12} color="#71717a" />
+        <span style={styles.toolRunTitle}>Comandos executados ({activities.length})</span>
+      </button>
+      {aberto && (
+        <div style={styles.toolRunBody}>
+          {activities.map((act, idx) => (
+            <LiveActivityRow
+              key={act.id ?? `${getActivityLabel(act)}-${act.ts ?? idx}`}
+              act={act}
+              processing={processing}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 async function copyToClipboard(text: string): Promise<boolean> {
   try {
     if (navigator.clipboard?.writeText) {
@@ -563,6 +653,8 @@ export function HistoricoView({
     (p) => !trailingUserTexts.has(normalizeText(p.text)),
   );
 
+  const historyItems = useMemo(() => groupToolRuns(messages), [messages]);
+
   const hasLiveAssistant =
     processing ||
     liveText.length > 0 ||
@@ -691,9 +783,16 @@ export function HistoricoView({
             <div style={styles.stateText}>Nenhuma mensagem nesta sessão.</div>
           )}
           {!erro &&
-            messages.map((msg) => (
-              <MessageBubble key={msg.id} msg={msg} agentId={agentId} />
-            ))}
+            historyItems.map((item) =>
+              'items' in item ? (
+                <ToolRunContainer
+                  key={`tool-run-${item.items[0].id}`}
+                  items={item.items}
+                />
+              ) : (
+                <MessageBubble key={item.id} msg={item} agentId={agentId} />
+              ),
+            )}
           {visiblePendingMessages.map((pending) => (
             <MessageBubble
               key={`pending-${pending.id}`}
@@ -781,15 +880,10 @@ export function HistoricoView({
                 )}
 
                 {liveActivities.length > 0 && (
-                  <div style={styles.liveActivitiesList}>
-                    {liveActivities.map((act, idx) => (
-                      <LiveActivityRow
-                        key={act.id ?? `${getActivityLabel(act)}-${act.ts ?? idx}`}
-                        act={act}
-                        processing={processing}
-                      />
-                    ))}
-                  </div>
+                  <LiveActivitiesGroup
+                    activities={liveActivities}
+                    processing={processing}
+                  />
                 )}
 
                 {liveText ? (
@@ -1261,6 +1355,51 @@ const styles: Record<string, React.CSSProperties> = {
     wordBreak: 'break-word',
     maxHeight: '260px',
     overflowY: 'auto',
+  },
+  toolRunContainer: {
+    border: '1px solid #27272a',
+    borderRadius: '8px',
+    backgroundColor: '#111114',
+    overflow: 'hidden',
+    flexShrink: 0,
+  },
+  toolRunHeader: {
+    width: '100%',
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
+    padding: '8px 10px',
+    border: 'none',
+    background: 'transparent',
+    color: '#d4d4d8',
+    fontSize: '12px',
+    cursor: 'pointer',
+    textAlign: 'left',
+  },
+  toolRunTitle: {
+    flex: 1,
+    fontWeight: 500,
+  },
+  toolRunBody: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '6px',
+    padding: '8px 10px',
+    borderTop: '1px solid #27272a',
+    backgroundColor: '#09090b',
+  },
+  activityGroupHeader: {
+    width: '100%',
+    display: 'flex',
+    alignItems: 'center',
+    gap: '6px',
+    padding: '6px 8px',
+    border: 'none',
+    background: 'transparent',
+    color: '#d4d4d8',
+    fontSize: '12px',
+    cursor: 'pointer',
+    textAlign: 'left',
   },
   systemMsg: {
     fontSize: '12px',
