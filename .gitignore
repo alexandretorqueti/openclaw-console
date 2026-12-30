@@ -25,3 +25,9 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# vendor: dependência local do gateway-client, versionada de propósito —
+# worktrees do Motor só existem via git; file: fora do repo quebra o preflight.
+# A exceção abaixo re-inclui dist/ dentro de vendor (o padrão "dist" acima o ignoraria).
+!vendor/**
+/vendor/**/node_modules/

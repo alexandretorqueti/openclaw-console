@@ -46,6 +46,24 @@ wait_http() {
 }
 
 load_env
+
+# Dependência local do gateway-client: vendor/ é versionado, mas se a árvore
+# vier sem ele (ex.: bootstrap antigo), repõe do repositório da casa antes de
+# qualquer npm ci. Caminhos do host; silencioso quando já existe.
+if [ ! -f vendor/openclaw-gateway-client/dist/index.js ]; then
+  for SRC in "$HOME/codigofonte/openclaw-console/packages/gateway-client" \
+             /home/alexandre/codigofonte/openclaw-console/packages/gateway-client \
+             /data/workspace/projects/codigofonte/openclaw-console/packages/gateway-client; do
+    if [ -f "$SRC/dist/index.js" ]; then
+      log "vendor/openclaw-gateway-client ausente — reposto de $SRC"
+      mkdir -p vendor/openclaw-gateway-client
+      cp -r "$SRC/src" "$SRC/dist" "$SRC/package.json" "$SRC/tsconfig.json" vendor/openclaw-gateway-client/
+      rm -f vendor/openclaw-gateway-client/src/*.test.ts vendor/openclaw-gateway-client/tsconfig.tsbuildinfo
+      break
+    fi
+  done
+fi
+
 TAG="deploy-$(date -u +%Y%m%d-%H%M%S)"
 log "iniciando $TAG"
 
