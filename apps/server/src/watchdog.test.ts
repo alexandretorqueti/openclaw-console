@@ -323,6 +323,109 @@ test("run novo (runId diferente) desarma a flag do run armado; final do run anti
   assert.deepEqual(h.nudges, []);
 });
 
+// ── Fantasmas D — Desvio 1a, subtarefa 2: nudge de loop entregue no evento terminal ──
+
+function armLoop(h: Harness, runId: string): void {
+  // Mesma assinatura com saídas idênticas: arma a flag na 3ª chamada (evidência de
+  // estagnação disponível, sem precisar do abar dobrado).
+  const args = 'rm -rf /tmp/ghost';
+  h.watchdog.noteActivity(reqWithId(runId, "exec", args, `${runId}-c1`));
+  h.watchdog.noteActivity(doneWithId(runId, "exec", `${runId}-c1`, "mesma saida"));
+  h.watchdog.noteActivity(reqWithId(runId, "exec", args, `${runId}-c2`));
+  h.watchdog.noteActivity(doneWithId(runId, "exec", `${runId}-c2`, "mesma saida"));
+  h.watchdog.noteActivity(reqWithId(runId, "exec", args, `${runId}-c3`));
+  assert.equal(h.watchdog.isLoopArmed(KEY, runId), true);
+}
+
+test("loop armado no run R + final do run R → exatamente 1 sendNudge com WATCHDOG_LOOP_TEXT", async () => {
+  const h = harness();
+  armLoop(h, "r1");
+  assert.deepEqual(h.nudges, []); // nada enviado durante o run ativo
+  h.watchdog.noteChat(chatEvent("final", finalWith("Concluí o serviço."), "r1"));
+  await Promise.resolve();
+  assert.deepEqual(h.nudges, [WATCHDOG_LOOP_TEXT]);
+  // flag desarmada após o disparo: final tardio/retransmitido do mesmo run não cutuca de novo
+  assert.equal(h.watchdog.isLoopArmed(KEY, "r1"), false);
+  h.watchdog.noteChat(chatEvent("final", finalWith("Concluí o serviço de novo."), "r1"));
+  await Promise.resolve();
+  assert.equal(h.nudges.length, 1);
+});
+
+test("loop armado no run R + aborted do run R → 1 sendNudge com WATCHDOG_LOOP_TEXT", async () => {
+  const h = harness();
+  armLoop(h, "r1");
+  h.watchdog.noteChat(chatEvent("aborted", {}, "r1"));
+  await Promise.resolve();
+  assert.deepEqual(h.nudges, [WATCHDOG_LOOP_TEXT]);
+  assert.equal(h.watchdog.isLoopArmed(KEY, "r1"), false);
+});
+
+test("sessão suprima (finals idênticos) → final do run armado gera 0 sendNudge + evento explicativo", async () => {
+  const h = harness();
+  // suprimir a sessão: 3 finals idênticos em runs distintos
+  const mesmo = "Vou repetir sempre a mesma coisa.";
+  h.watchdog.noteChat(chatEvent("final", finalWith(mesmo), "r1"));
+  h.watchdog.noteChat(chatEvent("final", finalWith(mesmo), "r2"));
+  h.watchdog.noteChat(chatEvent("final", finalWith(mesmo), "r3"));
+  assert.equal(h.events.filter((event) => event.action === "loop-detected").length, 1);
+  // armar o loop no run seguinte e encerrá-lo com o MESMO texto (mantém a supressão)
+  armLoop(h, "r4");
+  h.watchdog.noteChat(chatEvent("final", finalWith(mesmo), "r4"));
+  await Promise.resolve();
+  assert.equal(h.nudges.filter((message) => message === WATCHDOG_LOOP_TEXT).length, 0);
+  const skipped = h.events.filter((event) => event.action === "error-resume-skipped");
+  assert.equal(skipped.length, 1);
+  assert.match(skipped[0]?.reason ?? "", /suprimid/i);
+});
+
+test("nudge de loop contabiliza na cota RESUME_MAX como qualquer retomada (1º slot gasto)", async () => {
+  const h = harness();
+  armLoop(h, "rC");
+  h.watchdog.noteChat(chatEvent("final", finalWith("Terminei, tudo certo."), "rC"), 3_000);
+  await Promise.resolve();
+  assert.deepEqual(h.nudges, [WATCHDOG_LOOP_TEXT]);
+  // o nudge de loop gastou 1 dos 2 slots da janela: falta só mais 1 para o teto
+  h.watchdog.noteChat(chatEvent("error", { errorKind: "timeout" }, "rD"), 4_000);
+  h.runScheduled();
+  assert.equal(h.nudges.length, 2);
+  h.watchdog.noteChat(chatEvent("error", { errorKind: "timeout" }, "rE"), 5_000);
+  assert.equal(h.scheduled.length, 0); // teto atingido na janela
+  assert.equal(h.events[h.events.length - 1]?.action, "error-resume-skipped");
+});
+
+test("cota RESUME_MAX esgotada na janela → final do run armado gera 0 sendNudge + evento explicativo", async () => {
+  const h = harness();
+  // gastar a cota com 2 retomadas por erro (rA, rB)
+  h.watchdog.noteChat(chatEvent("error", { errorKind: "timeout" }, "rA"), 1_000);
+  h.runScheduled();
+  h.watchdog.noteChat(chatEvent("error", { errorKind: "timeout" }, "rB"), 2_000);
+  h.runScheduled();
+  assert.equal(h.nudges.length, 2);
+  // final com texto NO run armado (rC): cota cheia → bloqueio + evento, sem cutucar
+  armLoop(h, "rC");
+  h.watchdog.noteChat(chatEvent("final", finalWith("Outro resultado."), "rC"), 3_000);
+  await Promise.resolve();
+  assert.equal(h.nudges.filter((message) => message === WATCHDOG_LOOP_TEXT).length, 0);
+  const skipped = h.events.filter(
+    (event) => event.action === "error-resume-skipped" && (event.reason ?? "").includes("Loop confirmado"),
+  );
+  assert.equal(skipped.length, 1);
+});
+
+test("final de runId DIFERENTE do armado → 0 sendNudge e flag desarmada", async () => {
+  const h = harness();
+  armLoop(h, "r1");
+  // terminal de outro run (sem tool request intermediário para não passar pelo item c)
+  h.watchdog.noteChat(chatEvent("final", finalWith("Outro run concluiu."), "r2"));
+  await Promise.resolve();
+  assert.deepEqual(h.nudges, []);
+  assert.equal(h.watchdog.isLoopArmed(KEY, "r1"), false);
+  // o run armado nunca recebe nudge por um terminal que não é dele
+  h.watchdog.noteChat(chatEvent("final", finalWith("Agora o run armado."), "r1"));
+  await Promise.resolve();
+  assert.deepEqual(h.nudges, []);
+});
+
 // ── Regressões dos bugs corrigidos (dedup de error, cancelamento de timers, cota, memória) ──
 
 test("error duplicado para o MESMO runId agenda apenas 1 retomada e consome 1 cota", () => {

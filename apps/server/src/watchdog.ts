@@ -2,7 +2,9 @@
 //
 //  1. CONTROLE DE LOOP: o agente repete a mesma ação (mesma ferramenta com
 //     mesmos argumentos) várias vezes dentro de um run → NÃO interrompe mais a
-//     sessão; envia "Você entrou em loop, verifique." via chat.send e emite evento.
+//     sessão; emite evento e ARMA o runId — "Você entrou em loop, verifique." só é
+//     enviado via chat.send no evento terminal do run armado (Fantasmas D — Desvio 1a:
+//     chat.send com run ativo causava corrida/takeover no Gateway).
 //     (Mudança do Alexandre 2026-12-29 — antes fazia chat.abort.) Também detecta o MESMO texto final repetido entre runs
 //     (sinal de "continua e repete") — nesse caso nada a abortar: emite
 //     loop-detected e suprime continuações automáticas da sessão.
@@ -380,13 +382,27 @@ export class RunWatchdog {
 
     if (event.state === "aborted") {
       this.cancelPending(sessionKey);
+      // (Desvio 1a, subtarefa 2) capturar a flag ANTES de clearRunState apagá-la.
+      const armedRunId = event.runId && state.loopFired.has(event.runId) ? event.runId : undefined;
+      if (!armedRunId && event.runId && state.loopFired.size > 0) {
+        // terminal de OUTRO run: o run armado ficou para trás (um run novo já rodou e
+        // terminou) → desarmar; o nudge não vale mais para o loop antigo.
+        state.loopFired.clear();
+      }
       this.clearRunState(state, event.runId);
+      if (armedRunId) this.deliverLoopNudge(state, sessionKey, event.agentId, armedRunId, now);
       return;
     }
 
     if (event.state === "final") {
       this.cancelPending(sessionKey);
       const contextStats = event.runId ? state.contextRuns.get(event.runId) : undefined;
+      // (Desvio 1a, subtarefa 2) capturar a flag ANTES de clearRunState apagá-la.
+      const armedRunId = event.runId && state.loopFired.has(event.runId) ? event.runId : undefined;
+      if (!armedRunId && event.runId && state.loopFired.size > 0) {
+        // terminal de OUTRO run: o run armado ficou para trás → desarmar.
+        state.loopFired.clear();
+      }
       this.clearRunState(state, event.runId);
       if (event.runId) {
         // lembra o run concluído: o gateway às vezes retransmite um "error" tardio
@@ -417,8 +433,13 @@ export class RunWatchdog {
           });
         }
       }
+      // (Desvio 1a, subtarefa 2) entrega do nudge de loop ADIADO: o run armado terminou
+      // (final), então chat.send agora é seguro. Entregar ANTES do reset de cota: um final
+      // que gastou o nudge de loop não pode apagar a própria contagem (o nudge contabiliza
+      // como qualquer retomada automática).
+      const loopNudged = armedRunId ? this.deliverLoopNudge(state, sessionKey, event.agentId, armedRunId, now) : false;
       // Só zera a cota de retomadas quando o turno concluiu com conteúdo real.
-      if (meaningful && !state.suppressed) {
+      if (!loopNudged && meaningful && !state.suppressed) {
         state.resumeTimes = [];
       }
       return;
@@ -513,6 +534,58 @@ export class RunWatchdog {
       reason: `♻️ Agente parou por erro (${kind ?? "desconhecido"}); vou continuar cutucando em ${Math.round(delayMs / 1000)}s: "${WATCHDOG_NUDGE_TEXT}"`,
       at: now,
     });
+  }
+
+  /**
+   * (Fantasmas D — Desvio 1a, subtarefa 2) Entrega do nudge de loop no evento terminal
+   * (final/aborted) do runId armado: com o run encerrado, chat.send não corre mais com
+   * o Gateway (EmbeddedAttemptSessionTakeoverError). Dispara WATCHDOG_LOOP_TEXT uma única
+   * vez (a flag é limpa por clearRunState antes da chamada), respeitando:
+   *  (a) state.suppressed — sessão presa em finals idênticos não é cutucada;
+   *  (b) a cota RESUME_MAX/RESUME_WINDOW_MS, contabilizando state.resumeTimes como
+   *      qualquer retomada automática (emit 'error-resume-skipped' quando bloqueia).
+   * Retorna true quando o nudge foi efetivamente enviado (para o chamador não zerar a
+   * cota que acabou de ser gasta).
+   */
+  private deliverLoopNudge(
+    state: SessionState,
+    sessionKey: string,
+    agentId: string | undefined,
+    runId: string,
+    now: number,
+  ): boolean {
+    // Guarda de consistência: com o controle de loop desligado não se cutuca por loop
+    // (a flag pode ter ficado armada antes do desligamento — descarta silenciosamente).
+    if (!this.config.loopControlEnabled) return false;
+    if (state.suppressed) {
+      this.emit({
+        sessionKey,
+        ...(agentId ? { agentId } : {}),
+        runId,
+        action: "error-resume-skipped",
+        reason: "🔁 Loop confirmado no fim do run, mas a sessão está suprimida (respostas idênticas repetidas) — não cutuco para não realimentar o loop.",
+        at: now,
+      });
+      return false;
+    }
+    const attempts = state.resumeTimes.filter((at) => now - at <= RESUME_WINDOW_MS);
+    state.resumeTimes = attempts;
+    if (attempts.length >= RESUME_MAX) {
+      this.emit({
+        sessionKey,
+        ...(agentId ? { agentId } : {}),
+        runId,
+        action: "error-resume-skipped",
+        reason: `🔁 Loop confirmado no fim do run, mas parei de cutucar (${attempts.length} continuações automáticas na janela de 10 min).`,
+        at: now,
+      });
+      return false;
+    }
+    state.resumeTimes.push(now); // conta como retomada automática
+    void this.deps.sendNudge({ sessionKey, ...(agentId ? { agentId } : {}), message: WATCHDOG_LOOP_TEXT })
+      .then(() => this.deps.log("info", "watchdog sent loop nudge", { sessionKey, runId }))
+      .catch((error: unknown) => this.deps.log("warn", "watchdog loop nudge failed", { err: String(error), sessionKey }));
+    return true;
   }
 
   /** Run terminou com resultados imensos? Emite aviso (1×/10min) e informa se deve compor o nudge. */
