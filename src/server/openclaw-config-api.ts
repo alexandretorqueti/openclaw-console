@@ -1,6 +1,7 @@
 /**
  * openclaw-config-api.ts — helpers de config OpenClaw (canal/config).
- * Compartilhado entre src/server/routes-openclaw.ts (painel-bff) e vite.config.ts (dev).
+ * Usado pelo painel-bff via src/server/routes-openclaw.ts — única fonte de verdade
+ * (o antigo consumidor, o middleware de dev em vite.config.ts, foi removido na task-p19-1406).
  * Mantém openclaw.json e openclaw-provider.env (OPENCLAW_CONFIG_JSON) sincronizados.
  */
 import { execFile, spawn } from 'node:child_process';

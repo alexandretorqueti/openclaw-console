@@ -1,6 +1,10 @@
 /**
- * Rotas /api/channels e /api/openclaw-config portadas 1:1 dos middlewares de dev
- * (vite.config.ts) para o Express. Mesma logica, mesmos codigos/mensagens de erro.
+ * Rotas /api/channels e /api/openclaw-config — ÚNICA fonte de verdade no painel-bff.
+ *
+ * Foram portadas 1:1 do antigo middleware de dev do Vite (~425 linhas em
+ * vite.config.ts), que foi REMOVIDO na subtarefa 1 da task-p19-1406:
+ * mesma lógica, mesmos códigos/mensagens de erro. O dev server (Vite 5173)
+ * agora apenas faz proxy de /api/* para este BFF (porta dev padrão 3015).
  */
 import type { Router } from 'express';
 import {
