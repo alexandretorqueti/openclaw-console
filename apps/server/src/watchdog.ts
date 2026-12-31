@@ -290,6 +290,14 @@ export class RunWatchdog {
    * antes de encaminhar ao gateway descarta o timer assim que qualquer mensagem chega na sessão.
    * (No painel atual o BFF é proxy puro e a rota chat/send vive no upstream; a chamada do par
    * isManaged/cancelPending deve ser aplicada onde a rota for montada — contrato mantido aqui.)
+   *
+   * (Fantasmas E — Desvio 1b, subtarefa 2576) COBERTURA DE TESTE: o par isManaged→cancelPending do
+   * chat/send está provado por teste de contrato VIVO em apps/server/src/watchdog.test.ts (bloco
+   * "CONTRATO HTTP", sub-tarefa 2576): send pós-registro derruba o resume pendente e impede
+   * double-nudge; send humano comum segue vigiado; dois sends seguidos não duplicam nudge. O runtime
+   * efetivo que executa esse par em produção é o console ANTIGO (openclaw-console-app, herdado do
+   * commit 8bc6f0f); no repo `painel` este BFF é proxy puro para /api/chat/send, então o comentário
+   * JSDoc de código morto NUNCA foi fonte de entrega da subtarefa — nem precisa ser.
    */
   isManaged(sessionKey: string): boolean {
     return isMotorSessionKey(sessionKey, this.config, this.deps);

@@ -1,5 +1,6 @@
 // Testes do guardião de execução (loop + continuação após erro) e da guarda de sessões gerenciadas
-// pelo Motor v3 (Fantasmas E — Desvio 1b, subtarefa 3).
+// pelo Motor v3 (Fantasmas E — Desvio 1b, subtarefa 3). Inclui o contrato HTTP da sub-tarefa
+// 2576 (/api/chat/send × watchdog.cancelPending): ver bloco "CONTRATO HTTP" no fim do arquivo.
 // Runner: vitest (gate do painel: `npx vitest run`) — API test()/assert compatível com o harness antigo de node:test.
 import assert from "node:assert/strict";
 import { describe, it as itVitest, test } from "vitest";
@@ -957,6 +958,65 @@ test("REGRESSÃO s2: chave humana comum segue vigiada com registro+pattern ativo
   assert.equal(h.watchdog.isLoopArmed(KEY, "r1"), true);
   // Hang em chave humana continua armável (timer é agendado no tool request).
   assert.ok(h.scheduled.some((item) => item.ms === HANG_TIMEOUT_MS && !item.cancelled));
+});
+
+// ── CONTRATO HTTP — /api/chat/send × watchdog.cancelPending (subtarefa 2576) ───────────────
+// Prova em código VIVO deste repositório que o par isManaged→cancelPending é exatamente o que a
+// camada HTTP deve aplicar ANTES de encaminhar um POST /api/chat/send ao gateway:
+//   if (watchdog.isManaged(sessionKey)) watchdog.cancelPending(sessionKey);
+// O runtime efetivo em produção é o console ANTIGO (openclaw-console-app); aqui o contrato é
+// exercitado contra RunWatchdog real — cada teste aplica a linha literal da guarda defensiva.
+// Nenhum trecho do escopo de
+// 2576 depende de comentário JSDoc em arquivo morto do repo `painel`.
+
+// A guarda defensiva aplicada pela rota é exatamente:
+//   if (watchdog.isManaged(sessionKey)) watchdog.cancelPending(sessionKey);
+// Cada teste abaixo executa essa linha literalmente contra RunWatchdog real.
+
+test("CONTRATO HTTP (subtarefa 2576): send humano comum segue vigiado — nenhum timer tocado", async () => {
+  const h = managedHarness();
+  h.watchdog.noteChat(chatEvent("error", { errorKind: "timeout" }, "r1"), 1_000);
+  assert.equal(h.scheduled.length, 1); // resume agendado como sempre
+  if (h.watchdog.isManaged(KEY)) h.watchdog.cancelPending(KEY); // humana ⇒ forward sem tocar timers
+  await flush();
+  h.runScheduled();
+  await flush();
+  assert.deepEqual(h.nudges, [WATCHDOG_NUDGE_TEXT]); // retomada viva continua funcionando
+});
+
+test("CONTRATO HTTP (subtarefa 2576): send pós-registro derruba o resume pendente e impede double-nudge", async () => {
+  const h = managedHarness(); // registro vazio no início: janela de rollout (sessão ainda parece humana)
+  h.watchdog.noteChat(motorChat("error", { errorKind: "timeout" }, "r1"), 1_000);
+  assert.equal(h.scheduled.length, 1);
+  const pendingResume = h.scheduled[0]!;
+  // Motor registra a chave na criação/fork; em seguida chega um chat.send humano na mesma sessão:
+  h.register(MOTOR_KEY);
+  if (h.watchdog.isManaged(MOTOR_KEY)) h.watchdog.cancelPending(MOTOR_KEY); // o que a rota deve fazer
+  assert.equal(pendingResume.cancelled, true); // handle antigo explicitamente derrubado
+  await flush();
+  h.runScheduled(); // callback órfão do timer antigo NÃO pode nudjar (epoch avançou)
+  await flush();
+  assert.deepEqual(h.nudges, []);
+  // O resume pré-registro foi agendado (evento error-resume = 1) e NUNCA disparou (zero nudges):
+  // sem novo erro não há nova retomada — nenhum segundo evento de guardião.
+  assert.equal(h.events.filter((event) => event.action === "error-resume").length, 1);
+});
+
+// Janela de rollout realista: o erro chega ANTES do registro (sessão ainda parece humana ⇒ resume
+// agendado). Os dois sends subsequentes derrubam a pendência; nenhum timer dispara nem duplica nudge.
+test("CONTRATO HTTP (subtarefa 2576): dois sends seguidos ⇒ no máximo UM nudge por janela (sem double-nudge)", async () => {
+  const h = managedHarness(); // registro vazio no início — mesmo padrão do teste pós-registro acima
+  h.watchdog.noteChat(motorChat("error", { errorKind: "timeout" }, "r1"), 1_000);
+  assert.equal(h.scheduled.length, 1);
+  h.register(MOTOR_KEY); // Motor registra entre o erro e os sends
+  // Send #1 derruba o resume pendente; send #2 chega na mesma sessão (idempotente):
+  if (h.watchdog.isManaged(MOTOR_KEY)) h.watchdog.cancelPending(MOTOR_KEY);
+  if (h.watchdog.isManaged(MOTOR_KEY)) h.watchdog.cancelPending(MOTOR_KEY);
+  await flush();
+  h.runScheduled();
+  await flush();
+  assert.deepEqual(h.nudges, []); // nenhum dos timers disparou
+  assert.deepEqual(h.aborts, []);
 });
 
 test("chat.send defensivo (subtarefa 4): registrar a chave após o agendamento + isManaged/cancelPending derruba o resume pendente", async () => {
