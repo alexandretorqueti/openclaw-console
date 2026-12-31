@@ -25,6 +25,13 @@
 
 import type { ChatActivityEvent, ChatEvent, WatchdogConfig, WatchdogEvent } from "@alexandretorqueti/openclaw-console-contracts";
 
+// (Fantasmas E — Desvio 1b, subtarefa 3) Fallback transitório NÃO ancorado para identificar
+// sessões gerenciadas pelo Motor v3 ANTES de o registro explícito existir em produção.
+// DESLIGADO por default: só entra no config via watchdog.json/PUT quando o Alexandre autorizar a
+// janela transitória (decisão registrada na tarefa). NÃO usar como default do código.
+export const MOTOR_SESSION_KEY_PATTERN_FALLBACK =
+  /(?:^|:)dev-|analysis-|review-|postdeploy-/u;
+
 export const WATCHDOG_NUDGE_TEXT = "Você parou por causa de erro, continue o que estava fazendo."
 // Mensagem enviada ao detectar loop de ferramenta (pedido do Alexandre 2026-12-29:
 // avisar em vez de abortar a sessão).
@@ -61,6 +68,11 @@ const CONTEXT_RUN_FACTOR = 3;            // acumulado do run = 3× o limite de u
 const SESSION_TTL_MS = 2 * 60 * 60_000;  // expira estado de sessões ociosas após 2h
 const SESSION_PRUNE_INTERVAL_MS = 10 * 60_000;
 const SESSION_MAX_ENTRIES = 500;
+// (Fantasmas E — Desvio 1b, subtarefa 4) Ring limitado p/ diagnóstico: quantos eventos foram
+// SUPRIMIDOS por sessão gerenciada pelo Motor v3. Guarda só contagem + último timestamp (sem
+// nenhum conteúdo do evento); teto duro de MANAGED_SUPPRESSED_RING entradas (FIFO por chave
+// mais antiga) — nunca cresce com o número de sessões do Motor.
+const MANAGED_SUPPRESSED_RING = 5;
 const SILENT_FINAL_RE = /^(NO_REPLY|HEARTBEAT_OK)$/i;
 
 /**
@@ -76,6 +88,14 @@ export interface WatchdogDeps {
   sendNudge: (input: { sessionKey: string; agentId?: string; message: string }) => Promise<void>;
   onEvent: (event: WatchdogEvent) => void;
   log: (level: "info" | "warn", message: string, meta?: Record<string, unknown>) => void;
+  /**
+   * (Fantasmas E — Desvio 1b, subtarefa 3) Registro explícito de sessões gerenciadas pelo Motor v3.
+   * Injeção via deps para manter o watchdog puro e testável sem Gateway/registry concreto. Quando
+   * presente, é a fonte PREFERENCIAL da guarda em isMotorSessionKey(); regex do config só entra como
+   * fallback transitório quando este registro NÃO está injetado OU quando cfg.managedSessionKeyPattern
+   * estiver definido (registro∪regex). Ver spec da subtarefa no header de motor-sessions.ts.
+   */
+  isManagedSessionKey?: (key: string) => boolean;
   /** Injetável p/ teste: agendador da continuação (default setTimeout). */
   timer?: (fn: () => void, ms: number) => unknown;
   /** Injetável p/ teste: cancelador de timer (default clearTimeout). */
@@ -156,16 +176,93 @@ function assistantText(event: ChatEvent): string {
   return (message.content ?? "").trim();
 }
 
+/**
+ * (Fantasmas E — Desvio 1b, subtarefa 3) Guarda unificada: sessão pertence ao Motor v3?
+ *
+ * Combina duas fontes na ordem preferencial definida pela tarefa:
+ *   (i) REGISTRO EXPLÍCITO via `deps.isManagedSessionKey` (motor-sessions.ts) — fonte primária;
+ *   (ii) FALLBACK TRANSITÓRIO por regex em `cfg.managedSessionKeyPattern` — DESLIGADO por default,
+ *        só ativo se o campo existir no config e for uma regex válida. O padrão não-ancorado
+ *        `(?:^|:)dev-|analysis-|review-|postdeploy-` é documentado acima como MOTOR_SESSION_KEY_PATTERN_FALLBACK.
+ *
+ * REGRA DE OURO: registro vence quando pattern ausente; ambos podem coexistir (registro∪regex).
+ * Regex inválida → mantém último valor válido + warn (sanitização defensiva abaixo).
+ */
+export function isMotorSessionKey(
+  key: string,
+  cfg: WatchdogConfig,
+  deps?: Pick<WatchdogDeps, "isManagedSessionKey"> | null,
+): boolean {
+  // Fonte preferencial: registro explícito injetado pelo runtime real (motor-sessions registry).
+  // Semântica de UNIÃO (registro ∪ regex): registro true decide imediatamente ("registro vence"
+  // quando pattern ausente); registro false NÃO cega o fallback — enquanto o registro não cobrir
+  // todas as chaves, o pattern transitório continua protegendo (spec da subtarefa 3).
+  if (deps?.isManagedSessionKey && typeof deps.isManagedSessionKey === 'function') {
+    try { if (deps.isManagedSessionKey(key)) return true; } catch { /* falha de injeção = ignorar fonte */ }
+  }
+
+  // Fallback transitório: apenas se pattern configurado E regex compila sem erro.
+  const rawPattern = cfg.managedSessionKeyPattern;
+  if (!rawPattern || typeof rawPattern !== 'string' || !rawPattern.trim()) return false;
+
+  let re: RegExp;
+  try { re = new RegExp(rawPattern, 'u'); } catch { return false; } // regex inválida ⇒ fallback OFF
+
+  return re.test(key);
+}
+
+/**
+ * Sanitiza config recebido de watchdog.json/PUT antes de aplicar em RunWatchdog.configure().
+ * Garante que managedSessionKeyPattern seja uma regex válida OU undefined; nunca corrompe o estado interno.
+ * Em caso de regex inválida → descarta o campo + log warn (comportamento exigido pela spec).
+ */
+export function sanitizeWatchdogConfig(
+  incoming: Partial<WatchdogConfig>,
+  log?: WatchdogDeps["log"],
+): Partial<WatchdogConfig> {
+  const result: Partial<WatchdogConfig> = { ...incoming };
+
+  if ('managedSessionKeyPattern' in result && result.managedSessionKeyPattern != null) {
+    const p = String(result.managedSessionKeyPattern).trim();
+    if (!p) {
+      delete result.managedSessionKeyPattern;
+    } else {
+      try { void new RegExp(p, 'u'); /* valida sem lançar */ }
+      catch (err) {
+        // Spec: "regex inválida não corrompe config persistida" → mantém último válido via caller,
+        // mas aqui apenas removemos o campo inválido e registramos warn para diagnóstico operacional.
+        delete result.managedSessionKeyPattern;
+        log?.('warn', 'watchdog: managedSessionKeyPattern inválida — fallback desligado até nova configuração válida', { err: String(err), patternPreview: p.slice(0, 64) });
+      }
+    }
+  }
+
+  return result;
+}
+
+/** Contador diagnóstico de eventos suprimidos da guarda motor (subtarefa 4). Só números. */
+interface ManagedSuppressedEntry {
+  /** total de eventos activity/chat suprimidos nesta chave desde que virou gerenciada */
+  count: number;
+  /** timestamp do último evento suprimido (para correlacionar no diagnóstico) */
+  lastAt: number;
+}
+
 export class RunWatchdog {
   config: WatchdogConfig = { ...DEFAULT_WATCHDOG_CONFIG };
   private sessions = new Map<string, SessionState>();
   private recentEvents: WatchdogEvent[] = [];
   private lastPruneAt = 0;
+  // (Fantasmas E — Desvio 1b, subtarefa 4) Chaves conhecidas como gerenciadas → contagem de
+  // eventos suprimidos p/ diagnóstico. NUNCA cria SessionState para elas (mata a raiz das
+  // "fantasmas" no estado interno); ring limitado em MANAGED_SUPPRESSED_RING entradas.
+  private managedSuppressed = new Map<string, ManagedSuppressedEntry>();
 
   constructor(private readonly deps: WatchdogDeps) {}
 
   configure(config: Partial<WatchdogConfig>): void {
-    this.config = { ...this.config, ...config };
+    const sanitized = sanitizeWatchdogConfig(config, this.deps.log);
+    this.config = { ...this.config, ...sanitized };
     // O desligamento da retomada por erro também derruba o timer de hang agendado
     // (mesmo mecanismo pendingResume/pendingHang + epoch — subtarefa 3).
     if (!this.config.errorResumeEnabled) {
@@ -173,6 +270,29 @@ export class RunWatchdog {
         this.cancelPending(sessionKey);
       }
     }
+    // (Fantasmas E — Desvio 1b, subtarefa 4) A guarda lê deps.isManagedSessionKey +
+    // cfg.managedSessionKeyPattern sob demanda; o contador de diagnósticos é derivado e
+    // sobrevive a mudanças de config (mudança de pattern não reprocessa eventos antigos).
+  }
+
+  /**
+   * (Fantasmas E — Desvio 1b, subtarefa 4) Esta chave pertence a uma sessão gerenciada pelo
+   * Motor v3? Fonte preferencial: registro explícito injetado (`deps.isManagedSessionKey`,
+   * alimentado por POST /api/watchdog/motor-sessions na criação da sessão). Regex do config só
+   * como fallback transitório. Usado pela camada HTTP (ex.: chat/send) para descartar timers
+   * pendentes quando a sessão virou gerenciada depois do agendamento.
+   *
+   * NOTA DE ROLAGEM (registrada por exigência da subtarefa): eventos de sessões que viraram
+   * gerenciadas DEPOIS de um agendamento têm timer de resume já vivo — a guarda no topo só vale
+   * para eventos NOVOS. O pending antigo permanece até expirar/disparar, limitado à janela de
+   * RESUME_WINDOW_MS (máx. 10 min) — ACEITO pela estratégia da tarefa e MITIGADO pelo chamador
+   * HTTP: no POST /api/chat/send, `if (watchdog.isManaged(sessionKey)) watchdog.cancelPending(sessionKey)`
+   * antes de encaminhar ao gateway descarta o timer assim que qualquer mensagem chega na sessão.
+   * (No painel atual o BFF é proxy puro e a rota chat/send vive no upstream; a chamada do par
+   * isManaged/cancelPending deve ser aplicada onde a rota for montada — contrato mantido aqui.)
+   */
+  isManaged(sessionKey: string): boolean {
+    return isMotorSessionKey(sessionKey, this.config, this.deps);
   }
 
   recent(): WatchdogEvent[] {
@@ -222,6 +342,32 @@ export class RunWatchdog {
     if (!this.deps.timer) {
       clearTimeout(handle as ReturnType<typeof setTimeout>);
     }
+  }
+
+  /**
+   * (Fantasmas E — Desvio 1b, subtarefa 4) GUARDA TOTAL no topo de noteActivity()/noteChat():
+   * sessões do Motor nunca são reanimadas/nudjadas/avisadas nem ganham SessionState/prune.
+   * Registra apenas contagem suprimida (ring limitado, sem conteúdo) e retorna true ⇒ chamador sai.
+   */
+  private suppressIfManaged(event: { sessionKey?: unknown }, now: number): boolean {
+    const key = typeof event.sessionKey === "string" ? event.sessionKey : undefined;
+    if (!key || !this.isManaged(key)) return false;
+    // Guarda só o resultado booleano como contagem p/ diagnóstico (spec da subtarefa).
+    const entry = this.managedSuppressed.get(key) ?? { count: 0, lastAt: now };
+    entry.count += 1;
+    entry.lastAt = now;
+    this.managedSuppressed.set(key, entry);
+    while (this.managedSuppressed.size > MANAGED_SUPPRESSED_RING) {
+      const oldestKey = this.managedSuppressed.keys().next().value as string | undefined;
+      if (oldestKey === undefined) break;
+      this.managedSuppressed.delete(oldestKey);
+    }
+    return true;
+  }
+
+  /** Contagem de eventos suprimidos por sessão gerenciada — SOMENTE diagnósticos/testes. */
+  suppressedCount(sessionKey: string): number {
+    return this.managedSuppressed.get(sessionKey)?.count ?? 0;
   }
 
   private state(sessionKey: string, now: number): SessionState {
@@ -342,6 +488,9 @@ export class RunWatchdog {
 
   /** Ferramentas chamadas (eventos de atividade): loops e resultados imensos. */
   noteActivity(event: ChatActivityEvent, now = Date.now()): void {
+    // (Fantasmas E — Desvio 1b, subtarefa 4) Guarda TOTAL no topo: sessões do Motor v3 nunca
+    // ganham estado nem geram abort/nudge/loop/contexto a partir daqui.
+    if (this.suppressIfManaged(event, now)) return;
     const message = event.message;
     const state = this.state(event.sessionKey, now);
     // Atividade posterior ⇒ o run está vivo: qualquer timer de hang agendado é cancelado
@@ -459,6 +608,8 @@ export class RunWatchdog {
   noteChat(event: ChatEvent, now = Date.now()): void {
     const sessionKey = event.sessionKey;
     if (!sessionKey) return;
+    // (Fantasmas E — Desvio 1b, subtarefa 4) Guarda TOTAL no topo (mesma regra de noteActivity).
+    if (this.suppressIfManaged({ sessionKey }, now)) return;
     if (event.agentId) {
       const existingState = this.sessions.get(sessionKey);
       if (existingState) existingState.lastAgentId = event.agentId;

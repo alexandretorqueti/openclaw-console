@@ -196,4 +196,37 @@ describe('configuracoes (OpenClaw + Guardião)', () => {
       }).success,
     ).toBe(true);
   });
+
+  // (Fantasmas E — Desvio 1b, subtarefa 5) campo `managed` no contrato do estado do Guardião.
+  it('WatchdogEvent exige managed booleano; só true exibe badge na UI', () => {
+    const config = {
+      loopControlEnabled: true,
+      loopRepeats: 3,
+      errorResumeEnabled: true,
+      contextGuardEnabled: true,
+      contextMaxResultChars: 20000,
+    };
+    const baseEvent = {
+      sessionKey: 'agent:motor:task-p19-1443',
+      action: 'loop-detected',
+      reason: 'sessão criada pelo Motor v3 — ação suprimida',
+      at: 1_767_000_000_000,
+    };
+
+    // managed presente (true/false) → parse OK; é o que o BFF devolve após enriquecimento.
+    for (const managed of [true, false]) {
+      expect(
+        WatchdogStateSchema.safeParse({ config, recent: [{ ...baseEvent, managed }] }).success,
+      ).toBe(true);
+    }
+
+    // managed ausente / não booleano → recusa (contrato explícito, payload sem o campo é rejeitado
+    // e a camada HTTP da fatia normaliza antes de chegar aqui).
+    expect(
+      WatchdogStateSchema.safeParse({ config, recent: [{ ...baseEvent }] }).success,
+    ).toBe(false);
+    expect(
+      WatchdogStateSchema.safeParse({ config, recent: [{ ...baseEvent, managed: 'sim' }] }).success,
+    ).toBe(false);
+  });
 });

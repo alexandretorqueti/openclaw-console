@@ -1,11 +1,28 @@
-// Testes do guardião de execução (loop + continuação após erro).
+// Testes do guardião de execução (loop + continuação após erro) e da guarda de sessões gerenciadas
+// pelo Motor v3 (Fantasmas E — Desvio 1b, subtarefa 3).
 // Runner: vitest (gate do painel: `npx vitest run`) — API test()/assert compatível com o harness antigo de node:test.
 import assert from "node:assert/strict";
-import { test } from "vitest";
+import { describe, it as itVitest, test } from "vitest";
 import type { ChatActivityEvent, ChatEvent, WatchdogEvent } from "@alexandretorqueti/openclaw-console-contracts";
-import { HANG_TIMEOUT_MS, RunWatchdog, WATCHDOG_LOOP_TEXT, WATCHDOG_NUDGE_TEXT, type WatchdogDeps } from "./watchdog.js";
+import {
+  DEFAULT_WATCHDOG_CONFIG,
+  isMotorSessionKey,
+  MOTOR_SESSION_KEY_PATTERN_FALLBACK,
+  sanitizeWatchdogConfig,
+  HANG_TIMEOUT_MS,
+  RunWatchdog,
+  WATCHDOG_LOOP_TEXT,
+  WATCHDOG_NUDGE_TEXT,
+  type WatchdogDeps,
+} from "./watchdog.js";
 
 const KEY = "***";
+
+// (Fantasmas E — Desvio 1b, subtarefa 4) Chave de sessão gerenciada pelo Motor v3 usada pelos
+// testes da GUARDA TOTAL: formatada no canônico agent:<agentId>:<chave> (contrato de
+// motor-sessions.ts, mesmo formato do exemplo real do header), com a chave interna iniciando em
+// "dev-" ⇒ casa o fallback NÃO ancorado "(?:^|:)dev-" e exercita registro ∪ regex.
+const MOTOR_KEY = "agent:tecnico-universal:dev-2576-task-p19-1443-s1";
 
 /** Roda os microtasks pendentes (promessas de deps.sendNudge/abortRun resolvem em ticks). */
 const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
@@ -52,7 +69,7 @@ function harness(overrides?: Partial<WatchdogConfigLike>): Harness {
   };
 }
 
-type WatchdogConfigLike = { loopControlEnabled: boolean; loopRepeats: number; errorResumeEnabled: boolean; contextGuardEnabled: boolean; contextMaxResultChars: number };
+type WatchdogConfigLike = { loopControlEnabled: boolean; loopRepeats: number; errorResumeEnabled: boolean; contextGuardEnabled: boolean; contextMaxResultChars: number; managedSessionKeyPattern?: string };
 
 function resultEvent(runId: string, chars: number): ChatActivityEvent {
   return {
@@ -607,4 +624,258 @@ test("sessões ociosas há mais de 2h são podadas da memória, mas sessões com
   h.watchdog.noteChat({ runId: "r3", sessionKey: "sess-nova", seq: 1, state: "final", ...finalWith("ok") } as ChatEvent, tLater);
   // sess-antiga foi removida; sess-com-timer e sess-nova continuam
   assert.equal(h.watchdog.sessionCount(), 2);
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// (Fantasmas E — Desvio 1b, subtarefa 3) isMotorSessionKey + sanitizeWatchdogConfig
+// Matriz de chaves reais confirmada no código real do Motor v3.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("isMotorSessionKey — matriz de chaves reais (subtarefa 3)", () => {
+  itVitest("registro explícito vence quando pattern ausente", () => {
+    const cfgNoPattern = { ...DEFAULT_WATCHDOG_CONFIG }; // managedSessionKeyPattern não definido
+    const depsRegistro = { isManagedSessionKey: (k: string) => k.startsWith('agent:motor:') };
+
+    assert.equal(isMotorSessionKey('agent:motor:k1', cfgNoPattern, depsRegistro), true);
+    assert.equal(isMotorSessionKey('agent:x:k2', cfgNoPattern, depsRegistro), false);
+    // Sem registro injetado E sem pattern → sempre false (fallback OFF por default).
+    assert.equal(isMotorSessionKey('agent:x:anything', cfgNoPattern), false);
+  });
+
+  itVitest("registro ∪ regex: registro false não cega o fallback quando pattern ON", () => {
+    // Spec da subtarefa 3: união das fontes. Registro que NÃO conhece a chave (false) continua
+    // protegido pelo pattern transitório; registro que CONHECE (true) decide mesmo sem pattern.
+    const cfgWithFallback = {
+      ...DEFAULT_WATCHDOG_CONFIG,
+      managedSessionKeyPattern: MOTOR_SESSION_KEY_PATTERN_FALLBACK.source,
+    };
+    const depsRegistro = { isManagedSessionKey: (k: string) => k === 'agent:motor:registada' };
+
+    // registro=false + regex casa → true (união; não pode curta-circuitar para false).
+    assert.equal(
+      isMotorSessionKey('agent:programador-pleno:analysis-qwen3.8-flash-task-p19-1443', cfgWithFallback, depsRegistro),
+      true,
+    );
+    // registro=true + pattern ausente → true (registro vence quando pattern ausente).
+    assert.equal(
+      isMotorSessionKey('agent:motor:registada', { ...DEFAULT_WATCHDOG_CONFIG }, depsRegistro),
+      true,
+    );
+    // registro=false + pattern não casa → false (chave humana segue vigiada).
+    assert.equal(isMotorSessionKey(KEY, cfgWithFallback, depsRegistro), false);
+  });
+
+  itVitest("chaves reais do Motor casam com fallback NÃO-ANCORADO; prefixos soltos NÃO existem", () => {
+    const cfgWithFallback = {
+      ...DEFAULT_WATCHDOG_CONFIG,
+      managedSessionKeyPattern: MOTOR_SESSION_KEY_PATTERN_FALLBACK.source,
+    };
+
+    // ✅ analysis-* e review-* CASAM (não ancorados — chave real é agent:<id>:analysis-qwen...)
+    assert.equal(
+      isMotorSessionKey('agent:programador-pleno:analysis-qwen3.8-flash-task-p19-1443', cfgWithFallback),
+      true,
+    );
+    assert.equal(
+      isMotorSessionKey('agent:x:plan-review-ui-fixes', cfgWithFallback),
+      true, // contém 'review-' em qualquer posição thanks ao padrão não-ancorado
+    );
+
+    // ❌ monitor-* / baseline-fix SOLTOs NÃO são prefixes válidos no motor-v3.
+    // Formato canônico confirmado: agent:<agentId>:<chave>. Prefixos soltos como 'monitor-' ou
+    // 'baseline-fix' sem análise anterior NÃO existem na prática (ver spec da tarefa). Apenas
+    // combinações explícitas como 'analysis-baseline-fix' fazem sentido se o motor as usar.
+    assert.equal(isMotorSessionKey('agent:x:monitor-something', cfgWithFallback), false);
+    assert.equal(isMotorSessionKey('agent:x:baseline-fix-issue-123', cfgWithFallback), false);
+
+    // ✅ analysis-baseline-fix CASAM porque contêm BOTH terms separados pelo '|' OR logic do regex.
+    assert.equal(
+      isMotorSessionKey('agent:x:analysis-baseline-fix-task-p19-1443', cfgWithFallback),
+      true,
+    );
+  });
+
+  itVitest("chaves humanas de exemplo do console → false mesmo com fallback ON", () => {
+    const cfgHuman = { ...DEFAULT_WATCHDOG_CONFIG, managedSessionKeyPattern: MOTOR_SESSION_KEY_PATTERN_FALLBACK.source };
+
+    // Exemplos reais extraídos do código-fonte do painel/console:
+    assert.equal(isMotorSessionKey(KEY, cfgHuman), false);                      // agent:console:sessao-humana-default
+    assert.equal(isMotorSessionKey('sess-antiga', cfgHuman), false);
+    assert.equal(isMotorSessionKey('sess-com-timer', cfgHuman), false);
+    assert.equal(isMotorSessionKey('sess-nova', cfgHuman), false);
+  });
+
+  itVitest("pattern desligado por default; ligar só via config explícita", () => {
+    // Default watchodog.config NÃO tem managedSessionKeyPattern → sempre OFF independentemente da chave.
+    const hDefault = harness();
+    assert.equal(hDefault.watchdog.config.managedSessionKeyPattern, undefined);
+    // Mesmo passando uma chave que pareceria "motor-like", sem pattern no config não há match.
+    assert.equal(
+      isMotorSessionKey('agent:motor:auto-resume-task-p19-9999', hDefault.watchdog.config),
+      false,
+    );
+
+    // Só ativa quando explicitamente configurada (via PUT /api/watchdog ou watchdog.json).
+    const hEnabled = harness({ managedSessionKeyPattern: 'analysis-' });
+    assert.ok(hEnabled.watchdog.config.managedSessionKeyPattern); // agora está definida
+  });
+
+  itVitest("regex inválida não corrompe config persistida + warn registrado", () => {
+    const warnLogs: Array<{ level: string; msg: string }> = [];
+    const fakeLogFn = (level: "info" | "warn", message: string) => { warnLogs.push({ level, msg: message }); };
+
+    // Regex malformada ([parêntese aberto sem fechar]) → sanitize remove campo + registra warn.
+    const badCfg = sanitizeWatchdogConfig(
+      { ...DEFAULT_WATCHDOG_CONFIG, managedSessionKeyPattern: '[unclosed' },
+      fakeLogFn,
+    );
+    assert.equal(badCfg.managedSessionKeyPattern, undefined); // removido por ser inválida
+    assert.ok(warnLogs.some(l => l.level === 'warn'));        // warn foi emitido
+
+    // Config vazio/vazio-string também é tratado como OFF (sem regex).
+    const emptyStrCfg = sanitizeWatchdogConfig({ managedSessionKeyPattern: '' });
+    assert.equal(emptyStrCfg.managedSessionKeyPattern, undefined);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// (Fantasmas E — Desvio 1b, subtarefa 4) GUARDA TOTAL no topo de noteActivity()/noteChat():
+// sessões gerenciadas pelo Motor v3 nunca são reanimadas/nudjadas, nunca ganham
+// SessionState (raiz das "fantasmas" no estado interno) e não emitem evento nenhum
+// de guardião. Resta apenas contagem suprimida (ring limitado, sem conteúdo).
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Harness com registro explícito injetado (deps.isManagedSessionKey) — espelha motor-sessions.ts. */
+function managedHarness(
+  initialManaged: Iterable<string> = [],
+  overrides?: Partial<WatchdogConfigLike>,
+): Harness & { register: (key: string) => void } {
+  const aborts: Harness["aborts"] = [];
+  const nudges: string[] = [];
+  const events: WatchdogEvent[] = [];
+  const scheduled: Harness["scheduled"] = [];
+  let nextTimerId = 1;
+  const keySet = new Set(initialManaged);
+  const deps: WatchdogDeps = {
+    abortRun: async (input) => { aborts.push({ sessionKey: input.sessionKey, ...(input.agentId ? { agentId: input.agentId } : {}), ...(input.runId ? { runId: input.runId } : {}) }); },
+    sendNudge: async (input) => { nudges.push(input.message); },
+    onEvent: (event) => { events.push(event); },
+    log: () => {},
+    isManagedSessionKey: (key) => keySet.has(key),
+    timer: (fn, ms) => { const id = nextTimerId++; scheduled.push({ id, fn, ms, cancelled: false }); return id; },
+    clearTimer: (handle) => { const item = scheduled.find((entry) => entry.id === handle); if (item) item.cancelled = true; },
+  };
+  const watchdog = new RunWatchdog(deps);
+  if (overrides) watchdog.configure(overrides);
+  return {
+    watchdog, aborts, nudges, events, scheduled,
+    register: (key: string) => { keySet.add(key); },
+    runScheduled: () => {
+      for (const item of scheduled.splice(0)) {
+        if (!item.cancelled) item.fn();
+      }
+    },
+  };
+}
+
+// Evenimentos endereçados à chave gerenciada (os helpers globais fixam KEY humana).
+const motorToolReq = (runId: string, args: string, seq: number): ChatActivityEvent =>
+  ({ runId, sessionKey: MOTOR_KEY, seq,
+    message: { id: `mt-${seq}`, role: "tool", content: `exec\n${args}`, status: "requested", toolName: "exec", runId } } as ChatActivityEvent);
+const motorToolDone = (runId: string, chars: number): ChatActivityEvent =>
+  ({ runId, sessionKey: MOTOR_KEY, seq: 1, resultChars: chars,
+    message: { id: "mt-out", role: "tool", content: "saida", status: "completed", toolName: "exec", runId } } as ChatActivityEvent);
+const motorChat = (state: ChatEvent["state"], extra: Partial<ChatEvent> = {}, runId?: string): ChatEvent =>
+  ({ ...(runId ? { runId } : {}), sessionKey: MOTOR_KEY, seq: 1, state, ...extra } as ChatEvent);
+
+test("REGRESSÃO motor (subtarefa 4): feed activity+chat completo em chave gerenciada → zero nudge/abort/evento/timer e zero SessionState", async () => {
+  const h = managedHarness([MOTOR_KEY], { managedSessionKeyPattern: MOTOR_SESSION_KEY_PATTERN_FALLBACK.source });
+  // Loop de ferramenta: 6× o mesmo request (abar sem evidência de saída = 2×N) + resultado imenso (xerife de contexto)
+  for (let i = 1; i <= 6; i += 1) h.watchdog.noteActivity(motorToolReq("r1", "cmd-repetido", i), i * 1_000);
+  h.watchdog.noteActivity(motorToolDone("r1", 90_000), 7_000);
+  // Chat: erro (armaria resume), finals idênticos (loop de texto) e delta
+  h.watchdog.noteChat(motorChat("error", { errorKind: "timeout" }, "r2"), 8_000);
+  const mesmo = "Vou repetir sempre a mesma coisa.";
+  h.watchdog.noteChat(motorChat("final", finalWith(mesmo), "r3"), 9_000);
+  h.watchdog.noteChat(motorChat("final", finalWith(mesmo), "r4"), 10_000);
+  h.watchdog.noteChat(motorChat("final", finalWith(mesmo), "r5"), 11_000);
+  h.watchdog.noteChat(motorChat("delta", {}, "r6"), 12_000);
+  await flush();
+  h.runScheduled(); // qualquer timer existente dispararia aqui
+  assert.deepEqual(h.aborts, []);             // nunca aborta sessão do Motor
+  assert.deepEqual(h.nudges, []);             // nunca nudja/reanima
+  assert.deepEqual(h.events, []);             // nenhum onEvent (loop/context/resume)
+  assert.equal(h.scheduled.length, 0);        // nenhum timer de resume/hang agendado
+  assert.equal(h.watchdog.sessionCount(), 0); // nenhuma "fantasma" criada no estado interno
+  // Diagnóstico: só contagem (7 activity + 5 chat), sem conteúdo de evento:
+  assert.equal(h.watchdog.suppressedCount(MOTOR_KEY), 12);
+});
+
+test("REGRESSÃO motor via FALLBACK regex (sem registro injetado): chave que casa o pattern também é suprimida por completo", async () => {
+  const h = managedHarness([], { managedSessionKeyPattern: MOTOR_SESSION_KEY_PATTERN_FALLBACK.source });
+  // MOTOR_KEY contém ":dev-" ⇒ casa o fallback NÃO ancorado mesmo sem registro explícito.
+  h.watchdog.noteChat(motorChat("error", { errorKind: "timeout" }, "r1"), 1_000);
+  h.watchdog.noteActivity(motorToolReq("r1", "x", 2), 2_000);
+  await flush();
+  assert.deepEqual(h.nudges, []);
+  assert.deepEqual(h.events, []);
+  assert.equal(h.scheduled.length, 0);
+  assert.equal(h.watchdog.sessionCount(), 0);
+  assert.equal(h.watchdog.suppressedCount(MOTOR_KEY), 2);
+});
+
+test("ring de suprimidos limitado (subtarefa 4): no máximo 5 chaves diagnosticadas, sem estado fantasma", () => {
+  const h = managedHarness(); // registro vazio, pattern OFF; as chaves entram via register()
+  for (let i = 1; i <= 7; i += 1) {
+    const key = `agent:motor:dev-sessao-${i}`;
+    h.register(key);
+    h.watchdog.noteChat({ runId: `r${i}`, sessionKey: key, seq: 1, state: "error", errorKind: "timeout" } as ChatEvent, i * 1_000);
+    assert.equal(h.watchdog.suppressedCount(key), 1);
+  }
+  // As duas mais antigas saíram do ring (contagem limitada por design — sem crescimento sem teto).
+  assert.equal(h.watchdog.suppressedCount("agent:motor:dev-sessao-1"), 0);
+  assert.equal(h.watchdog.suppressedCount("agent:motor:dev-sessao-2"), 0);
+  assert.equal(h.watchdog.suppressedCount("agent:motor:dev-sessao-7"), 1);
+  assert.equal(h.watchdog.sessionCount(), 0); // nenhuma SessionState para nenhuma delas
+});
+
+test("ESPELHO humano A (subtarefa 4): com registro+pattern ativos, erro em chave humana agenda resume exatamente como antes", async () => {
+  const h = managedHarness([MOTOR_KEY], { managedSessionKeyPattern: MOTOR_SESSION_KEY_PATTERN_FALLBACK.source });
+  // KEY = "sessao-humana" não casa registro nem fallback → comportamento idêntico ao atual:
+  h.watchdog.noteChat(chatEvent("error", { errorKind: "timeout" }, "r1"), 1_000);
+  assert.equal(h.scheduled.length, 1);
+  assert.equal(h.events[0]?.action, "error-resume");
+  h.runScheduled();
+  await flush();
+  assert.deepEqual(h.nudges, [WATCHDOG_NUDGE_TEXT]);
+  assert.equal(h.watchdog.suppressedCount(KEY), 0); // humana nunca passa pela guarda
+  assert.equal(h.watchdog.sessionCount(), 1);
+});
+
+test("ESPELHO humano B (subtarefa 4): loop de ferramenta em chave humana continua armando e anunciando como antes", () => {
+  const h = managedHarness([MOTOR_KEY]);
+  for (let i = 1; i <= 6; i += 1) h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", i), i * 1_000);
+  assert.equal(h.events.filter((event) => event.action === "loop-detected").length, 1);
+  assert.equal(h.watchdog.isLoopArmed(KEY, "r1"), true);
+  assert.deepEqual(h.nudges, []); // Desvio 1a: entrega do nudge só no evento terminal — inalterado
+  assert.equal(h.watchdog.suppressedCount(KEY), 0);
+});
+
+test("chat.send defensivo (subtarefa 4): registrar a chave após o agendamento + isManaged/cancelPending derruba o resume pendente", async () => {
+  const h = managedHarness(); // registro vazio, pattern OFF: a sessão ainda parece humana
+  h.watchdog.noteChat(motorChat("error", { errorKind: "timeout" }, "r1"), 1_000);
+  assert.equal(h.scheduled.length, 1); // resume agendado ANTES do registro (janela de rollout)
+  assert.equal(h.watchdog.isManaged(MOTOR_KEY), false);
+  // Motor registra a chave na criação (POST /api/watchdog/motor-sessions) e um chat.send chega:
+  h.register(MOTOR_KEY);
+  assert.equal(h.watchdog.isManaged(MOTOR_KEY), true);
+  if (h.watchdog.isManaged(MOTOR_KEY)) h.watchdog.cancelPending(MOTOR_KEY); // o que a rota deve fazer
+  // Novos eventos da sessão já são barrados pela guarda no topo (nada rearma timer):
+  h.watchdog.noteChat(motorChat("error", { errorKind: "timeout" }, "r2"), 2_000);
+  await flush();
+  h.runScheduled(); // disparar o timer órfão não pode nudjar (epoch avançou / clearTimer)
+  await flush();
+  assert.deepEqual(h.nudges, []);
+  assert.equal(h.events.filter((event) => event.action === "error-resume").length, 1); // só o pré-registro
+  assert.equal(h.watchdog.suppressedCount(MOTOR_KEY), 1); // o erro pós-registro foi suprimido
 });

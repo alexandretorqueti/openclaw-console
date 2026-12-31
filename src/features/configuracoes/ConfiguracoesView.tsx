@@ -1370,6 +1370,14 @@ function WatchdogSettingsTab() {
                       >
                         {meta.label}
                       </span>
+                      {ev.managed ? (
+                        <span
+                          style={styles.eventManagedBadge}
+                          title="watchdog não atua nesta sessão — criada pelo Motor v3"
+                        >
+                          Gerenciada pelo Motor
+                        </span>
+                      ) : null}
                       <span style={styles.eventReason}>{ev.reason}</span>
                       <span style={styles.eventSession}>{ev.sessionKey}</span>
                     </div>
@@ -1837,6 +1845,20 @@ const styles: Record<string, React.CSSProperties> = {
     padding: '2px 7px',
     borderRadius: '999px',
     border: '1px solid #27272a',
+  },
+  // (Fantasmas E — Desvio 1b, subtarefa 5) Cinta "Gerenciada pelo Motor": pill igual ao eventBadge,
+  // cor âmbar (não é status). Segue o padrão da tela Guardião: cores literais do tema escuro — este
+  // repo não tem mecanismo de tema claro/escuro (nenhum provider / prefers-color-scheme em src/).
+  eventManagedBadge: {
+    fontSize: '10.5px',
+    fontWeight: 600,
+    padding: '2px 7px',
+    borderRadius: '999px',
+    border: '1px solid #78350f',
+    backgroundColor: '#451a03',
+    color: '#fbbf24',
+    cursor: 'help',
+    whiteSpace: 'nowrap',
   },
   eventReason: {
     color: '#d4d4d8',

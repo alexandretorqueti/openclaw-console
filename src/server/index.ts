@@ -21,6 +21,10 @@ import {
   handleLogout,
   requireAuth,
 } from './auth.ts';
+// (Fantasmas E — Desvio 1b, subtarefa 2) Registro/resync em lote das sessões gerenciadas pelo Motor v3.
+// Rotas autenticadas por token de serviço próprio (OPENCLAW_CONSOLE_SERVICE_TOKEN), montadas ANTES do
+// proxy global para que não sejam engolidas pelo rewrite /api/*. Ver contrato no header de motor-sessions.ts.
+import { MotorSessionRegistry, annotateWatchdogManaged, installMotorSessionsRoutes } from './motor-sessions.ts';
 
 const app = express();
 
@@ -54,11 +58,98 @@ app.post(
   handleLogin,
 );
 app.post('/api/auth/logout', handleLogout);
+
+// --- registro de sessões do motor-v3 (/api/watchdog/motor-sessions) ----------
+// Montado ANTES do requireAuth humano: quem chama é o Motor v3 com token próprio
+// OPENCLAW_CONSOLE_SERVICE_TOKEN (Authorization: Bearer), não a sessão humana.
+// Também precisa vir antes do proxy /api/*. Sem a env configurada → 503 (feature desligada).
+const motorRegistry = new MotorSessionRegistry();
+motorRegistry.loadFromDisk(); // resync no boot: sobrevive a restart via data/motor-sessions.json
+installMotorSessionsRoutes(app, { registry: motorRegistry });
+
 app.get('/api/auth/check', handleAuthCheck);
 app.use(requireAuth);
 
 // --- rotas portadas do dev middleware (precisam vir ANTES do proxy) ---------
 installOpenClawRoutes(app);
+
+// --- enriquecimento GET /api/watchdog com flag `managed` ----------------------
+// (Fantasmas E — Desvio 1b, subtarefa 5) O estado do watchdog vem do console ANTIGO via proxy;
+// este middleware acrescenta um booleano `managed` derivado apenas do registro explícito local
+// (MotorSessionRegistry) — sem payload novo e sem regex. Fica DEPOIS do requireAuth (o estado do
+// Guardião é rota humana autenticada, como o resto do /api) e ANTES do proxy genérico. As
+// sub-rotas de serviço '/api/watchdog/motor-sessions' são montadas antes e respondem sozinhas;
+// qualquer outro caminho sob /api/watchdog cai no `next()` e segue o proxy normalmente.
+// Falha interna ⇒ next() (proxy inalterado, tela Guardião não quebra); resposta 200 do upstream
+// que não seja o estado esperado ⇒ 502 genérico, coerente com o resto da camada HTTP deste BFF.
+app.use('/api/watchdog', express.raw({ type: () => true, limit: '8mb' }), async (req, res, next) => {
+  // Só o estado do Guardião (GET/PUT exatos em /api/watchdog); subpaths seguem o proxy.
+  const isWatchdogStateRoute =
+    (req.method === 'GET' || req.method === 'PUT') && (req.path === '/' || req.path === '');
+  if (!isWatchdogStateRoute) return next();
+
+  try {
+    const headers: Record<string, string> = {};
+    if (CONSOLE_TOKEN) headers.authorization = `Bearer ${CONSOLE_TOKEN}`;
+    const accept = req.headers['accept'];
+    if (typeof accept === 'string' && accept) headers.accept = accept;
+
+    // Corpo bruto repassado ao upstream (PUT config). Inline como no proxy genérico: o tipo
+    // inferido de new Uint8Array(Buffer) é Uint8Array<ArrayBuffer>, aceito como BodyInit.
+    const hasBody = Buffer.isBuffer(req.body) && req.body.length > 0;
+
+    const targetUrl = `${UPSTREAM}/api/watchdog`;
+    const upstreamRes = await fetch(targetUrl, {
+      method: req.method,
+      headers,
+      body: hasBody ? new Uint8Array(req.body) : undefined,
+      redirect: 'manual',
+    });
+
+    const rawText = await upstreamRes.text();
+    if (!upstreamRes.ok) {
+      // Repassa status/corpo do upstream sem inventar erro próprio.
+      res.status(upstreamRes.status);
+      upstreamRes.headers.forEach((value, key) => {
+        if (['content-encoding', 'content-length', 'transfer-encoding', 'connection'].includes(key.toLowerCase())) return;
+        res.setHeader(key, value);
+      });
+      res.end(rawText);
+      return;
+    }
+
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(rawText);
+    } catch {
+      // Não é o estado esperado; devolve cru para não mascarar outra coisa na rota.
+      res.status(502).json({ error: 'painel-bff: resposta inesperada de /api/watchdog.' });
+      return;
+    }
+
+    const record = parsedJson as Record<string, unknown>;
+    const recentValue = record['recent'];
+    if (!Array.isArray(recentValue)) {
+      res.status(502).json({ error: 'painel-bff: resposta inesperada de /api/watchdog.' });
+      return;
+    }
+
+    const enrichedRecent = annotateWatchdogManaged(
+      recentValue.filter((item): item is { sessionKey?: unknown } => !!item && typeof item === 'object'),
+      (key) => motorRegistry.has(key),
+    );
+
+    res.status(upstreamRes.status);
+    upstreamRes.headers.forEach((value, key) => {
+      if (['content-encoding', 'content-length', 'transfer-encoding', 'connection'].includes(key.toLowerCase())) return;
+      res.setHeader(key, value);
+    });
+    res.json({ ...record, recent: enrichedRecent });
+  } catch {
+    // Qualquer falha interna ⇒ cai no proxy padrão em vez de quebrar a tela Guardião.
+    next();
+  }
+});
 
 // --- proxy /api/* -> console antigo -------------------------------------------
 // Precisa vir ANTES de qualquer body parser para preservar o stream (SSE, uploads).
