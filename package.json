@@ -4,12 +4,12 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
     "preview": "vite preview",
     "typecheck": "tsc -b",
-    "test": "vitest run"
+    "test": "vitest run",
+    "dev": "concurrently -k \"tsx src/server/index.ts\" \"vite\""
   },
   "dependencies": {
     "@alexandretorqueti/openclaw-gateway-client": "file:vendor/openclaw-gateway-client",
