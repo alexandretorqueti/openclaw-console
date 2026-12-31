@@ -1,0 +1,356 @@
+import { describe, it, expect } from 'vitest';
+import {
+  QUEUE_STORAGE_KEY,
+  QUEUE_TTL_MS,
+  loadPersistedQueue,
+  parsePersistedQueue,
+  queueClear,
+  queueClearAll,
+  queueEnqueue,
+  queueFinishRun,
+  queueFlushState,
+  queueMarkRunStarted,
+  queueNext,
+  queuePending,
+  queueRemove,
+  queueReturnToIdle,
+  reconcileQueueFromStorage,
+  savePersistedQueue,
+  type QueueMap,
+} from './messageQueue';
+import type { SessionQueue } from './schema';
+
+function createMemoryStorage() {
+  const map = new Map<string, string>();
+  return {
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      map.set(key, value);
+    },
+    removeItem: (key: string) => {
+      map.delete(key);
+    },
+  };
+}
+
+const NOW = 1_700_000_000_000;
+
+function seed(...items: Array<[string, number]>): QueueMap {
+  let map: QueueMap = {};
+  for (const [text, offset] of items) {
+    map = queueEnqueue(map, 'sessao-1', { id: text, text, sentAt: NOW + offset }, NOW);
+  }
+  return map;
+}
+
+describe('messageQueue — enqueue/ordenação FIFO', () => {
+  it('enfileira itens com id, text, sentAt e anexos preservados', () => {
+    const map = queueEnqueue(
+      {},
+      's1',
+      {
+        id: 'a1',
+        text: 'olá   mundo',
+        sentAt: NOW,
+        attachments: [{ name: 'x.png', mimeType: 'image/png', content: 'Zm9v' }],
+      },
+      NOW,
+    );
+    expect(queuePending(map, 's1')).toEqual([
+      {
+        id: 'a1',
+        text: 'olá mundo',
+        sentAt: NOW,
+        attachments: [{ name: 'x.png', mimeType: 'image/png', content: 'Zm9v' }],
+      },
+    ]);
+    expect(queueFlushState(map, 's1')).toBe('IDLE');
+  });
+
+  it('mantém ordem FIFO por sentAt com empates na ordem de inserção', () => {
+    const map = seed(['m3', 30], ['m1', 10], ['m2', 10]);
+    expect(queuePending(map, 'sessao-1').map((i) => i.id)).toEqual(['m1', 'm2', 'm3']);
+  });
+
+  it('filas são independentes por sessão', () => {
+    let map = queueEnqueue({}, 's1', { id: 'a', text: 'um', sentAt: NOW }, NOW);
+    map = queueEnqueue(map, 's2', { id: 'b', text: 'dois', sentAt: NOW }, NOW);
+    expect(queuePending(map, 's1').map((i) => i.id)).toEqual(['a']);
+    expect(queuePending(map, 's2').map((i) => i.id)).toEqual(['b']);
+  });
+
+  it('enqueue é idempotente por id na mesma sessão', () => {
+    let map = queueEnqueue({}, 's1', { id: 'dup', text: 'primeiro', sentAt: NOW }, NOW);
+    map = queueEnqueue(map, 's1', { id: 'dup', text: 'repetido', sentAt: NOW + 5 }, NOW);
+    expect(queuePending(map, 's1')).toHaveLength(1);
+    expect(queuePending(map, 's1')[0].text).toBe('primeiro');
+  });
+
+  it('ignora texto vazio ou só espaços (normalização)', () => {
+    const map = queueEnqueue({}, 's1', { id: 'e', text: '   \n\t ' , sentAt: NOW }, NOW);
+    expect(map).toEqual({});
+  });
+
+  it('não muta o mapa de entrada (função pura)', () => {
+    const original: QueueMap = {};
+    queueEnqueue(original, 's1', { id: 'a', text: 'oi', sentAt: NOW }, NOW);
+    expect(original).toEqual({});
+  });
+});
+
+describe('messageQueue — remove/clear', () => {
+  it('remove item pendente pelo id', () => {
+    let map = seed(['a', 1], ['b', 2], ['c', 3]);
+    map = queueRemove(map, 'sessao-1', 'b', NOW);
+    expect(queuePending(map, 'sessao-1').map((i) => i.id)).toEqual(['a', 'c']);
+  });
+
+  it('remove de id inexistente não altera o mapa (mesma referência)', () => {
+    const map = seed(['a', 1]);
+    expect(queueRemove(map, 'sessao-1', 'zzz', NOW)).toBe(map);
+  });
+
+  it('clear esvazia a sessão inclusive inflight e estado de flush', () => {
+    let map = seed(['a', 1], ['b', 2]);
+    map = queueNext(map, 'sessao-1', NOW).map;
+    map = queueClear(map, 'sessao-1', NOW);
+    expect(map['sessao-1']).toBeUndefined();
+    expect(queueFlushState(map, 'sessao-1')).toBe('IDLE');
+  });
+
+  it('clearAll esvazia todas as sessões', () => {
+    let map: QueueMap = queueEnqueue({}, 's1', { id: 'a', text: 'um', sentAt: NOW }, NOW);
+    map = queueEnqueue(map, 's2', { id: 'b', text: 'dois', sentAt: NOW }, NOW);
+    expect(queueClearAll(map, NOW)).toEqual({});
+  });
+});
+
+describe('messageQueue — máquina de estados do flush', () => {
+  it('next em IDLE com itens → SENDING com item inflight', () => {
+    const map = seed(['a', 1], ['b', 2]);
+    const { map: nextMap, item } = queueNext(map, 'sessao-1', NOW);
+    expect(item?.id).toBe('a');
+    expect(queueFlushState(nextMap, 'sessao-1')).toBe('SENDING');
+    expect(nextMap['sessao-1'].inflightItem?.id).toBe('a');
+    expect(queuePending(nextMap, 'sessao-1').map((i) => i.id)).toEqual(['b']);
+  });
+
+  it('next em fila vazia ou estado não-IDLE não altera nada', () => {
+    const empty = queueNext({}, 's1', NOW);
+    expect(empty.item).toBeUndefined();
+    expect(empty.map).toEqual({});
+
+    let map = seed(['a', 1], ['b', 2]);
+    const advanced = queueNext(map, 'sessao-1', NOW);
+    map = advanced.map;
+    const again = queueNext(map, 'sessao-1', NOW);
+    expect(again.item).toBeUndefined();
+    expect(again.map).toBe(map);
+  });
+
+  it('ciclo completo IDLE → SENDING → WAITING_RUN → IDLE → próximo item', () => {
+    let map = seed(['a', 1], ['b', 2]);
+    const first = queueNext(map, 'sessao-1', NOW);
+    map = first.map;
+    expect(first.item?.id).toBe('a');
+
+    map = queueMarkRunStarted(map, 'sessao-1', NOW);
+    expect(queueFlushState(map, 'sessao-1')).toBe('WAITING_RUN');
+
+    map = queueFinishRun(map, 'sessao-1', NOW);
+    expect(queueFlushState(map, 'sessao-1')).toBe('IDLE');
+    expect(map['sessao-1'].inflightItem).toBeUndefined();
+
+    const second = queueNext(map, 'sessao-1', NOW);
+    expect(second.item?.id).toBe('b');
+  });
+
+  it('transições fora da ordem são ignoradas (idempotência de estado)', () => {
+    let map = seed(['a', 1]);
+    map = queueFinishRun(map, 'sessao-1', NOW); // IDLE: não deveria mudar
+    expect(queueFlushState(map, 'sessao-1')).toBe('IDLE');
+    const advanced = queueNext(map, 'sessao-1', NOW);
+    map = advanced.map;
+    map = queueMarkRunStarted(map, 'sessao-1', NOW);
+    map = queueMarkRunStarted(map, 'sessao-1', NOW); // duplicado: mantém WAITING_RUN
+    expect(queueFlushState(map, 'sessao-1')).toBe('WAITING_RUN');
+    map = queueReturnToIdle(map, 'sessao-1', NOW); // WAITING_RUN: não retorna
+    expect(queueFlushState(map, 'sessao-1')).toBe('WAITING_RUN');
+  });
+
+  it('returnToIdle devolve o inflight para a frente da fila', () => {
+    let map = seed(['a', 1], ['b', 2]);
+    map = queueNext(map, 'sessao-1', NOW).map;
+    map = queueReturnToIdle(map, 'sessao-1', NOW);
+    expect(queueFlushState(map, 'sessao-1')).toBe('IDLE');
+    expect(queuePending(map, 'sessao-1').map((i) => i.id)).toEqual(['a', 'b']);
+  });
+
+  it('sessão com fila esgotada some do mapa após finishRun', () => {
+    let map = seed(['a', 1]);
+    map = queueNext(map, 'sessao-1', NOW).map;
+    map = queueMarkRunStarted(map, 'sessao-1', NOW);
+    map = queueFinishRun(map, 'sessao-1', NOW);
+    expect(map['sessao-1']).toBeUndefined();
+  });
+});
+
+describe('messageQueue — persistência (localStorage)', () => {
+  it('salva e carrega round-trip pela chave painel:chat-queue:v1', () => {
+    const storage = createMemoryStorage();
+    let map: QueueMap = queueEnqueue({}, 's1', { id: 'a', text: 'oi', sentAt: NOW }, NOW);
+    map = queueEnqueue(map, 's1', { id: 'b', text: 'tudo bem?', sentAt: NOW + 1 }, NOW);
+    savePersistedQueue(map, storage);
+
+    expect(storage.getItem(QUEUE_STORAGE_KEY)).toBeTruthy();
+    const loaded = loadPersistedQueue(storage, NOW);
+    expect(queuePending(loaded, 's1').map((i) => i.id)).toEqual(['a', 'b']);
+  });
+
+  it('remove a chave quando todas as filas ficam vazias', () => {
+    const storage = createMemoryStorage();
+    const map = queueEnqueue({}, 's1', { id: 'a', text: 'oi', sentAt: NOW }, NOW);
+    savePersistedQueue(map, storage);
+    savePersistedQueue(queueClear(map, 's1', NOW), storage);
+    expect(storage.getItem(QUEUE_STORAGE_KEY)).toBeNull();
+  });
+
+  it('expira itens e sessões além do TTL no parse', () => {
+    const stale = {
+      s1: {
+        sessionKey: 's1',
+        items: [
+          { id: 'old', text: 'velha', sentAt: NOW - QUEUE_TTL_MS - 1 },
+          { id: 'fresh', text: 'nova', sentAt: NOW - 1000 },
+        ],
+        flush: 'IDLE',
+        updatedAt: NOW - 1000,
+      },
+      s2: {
+        sessionKey: 's2',
+        items: [{ id: 'x', text: 'conteúdo', sentAt: NOW - 1000 }],
+        flush: 'IDLE',
+        updatedAt: NOW - QUEUE_TTL_MS - 1,
+      },
+    };
+    const parsed = parsePersistedQueue(JSON.stringify(stale), NOW);
+    expect(parsed.s2).toBeUndefined();
+    expect(queuePending(parsed, 's1').map((i) => i.id)).toEqual(['fresh']);
+  });
+
+  it('sobrevive a JSON corrompido, tipos errados e shape inválido', () => {
+    expect(parsePersistedQueue('{json quebrado', NOW)).toEqual({});
+    expect(parsePersistedQueue('null', NOW)).toEqual({});
+    expect(parsePersistedQueue('"string"', NOW)).toEqual({});
+    expect(parsePersistedQueue('[1,2,3]', NOW)).toEqual({});
+    expect(
+      parsePersistedQueue(
+        JSON.stringify({ s1: { sessionKey: 's1', items: 'não-é-array', flush: 'IDLE', updatedAt: NOW } }),
+        NOW,
+      ),
+    ).toEqual({});
+    expect(
+      parsePersistedQueue(
+        JSON.stringify({ s1: { sessionKey: 's1', items: [], flush: 'BOGUS', updatedAt: NOW } }),
+        NOW,
+      ),
+    ).toEqual({});
+  });
+
+  it('normaliza texto no parse e descarta itens com texto vazio ou id duplicado', () => {
+    const raw = JSON.stringify({
+      s1: {
+        sessionKey: 's1',
+        items: [
+          { id: 'a', text: '  espaço   dup  ', sentAt: NOW },
+          { id: 'b', text: '   ', sentAt: NOW },
+          { id: 'a', text: 'duplicado', sentAt: NOW },
+        ],
+        flush: 'IDLE',
+        updatedAt: NOW,
+      },
+    });
+    const parsed = parsePersistedQueue(raw, NOW);
+    expect(queuePending(parsed, 's1')).toEqual([
+      { id: 'a', text: 'espaço dup', sentAt: NOW },
+    ]);
+  });
+
+  it('sanear inconsistências de estado: flush não-IDLE sem inflight vira IDLE', () => {
+    const raw = JSON.stringify({
+      s1: {
+        sessionKey: 's1',
+        items: [{ id: 'a', text: 'oi', sentAt: NOW }],
+        flush: 'WAITING_RUN',
+        updatedAt: NOW,
+      },
+    });
+    const parsed = parsePersistedQueue(raw, NOW);
+    expect(queueFlushState(parsed, 's1')).toBe('IDLE');
+  });
+
+  it('inflight expirado derruba o estado para IDLE', () => {
+    const raw = JSON.stringify({
+      s1: {
+        sessionKey: 's1',
+        items: [],
+        flush: 'WAITING_RUN',
+        inflightItem: { id: 'a', text: 'velha', sentAt: NOW - QUEUE_TTL_MS - 1 },
+        updatedAt: NOW - 1000,
+      },
+    });
+    const parsed = parsePersistedQueue(raw, NOW);
+    expect(parsed.s1).toBeUndefined();
+  });
+
+  it('loadPersistedQueue não lança sem storage ou com storage vazio', () => {
+    expect(loadPersistedQueue(undefined, NOW)).toEqual({});
+    expect(loadPersistedQueue(createMemoryStorage(), NOW)).toEqual({});
+  });
+});
+
+describe('messageQueue — sincronização cross-tab (reconcile)', () => {
+  const makeQueue = (overrides: Partial<SessionQueue> = {}): SessionQueue => ({
+    sessionKey: 's1',
+    items: [{ id: 'a', text: 'oi', sentAt: NOW }],
+    flush: 'IDLE',
+    updatedAt: NOW - 5000,
+    ...overrides,
+  });
+
+  it('snapshot remoto mais recente vence a fila local', () => {
+    const prev: QueueMap = {};
+    const local: QueueMap = { s1: makeQueue({ updatedAt: NOW - 5000 }) };
+    const remote: QueueMap = {
+      s1: { ...makeQueue({ items: [{ id: 'z', text: 'nova aba', sentAt: NOW }], updatedAt: NOW - 100 }) },
+    };
+    const merged = reconcileQueueFromStorage(local, prev, remote, NOW);
+    expect(queuePending(merged, 's1').map((i) => i.id)).toEqual(['z']);
+  });
+
+  it('fila local mais nova que o último snapshot conhecido é preservada', () => {
+    const persistedAt: QueueMap = { s1: makeQueue({ updatedAt: NOW - 5000 }) };
+    const local: QueueMap = {
+      s1: makeQueue({ items: [{ id: 'a', text: 'oi', sentAt: NOW }, { id: 'b', text: 'acréscimo local', sentAt: NOW + 1 }], updatedAt: NOW - 1000 }),
+    };
+    const remote: QueueMap = { s1: makeQueue({ updatedAt: NOW - 5000 }) };
+    const merged = reconcileQueueFromStorage(local, persistedAt, remote, NOW);
+    expect(merged).toBe(local);
+  });
+
+  it('remoção remota (outra aba esvaziou) limpa a sessão local quando local é mais antiga', () => {
+    const persistedAt: QueueMap = { s1: makeQueue({ updatedAt: NOW - 5000 }) };
+    const local: QueueMap = { s1: makeQueue({ updatedAt: NOW - 5000 }) };
+    const merged = reconcileQueueFromStorage(local, persistedAt, {}, NOW);
+    expect(merged.s1).toBeUndefined();
+  });
+
+  it('sessão não tocada permanece intacta e referência é estável sem mudanças', () => {
+    const local: QueueMap = { s1: makeQueue() };
+    expect(reconcileQueueFromStorage(local, {}, {}, NOW)).toBe(local);
+    const otherRemote: QueueMap = { s2: makeQueue({ sessionKey: 's2' }) };
+    const merged = reconcileQueueFromStorage(local, {}, otherRemote, NOW);
+    expect(merged.s1).toBe(local.s1);
+    expect(merged.s2).toBeDefined();
+  });
+});
