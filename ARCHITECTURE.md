@@ -8,7 +8,11 @@ O objetivo é permitir que novas funcionalidades sejam adicionadas ou alteradas 
 ```text
 src/
 ├── server/
-│   └── index.ts                  # Bootstrap do BFF (Express). Só registra rotas das features.
+│   ├── index.ts                  # Bootstrap do BFF (Express, porta dev padrão 3015).
+│   │                             # Registra as rotas das features e monta as rotas locais
+│   │                             # (/api/channels, /api/openclaw-config — routes-openclaw.ts);
+│   │                             # o resto de /api/* segue em proxy para o console antigo.
+│   ├── routes-openclaw.ts        # Única fonte de verdade de /api/channels + /api/openclaw-config.
 ├── layouts/                      # App Shells (Header, Sidebar, {children}). Sem regra de negócio.
 ├── shared/
 │   ├── openclaw-client/          # Cliente HTTP/SSE/WS base para falar com o OpenClaw.
@@ -35,3 +39,7 @@ src/
 Antes de considerar qualquer tarefa concluída, rode:
 - `npm run typecheck` (sem erros de TypeScript)
 - `npm run test` (todos os testes de contrato passando)
+
+## 4. Fluxo Dev pós-migração task-p19-1406
+
+O dev não usa mais middleware no Vite: `vite.config.ts` só faz **proxy** de `/api` → BFF local na porta **3015**. O BFF é a única fonte de verdade das rotas `/api/*` (locais ou via proxy ao upstream); não existe cópia dessas rotas no dev-server do Vite.

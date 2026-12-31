@@ -1,4 +1,19 @@
-# React + TypeScript + Vite
+# Painel — Console web dos agentes OpenClaw (Global Tecnologia)
+
+## Fluxo de desenvolvimento
+
+O BFF dedicado (`src/server/index.ts`, porta **3015**) é a única fonte de verdade das rotas `/api/*`: ele serve o front buildado, faz proxy do que não tem rota local para o console antigo e monta as rotas `/api/channels` + `/api/openclaw-config` (`src/server/routes-openclaw.ts`).
+
+No dev, `npm run dev` sobe os dois processos em paralelo:
+
+| Processo | Porta | Papel |
+| --- | --- | --- |
+| BFF Express (`tsx src/server/index.ts`) | 3015 | Rotas `/api/*` locais + proxy ao upstream |
+| Vite dev server | 5173 | Front com HMR; apenas **proxy** de `/api` → `http://127.0.0.1:3015` |
+
+O `vite.config.ts` atual NÃO carrega mais nenhum middleware/rewrite próprio (os ~425 linhas com rewrites PT→EN e as rotas openclaw foram removidos na task-p19-1406) — não existe manutenção dupla dessas rotas.
+
+## Template original (React + TypeScript + Vite)
 
 This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
 

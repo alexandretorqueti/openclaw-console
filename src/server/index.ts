@@ -7,8 +7,9 @@
  * funcional em :3015 (e pelo tunel painel.globaltecnologia.net) sem tocar no
  * console antigo (:6280) nem no motor GerenteAgentes.
  *
- * Rotas /api/channels e /api/openclaw-config serao portadas para ca nas
- * proximas fatias (helpers em src/openclaw-config-api.ts).
+ * As rotas /api/channels e /api/openclaw-config JA ESTAO portadas (src/server/routes-openclaw.ts,
+ * helpers em src/server/openclaw-config-api.ts): o antigo middleware de dev do Vite foi removido
+ * na task-p19-1406 e este BFF é a única fonte de verdade dessas rotas.
  */
 import 'dotenv/config';
 import path from 'node:path';
@@ -70,7 +71,9 @@ installMotorSessionsRoutes(app, { registry: motorRegistry });
 app.get('/api/auth/check', handleAuthCheck);
 app.use(requireAuth);
 
-// --- rotas portadas do dev middleware (precisam vir ANTES do proxy) ---------
+// --- rotas openclaw (únicos fontes; precisam vir ANTES do proxy genérico) -----
+// O middleware equivalente no dev-server do Vite foi REMOVIDO (task-p19-1406);
+// não existe mais cópia morta — este BFF responde por si.
 installOpenClawRoutes(app);
 
 // --- enriquecimento GET /api/watchdog com flag `managed` ----------------------
