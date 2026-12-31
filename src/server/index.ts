@@ -21,6 +21,10 @@ import {
   handleLogout,
   requireAuth,
 } from './auth.ts';
+// (Fantasmas E — Desvio 1b, subtarefa 2) Registro/resync em lote das sessões gerenciadas pelo Motor v3.
+// Rotas autenticadas por token de serviço próprio (OPENCLAW_CONSOLE_SERVICE_TOKEN), montadas ANTES do
+// proxy global para que não sejam engolidas pelo rewrite /api/*. Ver contrato no header de motor-sessions.ts.
+import { installMotorSessionsRoutes } from './motor-sessions.ts';
 
 const app = express();
 
@@ -54,6 +58,13 @@ app.post(
   handleLogin,
 );
 app.post('/api/auth/logout', handleLogout);
+
+// --- registro de sessões do motor-v3 (/api/watchdog/motor-sessions) ----------
+// Montado ANTES do requireAuth humano: quem chama é o Motor v3 com token próprio
+// OPENCLAW_CONSOLE_SERVICE_TOKEN (Authorization: Bearer), não a sessão humana.
+// Também precisa vir antes do proxy /api/*. Sem a env configurada → 503 (feature desligada).
+installMotorSessionsRoutes(app);
+
 app.get('/api/auth/check', handleAuthCheck);
 app.use(requireAuth);
 
