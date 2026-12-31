@@ -1,18 +1,28 @@
 // Guardião de execução (watchdog) do BFF — 2026-12-25, pedido do Alexandre:
 //
-//  1. CONTROLE DE LOOP: o agente repete a mesma ação (mesma ferramenta com
-//     mesmos argumentos) várias vezes dentro de um run → NÃO interrompe mais a
-//     sessão; envia "Você entrou em loop, verifique." via chat.send e emite evento.
-//     (Mudança do Alexandre 2026-12-29 — antes fazia chat.abort.) Também detecta o MESMO texto final repetido entre runs
-//     (sinal de "continua e repete") — nesse caso nada a abortar: emite
-//     loop-detected e suprime continuações automáticas da sessão.
-//  2. CONTINUAÇÃO APÓS ERRO: run terminal com state=error → agenda e envia
-//     "Você parou por causa de erro, continue o que estava fazendo." via
-//     chat.send. Proteções para o próprio guardião não virar um loop:
+//  0. ISOLAMENTO DO MOTOR V3 (2026-12-31): sessões automatizadas do Motor v3
+//     (`dev-*`, `analysis-*`, `review-*`, `postdeploy-*`, `monitor-*`,
+//     `baseline-fix*`, `motor-v3:*`) já possuem orquestração própria
+//     (`ReadLoopGuard`, `WorkerLauncher`, `ConsoleAnalystRunner` e
+//     reconciliadores). O watchdog do Console NÃO interfere nessas sessões
+//     para evitar competição de orquestradores, `EmbeddedAttemptSessionTakeoverError`
+//     e sessões fantasma.
+//  1. CONTROLE DE LOOP (sessões interativas): o agente repete a mesma ação
+//     (mesma ferramenta com mesmos argumentos) várias vezes dentro de um run →
+//     emite evento `loop-detected` e ENFILEIRA o aviso "Você entrou em loop,
+//     verifique" para envio via `chat.send` somente no encerramento do run
+//     (nunca durante run ativo, para não disparar takeover no Gateway). Também
+//     detecta o MESMO texto final repetido entre runs — nesse caso emite
+//     `loop-detected` e suprime continuações automáticas da sessão.
+//  2. CONTINUAÇÃO APÓS ERRO (sessões interativas): run terminal com state=error
+//     → agenda e envia "Você parou por causa de erro, continue o que estava
+//     fazendo." via `chat.send`. Proteções para o próprio guardião não virar um
+//     loop:
 //     - teto de RESUME_MAX envios por RESUME_WINDOW_MS por sessão;
 //     - um final com sucesso zera o contador;
 //     - context_length/recusação NUNCA recebem continuação (não adianta);
-//     - rate_limit espera RESUME_DELAY_RATE_LIMIT_MS antes de tentar.
+//     - rate_limit espera RESUME_DELAY_RATE_LIMIT_MS antes de tentar;
+//     - erros tardios após `final` (com ou sem `runId`) e duplicatas são ignorados.
 //
 // O watchdog é puro (dependências injetadas) para testar sem Gateway: `now`
 // e `timer` entram por parâmetro; ações (abort/send/evento) vêm em `deps`.
@@ -50,7 +60,26 @@ const CONTEXT_RUN_FACTOR = 3;            // acumulado do run = 3× o limite de u
 const SESSION_TTL_MS = 2 * 60 * 60_000;  // expira estado de sessões ociosas após 2h
 const SESSION_PRUNE_INTERVAL_MS = 10 * 60_000;
 const SESSION_MAX_ENTRIES = 500;
+const RUNLESS_POST_FINAL_NOISE_MS = 2 * 60_000; // erro sem runId após final sem novo run = ruído tardio
+const RUNLESS_ERROR_DEDUP_MS = 15_000;          // janela de dedup para frames de erro sem runId
 const SILENT_FINAL_RE = /^(NO_REPLY|HEARTBEAT_OK)$/i;
+
+/**
+ * Prefixos das chaves locais gerenciadas pelo Motor v3.
+ * Chaves canônicas do Gateway chegam como `agent:<agentId>:<localKey>` — por
+ * isso extraímos `<localKey>` antes de testar o prefixo, evitando falsos
+ * positivos em agentIds com hífen (ex.: `agent:monitor-geral:main`).
+ */
+const MOTOR_MANAGED_LOCAL_KEY_RE =
+  /^(?:dev-|analysis-|review-|postdeploy-|monitor-|baseline-fix|motor-v3:)/i;
+
+export function isMotorManagedSession(sessionKey: string): boolean {
+  const trimmed = sessionKey.trim();
+  if (!trimmed) return false;
+  const canonicalMatch = /^agent:[^:]+:(.+)$/i.exec(trimmed);
+  const localKey = canonicalMatch ? canonicalMatch[1]! : trimmed;
+  return MOTOR_MANAGED_LOCAL_KEY_RE.test(localKey);
+}
 
 export interface WatchdogDeps {
   abortRun: (input: { sessionKey: string; agentId?: string; runId?: string }) => Promise<void>;
@@ -68,6 +97,12 @@ interface PendingTimer {
   epoch: number;
 }
 
+interface PendingLoopNudge {
+  runId: string;
+  agentId?: string;
+  epoch: number;
+}
+
 interface SessionState {
   /** runId → (assinatura ferramenta+args → repetições) */
   toolCounts: Map<string, Map<string, number>>;
@@ -75,10 +110,16 @@ interface SessionState {
   callSignatures: Map<string, Map<string, string>>;
   /** runId → (assinatura → hashes das últimas saídas) — evidência de progresso real */
   runOutputs: Map<string, Map<string, string[]>>;
-  /** runs já abortados por loop (dispara uma vez por run) */
+  /** runs já sinalizados por loop (dispara uma vez por run) */
   loopFired: Set<string>;
   /** hash do último final + quando ocorreu + quantas vezes seguidas */
   lastFinal?: { hash: string; at: number; repeats: number };
+  /** timestamp do último evento `final` observado na sessão (para filtrar erro tardio sem runId) */
+  lastFinalAt?: number;
+  /** true quando houve delta ou atividade de ferramenta após o último `final`/`aborted` */
+  hasActiveRunSinceFinal: boolean;
+  /** timestamp do último `error` sem runId processado (deduplicação) */
+  lastRunlessErrorAt?: number;
   /** timestamps das continuações automáticas enviadas (janela deslizante) */
   resumeTimes: number[];
   /** runs que JÁ ganharam final — erro tardio do mesmo run é ruído, não pane */
@@ -91,10 +132,12 @@ interface SessionState {
   contextTimes: number[];
   /** true enquanto a sessão mostra loop de finals iguais → suprime resume */
   suppressed: boolean;
-  /** contador monotônico incrementado ao cancelar/iniciar novo turno (invalida timers obsoletos) */
+  /** contador monotônico incrementado ao cancelar/iniciar novo turno (invalida timers/nudges obsoletos) */
   epoch: number;
   /** timer pendente de retomada após erro (cancelável) */
   pendingResume?: PendingTimer;
+  /** aviso de loop adiado para o encerramento do run (evita chat.send durante run ativo) */
+  pendingLoopNudge?: PendingLoopNudge;
   /** última atividade observada na sessão (para limpeza de memória) */
   lastSeenAt: number;
 }
@@ -138,6 +181,11 @@ export class RunWatchdog {
         this.cancelPending(sessionKey);
       }
     }
+    if (!this.config.loopControlEnabled) {
+      for (const entry of this.sessions.values()) {
+        entry.pendingLoopNudge = undefined;
+      }
+    }
   }
 
   recent(): WatchdogEvent[] {
@@ -149,11 +197,12 @@ export class RunWatchdog {
     return this.sessions.size;
   }
 
-  /** Cancela qualquer retomada agendada para esta sessão (ex.: usuário enviou mensagem ou clicou Parar). */
+  /** Cancela qualquer retomada ou aviso de loop agendado para esta sessão (ex.: usuário enviou mensagem ou clicou Parar). */
   cancelPending(sessionKey: string): void {
     const state = this.sessions.get(sessionKey);
     if (!state) return;
     state.epoch += 1;
+    state.pendingLoopNudge = undefined;
     if (state.pendingResume) {
       this.clearHandle(state.pendingResume.handle);
       state.pendingResume = undefined;
@@ -184,6 +233,7 @@ export class RunWatchdog {
         handledErrorRunIds: new Set(),
         contextRuns: new Map(),
         contextTimes: [],
+        hasActiveRunSinceFinal: false,
         suppressed: false,
         epoch: 0,
         lastSeenAt: now,
@@ -201,14 +251,14 @@ export class RunWatchdog {
   private pruneSessions(now: number, keepSessionKey?: string): void {
     this.lastPruneAt = now;
     for (const [key, entry] of this.sessions) {
-      if (key === keepSessionKey || entry.pendingResume) continue;
+      if (key === keepSessionKey || entry.pendingResume || entry.pendingLoopNudge) continue;
       if (now - entry.lastSeenAt > SESSION_TTL_MS) {
         this.sessions.delete(key);
       }
     }
     if (this.sessions.size <= SESSION_MAX_ENTRIES) return;
     const candidates = [...this.sessions.entries()]
-      .filter(([key, entry]) => key !== keepSessionKey && !entry.pendingResume)
+      .filter(([key, entry]) => key !== keepSessionKey && !entry.pendingResume && !entry.pendingLoopNudge)
       .sort((a, b) => a[1].lastSeenAt - b[1].lastSeenAt);
     let excess = this.sessions.size - SESSION_MAX_ENTRIES;
     for (const [key] of candidates) {
@@ -247,11 +297,13 @@ export class RunWatchdog {
 
   /** Ferramentas chamadas (eventos de atividade): loops e resultados imensos. */
   noteActivity(event: ChatActivityEvent, now = Date.now()): void {
+    if (!event.sessionKey || isMotorManagedSession(event.sessionKey)) return;
     const message = event.message;
     const state = this.state(event.sessionKey, now);
     // Se uma ferramenta começou a rodar, já existe run ativo — cancela retomada pendente.
-    if (message.role === "tool" && message.status === "requested" && state.pendingResume) {
-      this.cancelPending(event.sessionKey);
+    if (message.role === "tool" && message.status === "requested") {
+      state.hasActiveRunSinceFinal = true;
+      if (state.pendingResume) this.cancelPending(event.sessionKey);
     }
     // Xerife de contexto: mede os RESULTADOS de ferramenta (completed/error) do run.
     if (this.config.contextGuardEnabled && message.role === "tool" && (message.status === "completed" || message.status === "error")) {
@@ -315,11 +367,19 @@ export class RunWatchdog {
     // arquivo → mesmo prefixo de ~64 chars). Abar maior antes de cortar (26/12,
     // 'motor' abortada por 3 edits colidentes às 17:12).
     if ((!outputs || outputs.length < 2) && count < this.config.loopRepeats * 2) return;
-    state.loopFired.add(event.runId); // aviso único por run (antes era abort único)
+    state.loopFired.add(event.runId); // aviso único por run
     state.toolCounts.delete(event.runId);
     state.runOutputs.delete(event.runId);
     state.callSignatures.delete(event.runId);
-    const reason = `🔁 Loop detectado (${toolName} chamado ${count}× com os mesmos argumentos): agente avisado para verificar — sessão não interrompida.`;
+    // NÃO enviar chat.send enquanto o run está ativo — isso dispara
+    // EmbeddedAttemptSessionTakeoverError no Gateway. Enfileira o aviso para o
+    // encerramento do run (final/error), mantendo o evento visual imediato.
+    state.pendingLoopNudge = {
+      runId: event.runId,
+      ...(event.agentId ? { agentId: event.agentId } : {}),
+      epoch: state.epoch,
+    };
+    const reason = `🔁 Loop detectado (${toolName} chamado ${count}× com os mesmos argumentos): aviso ao agente agendado para o fim do run — sessão não interrompida.`;
     this.emit({
       sessionKey: event.sessionKey,
       ...(event.agentId ? { agentId: event.agentId } : {}),
@@ -328,20 +388,21 @@ export class RunWatchdog {
       reason,
       at: now,
     });
-    // Em vez de chat.abort (comportamento antigo até 29/12): manda mensagem ao próprio agente.
-    void this.deps.sendNudge({ sessionKey: event.sessionKey, ...(event.agentId ? { agentId: event.agentId } : {}), message: WATCHDOG_LOOP_TEXT })
-      .catch((error: unknown) => this.deps.log("warn", "watchdog loop nudge failed", { err: String(error), sessionKey: event.sessionKey, runId: event.runId }));
   }
 
   /** Eventos de chat (delta/final/aborted/error): loops de texto e resume por erro. */
   noteChat(event: ChatEvent, now = Date.now()): void {
     const sessionKey = event.sessionKey;
-    if (!sessionKey) return;
+    if (!sessionKey || isMotorManagedSession(sessionKey)) return;
     if (event.state === "delta") {
-      // Caminho rápido O(1): só cancela se houver timer pendente nesta sessão.
+      // Caminho rápido O(1): marca run ativo e cancela timer pendente se houver.
       const existing = this.sessions.get(sessionKey);
       if (existing) {
         existing.lastSeenAt = now;
+        existing.hasActiveRunSinceFinal = true;
+        if (existing.pendingLoopNudge && event.runId && existing.pendingLoopNudge.runId !== event.runId) {
+          existing.pendingLoopNudge = undefined;
+        }
         if (existing.pendingResume) this.cancelPending(sessionKey);
       }
       return;
@@ -350,12 +411,22 @@ export class RunWatchdog {
     const state = this.state(sessionKey, now);
 
     if (event.state === "aborted") {
+      state.hasActiveRunSinceFinal = false;
       this.cancelPending(sessionKey);
       this.clearRunState(state, event.runId);
       return;
     }
 
     if (event.state === "final") {
+      const pendingLoop = state.pendingLoopNudge;
+      const shouldSendLoopNudge = Boolean(
+        pendingLoop
+        && this.config.loopControlEnabled
+        && pendingLoop.epoch === state.epoch
+        && (!event.runId || pendingLoop.runId === event.runId),
+      );
+      state.hasActiveRunSinceFinal = false;
+      state.lastFinalAt = now;
       this.cancelPending(sessionKey);
       const contextStats = event.runId ? state.contextRuns.get(event.runId) : undefined;
       this.clearRunState(state, event.runId);
@@ -392,10 +463,24 @@ export class RunWatchdog {
       if (meaningful && !state.suppressed) {
         state.resumeTimes = [];
       }
+      // Run encerrado: agora é seguro enviar o aviso de loop sem colidir com o lock do run.
+      if (shouldSendLoopNudge && !state.suppressed) {
+        const agentId = pendingLoop?.agentId ?? event.agentId;
+        void this.deps.sendNudge({ sessionKey, ...(agentId ? { agentId } : {}), message: WATCHDOG_LOOP_TEXT })
+          .catch((error: unknown) => this.deps.log("warn", "watchdog loop nudge failed", { err: String(error), sessionKey, runId: pendingLoop?.runId ?? event.runId }));
+      }
       return;
     }
 
     // state === "error"
+    const pendingLoop = state.pendingLoopNudge;
+    const hasDeferredLoopNudge = Boolean(
+      pendingLoop
+      && this.config.loopControlEnabled
+      && pendingLoop.epoch === state.epoch
+      && (!event.runId || pendingLoop.runId === event.runId),
+    );
+    state.pendingLoopNudge = undefined;
     const contextStats = event.runId ? state.contextRuns.get(event.runId) : undefined;
     this.clearRunState(state, event.runId);
     // Erro que chega DEPOIS do final do mesmo run = ruído de encerramento do
@@ -411,12 +496,35 @@ export class RunWatchdog {
       });
       return;
     }
-    // Deduplica eventos `error` repetidos para o mesmo runId (evita nudge duplo
-    // e impede que um segundo `error` sem errorKind burle o filtro de context_length).
-    if (event.runId) {
-      if (state.handledErrorRunIds.has(event.runId)) return;
-      this.rememberRunId(state.handledErrorRunIds, event.runId);
+    // Frame `error` SEM runId: sem guarda específica ele furava finalRunIds e
+    // handledErrorRunIds, disparando nudge mesmo após resposta final entregue.
+    const normalizedRunId = event.runId?.trim();
+    if (!normalizedRunId) {
+      if (
+        !state.hasActiveRunSinceFinal
+        && state.lastFinalAt !== undefined
+        && now - state.lastFinalAt <= RUNLESS_POST_FINAL_NOISE_MS
+      ) {
+        this.emit({
+          sessionKey,
+          ...(event.agentId ? { agentId: event.agentId } : {}),
+          action: "error-resume-skipped",
+          reason: "ℹ️ Erro sem runId chegou após o final da sessão sem novo run (ruído tardio) — ignoro.",
+          at: now,
+        });
+        return;
+      }
+      if (state.lastRunlessErrorAt !== undefined && now - state.lastRunlessErrorAt <= RUNLESS_ERROR_DEDUP_MS) {
+        return;
+      }
+      state.lastRunlessErrorAt = now;
+    } else {
+      // Deduplica eventos `error` repetidos para o mesmo runId (evita nudge duplo
+      // e impede que um segundo `error` sem errorKind burle o filtro de context_length).
+      if (state.handledErrorRunIds.has(normalizedRunId)) return;
+      this.rememberRunId(state.handledErrorRunIds, normalizedRunId);
     }
+    state.hasActiveRunSinceFinal = false;
     // Erros de desconexão/abort também não são pane real (ex.: aba fechada no meio).
     if (/\babort(ed)?\b/i.test(event.errorMessage ?? "")) {
       this.cancelPending(sessionKey);
@@ -455,10 +563,13 @@ export class RunWatchdog {
       return;
     }
 
-    // Se o run que falhou também despejou resultados imensos, incorpora a disciplina
-    // de contexto no MESMO nudge de retomada (evita 2 chat.send concorrentes).
+    // Se o run que falhou também despejou resultados imensos (ou tinha aviso de
+    // loop adiado), incorpora tudo no MESMO nudge de retomada (evita chat.send concorrentes).
     const includeContextAdvice = this.recordContextWarning(sessionKey, event.agentId, event.runId, contextStats, now, true);
-    const message = includeContextAdvice ? `${WATCHDOG_NUDGE_TEXT}\n\n${WATCHDOG_CONTEXT_TEXT}` : WATCHDOG_NUDGE_TEXT;
+    const parts = [WATCHDOG_NUDGE_TEXT];
+    if (hasDeferredLoopNudge) parts.push(WATCHDOG_LOOP_TEXT);
+    if (includeContextAdvice) parts.push(WATCHDOG_CONTEXT_TEXT);
+    const message = parts.join("\n\n");
 
     const delayMs = kind === "rate_limit" ? RESUME_DELAY_RATE_LIMIT_MS : RESUME_DELAY_MS;
     const schedule = this.deps.timer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ChatActivityEvent, ChatEvent, WatchdogEvent } from "@alexandretorqueti/openclaw-console-contracts";
-import { RunWatchdog, WATCHDOG_LOOP_TEXT, WATCHDOG_NUDGE_TEXT, type WatchdogDeps } from "./watchdog.js";
+import { isMotorManagedSession, RunWatchdog, WATCHDOG_LOOP_TEXT, WATCHDOG_NUDGE_TEXT, type WatchdogDeps } from "./watchdog.js";
 
 const KEY = "***";
 
@@ -88,7 +88,7 @@ test("erro SEM final continua cutucando; já erro com 'abort' na mensagem é ign
   assert.equal(h2.scheduled.length, 0);
 });
 
-test("sem evidência de saída: barra maior (2×N), avisa uma única vez por run e NUNCA aborta a sessão", () => {
+test("sem evidência de saída: barra maior (2×N), adia aviso para o fim do run e NUNCA injeta durante run ativo", () => {
   const h = harness();
   h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 1));
   h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 2));
@@ -100,13 +100,16 @@ test("sem evidência de saída: barra maior (2×N), avisa uma única vez por run
   h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 5));
   assert.equal(h.nudges.length, 0);
   h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 6));
-  // desde 29/12 o guardião AVISA em vez de abortar: mensagem ao agente, evento loop-detected.
+  // Emite evento visual imediatamente, mas NÃO envia chat.send enquanto o run está ativo (evita takeover).
   assert.deepEqual(h.aborts, []);
-  assert.deepEqual(h.nudges, [WATCHDOG_LOOP_TEXT]);
+  assert.deepEqual(h.nudges, []);
   assert.equal(h.events[0]?.action, "loop-detected");
   // sétima repetição não reavisa o mesmo run (loopFired continua valendo)
   h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 7));
-  assert.equal(h.nudges.length, 1);
+  assert.equal(h.events.filter((event) => event.action === "loop-detected").length, 1);
+  // Quando o run conclui (final), aí sim o aviso é entregue com segurança
+  h.watchdog.noteChat(chatEvent("final", finalWith("Terminei."), "r1"));
+  assert.deepEqual(h.nudges, [WATCHDOG_LOOP_TEXT]);
 });
 
 test("assinatura considera argumentos: ferramentas diferentes (ou args diferentes) não disparam", () => {
@@ -281,7 +284,7 @@ test("assinaturas colidentes com SAÍDAS DIFERENTES = trabalhando, não aborta (
   assert.equal(h.aborts.length, 0);
 });
 
-test("repetição com SAÍDAS IDÊNTICAS avisa o agente na terceira (não interrompe mais a sessão)", () => {
+test("repetição com SAÍDAS IDÊNTICAS detecta na terceira e só envia aviso após o fim do run (sem takeover)", () => {
   const h = harness();
   const args = 'cd /data/workspace/projects/codigofonte/biblioteca-global/projects/gerenteagentes/motor-v3/src; grep -n "X" a.ts';
   h.watchdog.noteActivity(reqWithId("r1", "exec", args, "c1"));
@@ -289,8 +292,12 @@ test("repetição com SAÍDAS IDÊNTICAS avisa o agente na terceira (não interr
   h.watchdog.noteActivity(reqWithId("r1", "exec", args, "c2"));
   h.watchdog.noteActivity(doneWithId("r1", "exec", "c2", "mesma saida"));
   h.watchdog.noteActivity(reqWithId("r1", "exec", args, "c3"));
-  // desde 29/12: aviso via mensagem em vez de chat.abort (pedido do Alexandre)
+  // Durante o run ativo: nenhum abort e nenhum chat.send (apenas evento visual).
   assert.deepEqual(h.aborts, []);
+  assert.deepEqual(h.nudges, []);
+  assert.equal(h.events[0]?.action, "loop-detected");
+  // Encerrado o run, o aviso é enviado.
+  h.watchdog.noteChat(chatEvent("final", finalWith("Concluído."), "r1"));
   assert.deepEqual(h.nudges, [WATCHDOG_LOOP_TEXT]);
 });
 
@@ -376,4 +383,118 @@ test("sessões ociosas há mais de 2h são podadas da memória, mas sessões com
   h.watchdog.noteChat({ runId: "r3", sessionKey: "sess-nova", seq: 1, state: "final", ...finalWith("ok") } as ChatEvent, tLater);
   // sess-antiga foi removida; sess-com-timer e sess-nova continuam
   assert.equal(h.watchdog.sessionCount(), 2);
+});
+
+// ── Isolamento do Motor v3, loop adiado em error/aborted/cancel e erro sem runId (2026-12-31) ──
+
+test("isMotorManagedSession identifica chaves do Motor v3 (canônicas e curtas) sem falso positivo em agentId com hífen", () => {
+  for (const key of [
+    "dev-qwen4-task-p2-1410-s2515",
+    "agent:programador-senior:dev-qwen4-task-p2-1410-s2515",
+    "agent:analista:analysis-qwen4-35b-a3b-cpu-task-p2-1428",
+    "agent:analista:analysis-baseline-fix-123",
+    "agent:analista:analysis-monitor-5441",
+    "agent:analista:review-qwen4-2515-r1",
+    "agent:monitor:postdeploy-batch-1",
+    "agent:monitor:monitor-block-5441",
+    "agent:programador-senior:baseline-fix-sub-9",
+    "motor-v3:task-123",
+    "agent:dev:motor-v3:task-123",
+  ]) {
+    assert.equal(isMotorManagedSession(key), true, `deveria reconhecer como sessão do Motor: ${key}`);
+  }
+  for (const key of [
+    "agent:jarbas:main",
+    "agent:devops:main",
+    "agent:monitor:main",
+    "agent:monitor-geral:chat-1",
+    "agent:programador-pleno:chat-interativo",
+    "***",
+  ]) {
+    assert.equal(isMotorManagedSession(key), false, `não deveria marcar sessão interativa como Motor: ${key}`);
+  }
+});
+
+test("sessões gerenciadas pelo Motor v3 são ignoradas pelo watchdog (nem loop-nudge nem error-resume)", () => {
+  const h = harness();
+  const motorKey = "agent:programador-senior:dev-qwen4-task-p2-1410-s2515";
+  const analysisKey = "agent:analista:analysis-qwen4-35b-a3b-cpu-task-p2-1428";
+  for (let i = 1; i <= 7; i += 1) {
+    h.watchdog.noteActivity({ ...toolEvent("r1", "exec", "npm test", i), sessionKey: motorKey });
+  }
+  h.watchdog.noteChat({ runId: "r1", sessionKey: motorKey, seq: 1, state: "final", ...finalWith("ok") } as ChatEvent);
+  h.watchdog.noteChat({ runId: "r2", sessionKey: analysisKey, seq: 1, state: "error", errorKind: "unknown" } as ChatEvent);
+  h.runScheduled();
+  assert.equal(h.events.length, 0);
+  assert.equal(h.scheduled.length, 0);
+  assert.equal(h.nudges.length, 0);
+  assert.equal(h.aborts.length, 0);
+  assert.equal(h.watchdog.sessionCount(), 0);
+});
+
+test("loop adiado em run que termina em error é mesclado ao nudge de retomada (sem 2 chat.send); aborted/cancelPending descartam", () => {
+  // 1) loop + error → 1 único nudge mesclando retomada + aviso de loop
+  const h1 = harness();
+  h1.watchdog.noteActivity(reqWithId("r1", "exec", "ls", "c1"));
+  h1.watchdog.noteActivity(doneWithId("r1", "exec", "c1", "out"));
+  h1.watchdog.noteActivity(reqWithId("r1", "exec", "ls", "c2"));
+  h1.watchdog.noteActivity(doneWithId("r1", "exec", "c2", "out"));
+  h1.watchdog.noteActivity(reqWithId("r1", "exec", "ls", "c3"));
+  assert.equal(h1.nudges.length, 0);
+  h1.watchdog.noteChat(chatEvent("error", { errorKind: "timeout" }, "r1"));
+  assert.equal(h1.scheduled.length, 1);
+  h1.runScheduled();
+  assert.equal(h1.nudges.length, 1);
+  assert.match(h1.nudges[0] ?? "", new RegExp(WATCHDOG_NUDGE_TEXT.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  assert.match(h1.nudges[0] ?? "", new RegExp(WATCHDOG_LOOP_TEXT.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+
+  // 2) loop + aborted → descarta o aviso adiado
+  const h2 = harness();
+  h2.watchdog.noteActivity(reqWithId("r2", "exec", "ls", "c1"));
+  h2.watchdog.noteActivity(doneWithId("r2", "exec", "c1", "out"));
+  h2.watchdog.noteActivity(reqWithId("r2", "exec", "ls", "c2"));
+  h2.watchdog.noteActivity(doneWithId("r2", "exec", "c2", "out"));
+  h2.watchdog.noteActivity(reqWithId("r2", "exec", "ls", "c3"));
+  h2.watchdog.noteChat(chatEvent("aborted", {}, "r2"));
+  h2.watchdog.noteChat(chatEvent("final", finalWith("ok"), "r2"));
+  assert.equal(h2.nudges.length, 0);
+
+  // 3) loop + cancelPending (usuário enviou mensagem) → descarta o aviso adiado
+  const h3 = harness();
+  h3.watchdog.noteActivity(reqWithId("r3", "exec", "ls", "c1"));
+  h3.watchdog.noteActivity(doneWithId("r3", "exec", "c1", "out"));
+  h3.watchdog.noteActivity(reqWithId("r3", "exec", "ls", "c2"));
+  h3.watchdog.noteActivity(doneWithId("r3", "exec", "c2", "out"));
+  h3.watchdog.noteActivity(reqWithId("r3", "exec", "ls", "c3"));
+  h3.watchdog.cancelPending(KEY);
+  h3.watchdog.noteChat(chatEvent("final", finalWith("ok"), "r3"));
+  assert.equal(h3.nudges.length, 0);
+});
+
+test("frame error SEM runId após final sem novo run é ignorado (ruído tardio); com novo run ativo continua cutucando", () => {
+  const h = harness();
+  const t0 = 100_000;
+  h.watchdog.noteChat(chatEvent("final", finalWith("Resposta entregue."), "r1"), t0);
+  // 1 minuto depois, sem novo delta/atividade: erro tardio sem runId → ignora
+  h.watchdog.noteChat({ sessionKey: KEY, seq: 2, state: "error", errorKind: "unknown" } as ChatEvent, t0 + 60_000);
+  assert.equal(h.scheduled.length, 0);
+  assert.equal(h.events.filter((event) => event.action === "error-resume-skipped").length, 1);
+
+  // Novo run inicia (delta) e falha sem runId → cutuca normalmente
+  h.watchdog.noteChat({ runId: "r2", sessionKey: KEY, seq: 3, state: "delta" } as ChatEvent, t0 + 70_000);
+  h.watchdog.noteChat({ sessionKey: KEY, seq: 4, state: "error", errorKind: "timeout" } as ChatEvent, t0 + 75_000);
+  assert.equal(h.scheduled.length, 1);
+  // Erro duplicado sem runId 2s depois → deduplicado (não agenda segundo timer nem bypassa context_length)
+  h.watchdog.noteChat({ sessionKey: KEY, seq: 5, state: "error" } as ChatEvent, t0 + 77_000);
+  assert.equal(h.scheduled.length, 1);
+});
+
+test("context_length SEM runId seguido de segundo error SEM runId não burla o skip", () => {
+  const h = harness();
+  const t0 = 200_000;
+  h.watchdog.noteChat({ sessionKey: KEY, seq: 1, state: "error", errorKind: "context_length" } as ChatEvent, t0);
+  h.watchdog.noteChat({ sessionKey: KEY, seq: 2, state: "error" } as ChatEvent, t0 + 2_000);
+  assert.equal(h.scheduled.length, 0);
+  assert.equal(h.events.filter((event) => event.action === "error-resume").length, 0);
+  assert.equal(h.events.filter((event) => event.action === "error-resume-skipped").length, 1);
 });

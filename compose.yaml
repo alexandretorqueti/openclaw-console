@@ -33,6 +33,10 @@ services:
       OPENCLAW_DEVICE_IDENTITY_PATH: /data/state/device.json
       OPENCLAW_AGENT_WORKSPACE_ROOT: ${OPENCLAW_AGENT_WORKSPACE_ROOT:-/data/.openclaw}
       OPENCLAW_SHARED_PROJECTS_PATH: ${OPENCLAW_SHARED_PROJECTS_PATH:-/data/workspace/projects}
+      # task-p19-1444/2569 — cinto anti-fantasma (Motor v3): limiar stale-run do BFF.
+      # Sem esta linha, env só no .env NAO entra no container (compose nao repassa).
+      OPENCLAW_CONSOLE_STALE_RUN_MS: ${OPENCLAW_CONSOLE_STALE_RUN_MS:-}
+
       # Tela Providers: start/stop dos containers de modelos via API do Docker.
       # ⚠️ O socket equivale a root no host — o BFF só expõe ações para os
       # containers mapeados aos providers da config do Gateway (whitelist).
