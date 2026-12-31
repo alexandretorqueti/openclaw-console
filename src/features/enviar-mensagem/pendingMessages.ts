@@ -42,16 +42,13 @@ function toTimestampMs(ts?: number): number | undefined {
   return ts < 10_000_000_000 ? ts * 1000 : ts;
 }
 
-export function loadPersistedRuns(
-  storage?: Pick<Storage, 'getItem'>,
+export function parsePersistedRuns(
+  raw: string | null | undefined,
   now: number = Date.now(),
 ): Record<string, PersistedSessionRun> {
-  const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
-  if (!store) return {};
+  if (!raw) return {};
 
   try {
-    const raw = store.getItem(PENDING_STORAGE_KEY);
-    if (!raw) return {};
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (!parsed || typeof parsed !== 'object') return {};
 
@@ -91,6 +88,20 @@ export function loadPersistedRuns(
   }
 }
 
+export function loadPersistedRuns(
+  storage?: Pick<Storage, 'getItem'>,
+  now: number = Date.now(),
+): Record<string, PersistedSessionRun> {
+  const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+  if (!store) return {};
+
+  try {
+    return parsePersistedRuns(store.getItem(PENDING_STORAGE_KEY), now);
+  } catch {
+    return {};
+  }
+}
+
 export function savePersistedRuns(
   runs: Record<string, PersistedSessionRun>,
   storage?: Pick<Storage, 'setItem' | 'removeItem'>,
@@ -113,6 +124,168 @@ export function savePersistedRuns(
   } catch {
     // Ignora falhas de cota ou modo privado
   }
+}
+
+function arePendingMessagesEqual(
+  a: PendingUserMessage[],
+  b: PendingUserMessage[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (
+      a[i].id !== b[i].id ||
+      a[i].text !== b[i].text ||
+      a[i].sentAt !== b[i].sentAt ||
+      a[i].runId !== b[i].runId ||
+      a[i].lastHistoryMessageId !== b[i].lastHistoryMessageId
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function persistSessionRun(
+  sessionKey: string,
+  entry: PersistedSessionRun | null,
+  storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>,
+  now: number = Date.now(),
+): boolean {
+  const current = loadPersistedRuns(storage, now);
+  const normalized =
+    entry && (entry.pendingMessages.length > 0 || entry.processing)
+      ? entry
+      : null;
+
+  if (normalized === null) {
+    if (!(sessionKey in current)) return false;
+    delete current[sessionKey];
+    savePersistedRuns(current, storage);
+    return true;
+  }
+
+  const existing = current[sessionKey];
+  if (
+    existing &&
+    existing.processing === normalized.processing &&
+    existing.startedAt === normalized.startedAt &&
+    arePendingMessagesEqual(existing.pendingMessages, normalized.pendingMessages)
+  ) {
+    return false;
+  }
+
+  current[sessionKey] = normalized;
+  savePersistedRuns(current, storage);
+  return true;
+}
+
+export interface SyncableSessionState {
+  processing: boolean;
+  aborting: boolean;
+  activeRunId?: string;
+  startedAt?: number;
+  lastEventAt?: number;
+  lastTerminalAt?: number;
+  liveText: string;
+  liveThinking: string;
+  liveActivities: unknown[];
+  pendingMessages: PendingUserMessage[];
+}
+
+export function reconcileSessionsFromStorage<T extends SyncableSessionState>(
+  prevMap: Record<string, T>,
+  previousPersisted: Record<string, PersistedSessionRun>,
+  currentPersisted: Record<string, PersistedSessionRun>,
+  createEmpty: () => T,
+  now: number = Date.now(),
+): Record<string, T> {
+  const touchedKeys = new Set([
+    ...Object.keys(previousPersisted),
+    ...Object.keys(currentPersisted),
+  ]);
+  if (touchedKeys.size === 0) return prevMap;
+
+  let changed = false;
+  const nextMap: Record<string, T> = { ...prevMap };
+
+  for (const key of touchedKeys) {
+    const run = currentPersisted[key];
+    if (run) {
+      const base = prevMap[key] ?? createEmpty();
+      if (base.lastTerminalAt !== undefined && run.updatedAt <= base.lastTerminalAt) {
+        continue;
+      }
+
+      const recentLocalEvent =
+        base.lastEventAt !== undefined && now - base.lastEventAt < 3000;
+      const nextProcessing = run.processing
+        ? true
+        : recentLocalEvent
+          ? base.processing
+          : false;
+      const nextStartedAt = nextProcessing
+        ? (base.startedAt ?? run.startedAt)
+        : undefined;
+      const pendingChanged = !arePendingMessagesEqual(
+        base.pendingMessages,
+        run.pendingMessages,
+      );
+
+      if (
+        prevMap[key] !== undefined &&
+        base.processing === nextProcessing &&
+        base.startedAt === nextStartedAt &&
+        !pendingChanged
+      ) {
+        continue;
+      }
+
+      nextMap[key] = {
+        ...base,
+        pendingMessages: run.pendingMessages,
+        processing: nextProcessing,
+        startedAt: nextStartedAt,
+        ...(nextProcessing
+          ? {}
+          : {
+              aborting: false,
+              activeRunId: undefined,
+              liveText: '',
+              liveThinking: '',
+              liveActivities: [],
+            }),
+      };
+      changed = true;
+      continue;
+    }
+
+    // Chave estava em previousPersisted e foi removida por outra aba
+    const existing = prevMap[key];
+    if (!existing) continue;
+    if (!existing.processing && existing.pendingMessages.length === 0) continue;
+
+    const recentLocalEvent =
+      existing.lastEventAt !== undefined && now - existing.lastEventAt < 3000;
+    const recentLocalSend = existing.pendingMessages.some(
+      (m) => now - m.sentAt < 3000,
+    );
+    if (recentLocalEvent || recentLocalSend) continue;
+
+    nextMap[key] = {
+      ...existing,
+      processing: false,
+      aborting: false,
+      activeRunId: undefined,
+      startedAt: undefined,
+      liveText: '',
+      liveThinking: '',
+      liveActivities: [],
+      pendingMessages: [],
+    };
+    changed = true;
+  }
+
+  return changed ? nextMap : prevMap;
 }
 
 export function reconcilePendingWithHistory(

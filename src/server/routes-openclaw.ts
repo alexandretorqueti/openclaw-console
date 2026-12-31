@@ -3,7 +3,16 @@
  * (vite.config.ts) para o Express. Mesma logica, mesmos codigos/mensagens de erro.
  */
 import type { Router } from 'express';
-import { execFileAsync, readOpenClawConfig, readRequestBody, readChannelsOverview, readOpenClawRawJson, sendJson } from './openclaw-config-api.ts';
+import {
+  execFileAsync,
+  readOpenClawConfig,
+  readRequestBody,
+  readChannelsOverview,
+  readOpenClawRawJson,
+  sendJson,
+  syncChannelConfigToProviderEnv,
+  syncOpenClawConfigToProviderEnv,
+} from './openclaw-config-api.ts';
 import { UpdateOpenClawConfigRequestSchema, buildOpenClawBatchUpdates } from '../features/configuracoes/schema.ts';
 import { ChannelIdSchema, UpdateChannelRequestSchema, buildChannelBatchUpdates } from '../features/gerenciar-conexoes/schema.ts';
 
@@ -51,6 +60,7 @@ export function installOpenClawRoutes(app: Router): void {
       for (const unsetPath of unsetPaths) {
         await execFileAsync('docker', ['exec', containerName, 'openclaw', 'config', 'unset', unsetPath], { timeout: 15_000 });
       }
+      await syncChannelConfigToProviderEnv(containerName, channelId, parsedBody.data);
 
       const overview = await readChannelsOverview(containerName);
       const channel = overview.channels.find((c) => c.id === channelId);
@@ -99,6 +109,7 @@ export function installOpenClawRoutes(app: Router): void {
       for (const unsetPath of unsetPaths) {
         await execFileAsync('docker', ['exec', containerName, 'openclaw', 'config', 'unset', unsetPath], { timeout: 15_000 });
       }
+      await syncOpenClawConfigToProviderEnv(containerName, parsed.data);
 
       const updated = await readOpenClawConfig(containerName);
       sendJson(res, 200, updated);
