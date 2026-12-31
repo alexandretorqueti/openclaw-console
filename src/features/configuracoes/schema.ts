@@ -104,6 +104,10 @@ export const WatchdogConfigSchema = z.object({
 });
 export type WatchdogConfig = z.infer<typeof WatchdogConfigSchema>;
 
+// (Fantasmas E — Desvio 1b, subtarefa 5) Flag derivada do registro explícito de sessões do Motor v3
+// (MotorSessionRegistry.has na camada HTTP). Campo OBRIGATÓRIO no contrato da fatia: a camada HTTP
+// normaliza toda entrada de recent antes do parse (ver api.ts), então payloads legados sem o campo
+// não chegam aqui; a UI exibe o badge somente quando managed === true.
 export const WatchdogEventSchema = z.object({
   sessionKey: z.string(),
   agentId: z.string().optional(),
@@ -117,6 +121,7 @@ export const WatchdogEventSchema = z.object({
   ]),
   reason: z.string(),
   at: z.number(),
+  managed: z.boolean(),
 });
 export type WatchdogEvent = z.infer<typeof WatchdogEventSchema>;
 
