@@ -68,8 +68,10 @@ function toolEvent(runId: string, toolName: string, args: string, seq = 1): Chat
   } as ChatActivityEvent;
 }
 
-function chatEvent(state: ChatEvent["state"], extra: Partial<ChatEvent> = {}, runId = "r1"): ChatEvent {
-  return { runId, sessionKey: KEY, seq: 1, state, ...extra } as ChatEvent;
+function chatEvent(state: ChatEvent["state"], extra: Partial<ChatEvent> = {}, runId?: string): ChatEvent {
+  // (Desvio 1a, subtarefa 4) runId agora é OPCIONAL de propósito — testes que exercitam
+  // frames SEM runId (erro não-identificado) precisam montar o evento sem esse campo.
+  return { ...(runId ? { runId } : {}), sessionKey: KEY, seq: 1, state, ...extra } as ChatEvent;
 }
 
 const finalWith = (text: string): Partial<ChatEvent> => ({ message: { id: "m1", role: "assistant", content: text } as ChatEvent["message"] });
@@ -85,11 +87,35 @@ test("final e depois error no MESMO run = ruído de encerramento → não cutuca
 
 test("erro SEM final continua cutucando; já erro com 'abort' na mensagem é ignorado", () => {
   const h = harness();
-  h.watchdog.noteChat(chatEvent("error", { errorKind: "timeout" }, "r5"));
+  h.watchdog.noteChat({ sessionKey: KEY, seq: 1, state: "error", errorKind: "timeout" } as ChatEvent);
   assert.equal(h.scheduled.length, 1);
   const h2 = harness();
   h2.watchdog.noteChat(chatEvent("error", { errorKind: "unknown", errorMessage: "AbortError: stream aborted" }, "r6"));
   assert.equal(h2.scheduled.length, 0);
+});
+
+// ── (Fantasmas D — Desvio 1a, subtarefa 4) Frames de erro sem/divergente de runId ──
+test("final concluído + frame de erro SEM runId em seguida → ruído de encerramento: 0 nudge e emit de skip", () => {
+  const h = harness();
+  // turno conclui normalmente (final significativo)... 
+  h.watchdog.noteChat(chatEvent("final", finalWith("Pronto."), "r1"));
+  // ...e o gateway despeja um frame de erro SEM runId logo depois (bug evidenciado
+  // em 30/12 ~15:46 GMT-3): a cascatas por sessão+recente trata como ruído.
+  h.watchdog.noteChat({ sessionKey: KEY, seq: 1, state: "error", errorKind: "timeout" } as ChatEvent);
+  assert.deepEqual(h.nudges, []);          // critério 1: zero sendNudge
+  assert.equal(h.scheduled.length, 0);     // critério 1: zero timer de resume agendado
+  assert.equal(h.events.filter((event) => event.action === "error-resume-skipped").length, 1);
+});
+
+test("erro SEM runId SEM final recente → pane potencial REAL: agendamento único + dedupe de rajada em nível de sessão", () => {
+  const h = harness();
+  // Sem nenhum evento terminal antes: frame sem runId é elegível para retomada...
+  h.watchdog.noteChat({ sessionKey: KEY, seq: 1, state: "error", errorKind: "timeout" } as ChatEvent);
+  assert.equal(h.scheduled.length, 1);   // critério 3: agenda UMA vez
+  // ...e a MESMA rajada repetida não agenda segunda retomada (dedupe unidentifiedErrorTimes/pendingResume)
+  h.watchdog.noteChat({ sessionKey: KEY, seq: 2, state: "error", errorKind: "timeout" } as ChatEvent);
+  h.watchdog.noteChat({ sessionKey: KEY, seq: 3, state: "error", errorKind: "unknown" } as ChatEvent);
+  assert.equal(h.scheduled.length, 1);   // critério 3: rajada não gera segundo agendamento
 });
 
 test("sem evidência de saída: barra maior (2×N), arma uma única vez por run, NUNCA aborta e NUNCA nudga durante o run (Desvio 1a)", () => {
