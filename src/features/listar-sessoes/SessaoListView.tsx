@@ -20,6 +20,13 @@ import {
   type IndexedSessionTranscript,
   type SessionSearchMatch,
 } from './search';
+import {
+  isCacheFresh,
+  loadAgentCache,
+  removeCachedSession,
+  saveAgentCache,
+  upsertCachedSession,
+} from './sessionCache';
 
 type SessaoGrupo = 'CHATS' | 'TAREFAS' | 'GRUPOS' | 'SUBAGENTES' | 'HELPDESK';
 
@@ -146,13 +153,33 @@ export function SessaoListView({
         return;
       }
 
-      setCarregando(true);
       setErro(null);
-      setHasMore(false);
-      setNextOffset(0);
+
+      // Hidratação stale-while-revalidate a partir do cache local (IndexedDB).
+      const entry = await loadAgentCache(agente).catch(() => null); // nunca lança; redundância defensiva
+      if (!ativo) return;
+
+      let base: SessaoItem[] = [];
+
+      if (entry) {
+        // Cache presente: popula imediatamente, sem spinner bloqueante.
+        base = ordenarPorRecencia(entry.sessions);
+        setSessoes(base);
+        setHasMore(entry.hasMore ?? false);
+        setNextOffset(entry.nextOffset ?? 0);
+        onFirstSessionReadyRef.current?.(
+          agente,
+          pickFirstConversation(base),
+        );
+
+        if (isCacheFresh(entry)) return; // dentro do TTL: nada a buscar
+      } else {
+        // Sem cache: mantém exatamente o fluxo atual (spinner + páginas remotas).
+        setCarregando(true);
+      }
 
       try {
-        let acumuladas: SessaoItem[] = [];
+        let acumuladas = base; // acumula sobre cache/tela — revalidação não apaga a lista em exibição
         let offset = 0;
         let maisPaginas = true;
 
@@ -186,6 +213,13 @@ export function SessaoListView({
           offset = proxOffset;
           setHasMore(maisPaginas);
           setNextOffset(offset);
+
+          // Write-through por página concluída (cobre também a consolidação sem cache).
+          void saveAgentCache(agente, {
+            sessions: acumuladas,
+            nextOffset: offset,
+            hasMore: maisPaginas,
+          });
 
           const chatsCount = acumuladas.filter(
             (s) => classificarGrupo(s) === 'CHATS',
@@ -241,6 +275,13 @@ export function SessaoListView({
             : recebidas.length >= SESSIONS_PAGE_SIZE));
       setNextOffset(proxOffset);
       setHasMore(mais);
+
+      // Espelha a página consolidada no cache após merge (estado segue com update funcional acima).
+      void saveAgentCache(agente, {
+        sessions: mesclarSessoes(sessoes, recebidas),
+        nextOffset: proxOffset,
+        hasMore: mais,
+      });
     } catch (e) {
       console.error('[SessaoListView] carregar mais:', e);
     } finally {
@@ -409,6 +450,7 @@ export function SessaoListView({
             : item,
         ),
       );
+      void upsertCachedSession(agente, { ...sessao, label: nextLabel, title: nextLabel }); // espelha o rename no cache local (write-through)
       onSessionRenamed?.(sessao.key, nextLabel);
       cancelRename();
     } catch (e) {
@@ -460,6 +502,7 @@ export function SessaoListView({
 
       const restantes = sessoes.filter((item) => item.key !== sessao.key);
       setSessoes(restantes);
+      void removeCachedSession(agente, sessao.key); // espelha a exclusão no cache local (write-through)
       if (editingKey === sessao.key) cancelRename();
       onSessionDeleted?.(sessao.key, pickFirstConversation(restantes));
     } catch (e) {
