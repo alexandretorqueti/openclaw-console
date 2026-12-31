@@ -27,7 +27,7 @@ async function makeServer(dir: string): Promise<{ server: import('node:http').Se
   const app = express();
   installMotorSessionsRoutes(app, { registry });
   await new Promise<void>((resolve) => {
-    const srv = app.listen(0, '127.0.0.1', resolve);
+    const srv = app.listen(0, '127.0.0.1', () => resolve());
     pendingServers.push(srv);
   });
   const address = pendingServers[pendingServers.length - 1]!.address() as import('node:net').AddressInfo;
