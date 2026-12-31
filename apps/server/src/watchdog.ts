@@ -48,6 +48,11 @@ const RESUME_MAX = 2;                    // máx. de continuações automáticas
 const RESUME_DELAY_MS = 5_000;           // espera padrão antes de mandar "continue"
 const RESUME_DELAY_RATE_LIMIT_MS = 60_000; // rate limit precisa de respiro maior
 const FINAL_LOOP_WINDOW_MS = 15 * 60_000; // janela p/ detectar finals idênticos repetidos
+// (Fantasmas D — Desvio 1a, subtarefa 4) Janela "final recente" da sessão: um frame de erro
+// SEM runId (ou com runId nunca visto na sessão) que chega dentro desta janela desde o último
+// final é tratado como ruído de encerramento do gateway — não agenda retomada. Constante
+// dedicada documentada (escopo da subtarefa): deliberadamente igual a FINAL_LOOP_WINDOW_MS.
+const RECENT_FINAL_WINDOW_MS = 15 * 60_000;
 const SIGNATURE_LIMIT = 400;             // chars da assinatura ferramenta+args
 const RECENT_RING = 30;                  // eventos recentes expostos na UI
 const RUN_ID_RING = 32;                  // histórico de runIds vistos por sessão
@@ -99,6 +104,12 @@ interface SessionState {
   resumeTimes: number[];
   /** runs que JÁ ganharam final — erro tardio do mesmo run é ruído, não pane */
   finalRunIds: Set<string>;
+  /** timestamp do último final observado NA SESSÃO (independente de runId) — base do match
+   * por sessão+recente para frames de erro sem/divergente de runId (Desvio 1a, subtarefa 4) */
+  lastFinalAt?: number;
+  /** timestamps dos erros NÃO-IDENTIFICADOS já tratados na sessão (dedupe em rajadas:
+   * evita agendar mais de uma retomada quando vários frames chegam sem/diferente de runId) */
+  unidentifiedErrorTimes: number[];
   /** runs que JÁ tiveram evento error processado/ignorado — evita duplicatas e bypass */
   handledErrorRunIds: Set<string>;
   /** runId → tamanho do maior resultado e acumulado do run (xerife de contexto) */
@@ -223,6 +234,8 @@ export class RunWatchdog {
         loopFired: new Set(),
         resumeTimes: [],
         finalRunIds: new Set(),
+        lastFinalAt: undefined,
+        unidentifiedErrorTimes: [],
         handledErrorRunIds: new Set(),
         contextRuns: new Map(),
         contextTimes: [],
@@ -270,6 +283,14 @@ export class RunWatchdog {
     state.runOutputs.delete(runId);
     state.callSignatures.delete(runId);
     state.contextRuns.delete(runId);
+  }
+
+  /** (Desvio 1a, subtarefa 4) Registra um frame de erro NÃO-IDENTIFICADO na janela de dedupe da sessão. */
+  private rememberUnidentifiedError(state: SessionState, now: number): void {
+    state.unidentifiedErrorTimes.push(now);
+    if (state.unidentifiedErrorTimes.length > RUN_ID_RING) {
+      state.unidentifiedErrorTimes.splice(0, state.unidentifiedErrorTimes.length - RUN_ID_RING);
+    }
   }
 
   private rememberRunId(set: Set<string>, runId: string): void {
@@ -486,6 +507,10 @@ export class RunWatchdog {
         // (limpeza/conexão) DEPOIS do final — isso não é pane.
         this.rememberRunId(state.finalRunIds, event.runId);
       }
+      // (Desvio 1a, subtarefa 4) marca a sessão como "final recente" INDEPENDENTE de
+      // runId — base para tratar frames de erro sem/divergente de runId que chegam logo
+      // após a conclusão normal do turno como ruído de encerramento.
+      state.lastFinalAt = now;
       // Emite alerta de contexto para visibilidade, sem reativar a sessão já encerrada.
       this.recordContextWarning(sessionKey, event.agentId, event.runId, contextStats, now, false);
       const text = assistantText(event);
@@ -539,12 +564,52 @@ export class RunWatchdog {
       });
       return;
     }
-    // Deduplica eventos `error` repetidos para o mesmo runId (evita nudge duplo
-    // e impede que um segundo `error` sem errorKind burle o filtro de context_length).
-    if (event.runId) {
-      if (state.handledErrorRunIds.has(event.runId)) return;
-      this.rememberRunId(state.handledErrorRunIds, event.runId);
+    // ── (Fantasmas D — Desvio 1a, subtarefa 4) Frames SEM runId ou com runId nunca visto
+    // na sessão são NÃO-IDENTIFICADOS: as guardas por runId acima só rodam sob `if
+    // (event.runId)` e antes elas eram bypassadas por esses frames — evidência 30/12
+    // 15:46 GMT-3: frame de erro sem runId disparava retomada mesmo com turno concluído.
+    // Regras:
+    //  - final recente NA SESSÃO (independente de runId, janela RECENT_FINAL_WINDOW_MS)
+    //    ⇒ ruído de encerramento do gateway: emit 'error-resume-skipped', 0 nudge;
+    //  - senão ⇒ elegível para retomada, mas com dedupe em nível de SESSÃO
+    //    (unidentifiedErrorTimes): rajadas repetidas agendam no máximo UMA retomada,
+    //    independente de quantos frames cheguem sem/diferente de runId.
+    // "casado" = erro anterior do MESMO run já processado OU final concluído do mesmo run.
+    const errorIdentified = !!event.runId && (state.handledErrorRunIds.has(event.runId) || state.finalRunIds.has(event.runId));
+    const unidentifiedError = !errorIdentified;
+    if (unidentifiedError) {
+      this.rememberUnidentifiedError(state, now);
+      // A cascatas de ruído por "sessão + final recente" vale SOMENTE para frames SEM
+      // runId — é exatamente o bug evidenciado em 30/12 15:46 GMT-3 (frame sem runId
+      // disparava retomada com turno já concluído). Erro COM runId nunca visto segue o
+      // pipeline legado inalterado: finals recentes significativos zeram a cota e novos
+      // runIds retomam normalmente até RESUME_MAX esgotar — comportamento coberto pela
+      // suíte existente (ex.: "final com sucesso zera o contador", "cota RESUME_MAX").
+      const recentFinalAt = event.runId ? undefined : state.lastFinalAt;
+      if (recentFinalAt !== undefined && now - recentFinalAt <= RECENT_FINAL_WINDOW_MS) {
+        this.emit({
+          sessionKey,
+          ...(event.agentId ? { agentId: event.agentId } : {}),
+          ...(event.runId ? { runId: event.runId } : {}),
+          action: "error-resume-skipped",
+          reason: "ℹ️ Erro sem runId chegou logo após um final recente da sessão (ruído de encerramento) — o agente não parou, ignoro.",
+          at: now,
+        });
+        return;
+      }
+      // Sem final recente: pane potencial REAL mas sem identificação confiável.
+      // Dedupe por rajada: se já há uma retomada AGENDADA e ainda não disparou para esta
+      // sessão, frames não-identificados repetidos da mesma rajada são ignorados
+      // silenciosamente (não agendam segunda retomada nem emitem skip). Os timestamps em
+      // unidentifiedErrorTimes ficam registrados como trilha do que já foi tratado.
+      if (state.pendingResume) return;
+    } else {
+      // Comportamento atual para runId casado permanece idêntico: deduplica eventos
+      // `error` repetidos para o mesmo runId (evita nudge duplo e impede que um segundo
+      // `error` sem errorKind burle o filtro de context_length).
+      if (event.runId && state.handledErrorRunIds.has(event.runId)) return;
     }
+    if (event.runId) this.rememberRunId(state.handledErrorRunIds, event.runId);
     // Erros de desconexão/abort também não são pane real (ex.: aba fechada no meio).
     if (/\babort(ed)?\b/i.test(event.errorMessage ?? "")) {
       this.cancelPending(sessionKey);
