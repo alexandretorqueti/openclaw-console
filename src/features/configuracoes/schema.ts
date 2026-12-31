@@ -87,12 +87,20 @@ export type UpdateOpenClawConfigRequest = z.infer<
   typeof UpdateOpenClawConfigRequestSchema
 >;
 
+// (Fantasmas E — Desvio 1b, subtarefa 3) Fallback transitório de sessão gerenciada pelo Motor v3.
+// DESLIGADO por default: só é ligado via PUT /api/watchdog ou watchdog.json quando o Alexandre
+// autorizar a janela até o registro explícito (motor-sessions) existir em produção. O padrão do
+// fallback NÃO É ancorado porque as chaves reais chegam como agent:<agentId>:<chave>; ancorar com ^
+// nunca casaria. Armadilha documentada: `dev-` sem prefixo `:` casa substrings de chave humana
+// (ex.: 'agent:x:code-review-ui' contém 'review-'). Regex inválida → config não corrompe:
+// safeParse falha e o chamador mantém o último valor válido + warn (ver apps/server/src/watchdog.ts).
 export const WatchdogConfigSchema = z.object({
   loopControlEnabled: z.boolean(),
   loopRepeats: z.number().int().min(2).max(12),
   errorResumeEnabled: z.boolean(),
   contextGuardEnabled: z.boolean(),
   contextMaxResultChars: z.number().int().min(5_000).max(500_000),
+  managedSessionKeyPattern: z.string().optional(),
 });
 export type WatchdogConfig = z.infer<typeof WatchdogConfigSchema>;
 

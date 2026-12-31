@@ -1,9 +1,20 @@
-// Testes do guardião de execução (loop + continuação após erro).
+// Testes do guardião de execução (loop + continuação após erro) e da guarda de sessões gerenciadas
+// pelo Motor v3 (Fantasmas E — Desvio 1b, subtarefa 3).
 // Runner: vitest (gate do painel: `npx vitest run`) — API test()/assert compatível com o harness antigo de node:test.
 import assert from "node:assert/strict";
-import { test } from "vitest";
+import { describe, it as itVitest, test } from "vitest";
 import type { ChatActivityEvent, ChatEvent, WatchdogEvent } from "@alexandretorqueti/openclaw-console-contracts";
-import { HANG_TIMEOUT_MS, RunWatchdog, WATCHDOG_LOOP_TEXT, WATCHDOG_NUDGE_TEXT, type WatchdogDeps } from "./watchdog.js";
+import {
+  DEFAULT_WATCHDOG_CONFIG,
+  isMotorSessionKey,
+  MOTOR_SESSION_KEY_PATTERN_FALLBACK,
+  sanitizeWatchdogConfig,
+  HANG_TIMEOUT_MS,
+  RunWatchdog,
+  WATCHDOG_LOOP_TEXT,
+  WATCHDOG_NUDGE_TEXT,
+  type WatchdogDeps,
+} from "./watchdog.js";
 
 const KEY = "***";
 
@@ -52,7 +63,7 @@ function harness(overrides?: Partial<WatchdogConfigLike>): Harness {
   };
 }
 
-type WatchdogConfigLike = { loopControlEnabled: boolean; loopRepeats: number; errorResumeEnabled: boolean; contextGuardEnabled: boolean; contextMaxResultChars: number };
+type WatchdogConfigLike = { loopControlEnabled: boolean; loopRepeats: number; errorResumeEnabled: boolean; contextGuardEnabled: boolean; contextMaxResultChars: number; managedSessionKeyPattern?: string };
 
 function resultEvent(runId: string, chars: number): ChatActivityEvent {
   return {
@@ -607,4 +618,93 @@ test("sessões ociosas há mais de 2h são podadas da memória, mas sessões com
   h.watchdog.noteChat({ runId: "r3", sessionKey: "sess-nova", seq: 1, state: "final", ...finalWith("ok") } as ChatEvent, tLater);
   // sess-antiga foi removida; sess-com-timer e sess-nova continuam
   assert.equal(h.watchdog.sessionCount(), 2);
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// (Fantasmas E — Desvio 1b, subtarefa 3) isMotorSessionKey + sanitizeWatchdogConfig
+// Matriz de chaves reais confirmada no código real do Motor v3.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("isMotorSessionKey — matriz de chaves reais (subtarefa 3)", () => {
+  itVitest("registro explícito vence quando pattern ausente", () => {
+    const cfgNoPattern = { ...DEFAULT_WATCHDOG_CONFIG }; // managedSessionKeyPattern não definido
+    const depsRegistro = { isManagedSessionKey: (k: string) => k.startsWith('agent:motor:') };
+
+    assert.equal(isMotorSessionKey('agent:motor:k1', cfgNoPattern, depsRegistro), true);
+    assert.equal(isMotorSessionKey('agent:x:k2', cfgNoPattern, depsRegistro), false);
+    // Sem registro injetado E sem pattern → sempre false (fallback OFF por default).
+    assert.equal(isMotorSessionKey('agent:x:anything', cfgNoPattern), false);
+  });
+
+  itVitest("chaves reais do Motor casam com fallback NÃO-ANCORADO; prefixos soltos NÃO existem", () => {
+    const cfgWithFallback = {
+      ...DEFAULT_WATCHDOG_CONFIG,
+      managedSessionKeyPattern: MOTOR_SESSION_KEY_PATTERN_FALLBACK.source,
+    };
+
+    // ✅ analysis-* e review-* CASAM (não ancorados — chave real é agent:<id>:analysis-qwen...)
+    assert.equal(
+      isMotorSessionKey('agent:programador-pleno:analysis-qwen3.8-flash-task-p19-1443', cfgWithFallback),
+      true,
+    );
+    assert.equal(
+      isMotorSessionKey('agent:x:plan-review-ui-fixes', cfgWithFallback),
+      true, // contém 'review-' em qualquer posição thanks ao padrão não-ancorado
+    );
+
+    // ❌ monitor-* / baseline-fix SOLTOs NÃO são prefixes válidos no motor-v3.
+    // Formato canônico confirmado: agent:<agentId>:<chave>. Prefixos soltos como 'monitor-' ou
+    // 'baseline-fix' sem análise anterior NÃO existem na prática (ver spec da tarefa). Apenas
+    // combinações explícitas como 'analysis-baseline-fix' fazem sentido se o motor as usar.
+    assert.equal(isMotorSessionKey('agent:x:monitor-something', cfgWithFallback), false);
+    assert.equal(isMotorSessionKey('agent:x:baseline-fix-issue-123', cfgWithFallback), false);
+
+    // ✅ analysis-baseline-fix CASAM porque contêm BOTH terms separados pelo '|' OR logic do regex.
+    assert.equal(
+      isMotorSessionKey('agent:x:analysis-baseline-fix-task-p19-1443', cfgWithFallback),
+      true,
+    );
+  });
+
+  itVitest("chaves humanas de exemplo do console → false mesmo com fallback ON", () => {
+    const cfgHuman = { ...DEFAULT_WATCHDOG_CONFIG, managedSessionKeyPattern: MOTOR_SESSION_KEY_PATTERN_FALLBACK.source };
+
+    // Exemplos reais extraídos do código-fonte do painel/console:
+    assert.equal(isMotorSessionKey(KEY, cfgHuman), false);                      // agent:console:sessao-humana-default
+    assert.equal(isMotorSessionKey('sess-antiga', cfgHuman), false);
+    assert.equal(isMotorSessionKey('sess-com-timer', cfgHuman), false);
+    assert.equal(isMotorSessionKey('sess-nova', cfgHuman), false);
+  });
+
+  itVitest("pattern desligado por default; ligar só via config explícita", () => {
+    // Default watchodog.config NÃO tem managedSessionKeyPattern → sempre OFF independentemente da chave.
+    const hDefault = harness();
+    assert.equal(hDefault.watchdog.config.managedSessionKeyPattern, undefined);
+    // Mesmo passando uma chave que pareceria "motor-like", sem pattern no config não há match.
+    assert.equal(
+      isMotorSessionKey('agent:motor:auto-resume-task-p19-9999', hDefault.watchdog.config),
+      false,
+    );
+
+    // Só ativa quando explicitamente configurada (via PUT /api/watchdog ou watchdog.json).
+    const hEnabled = harness({ managedSessionKeyPattern: 'analysis-' });
+    assert.ok(hEnabled.watchdog.config.managedSessionKeyPattern); // agora está definida
+  });
+
+  itVitest("regex inválida não corrompe config persistida + warn registrado", () => {
+    const warnLogs: Array<{ level: string; msg: string }> = [];
+    const fakeLogFn = (level: "info" | "warn", message: string) => { warnLogs.push({ level, msg: message }); };
+
+    // Regex malformada ([parêntese aberto sem fechar]) → sanitize remove campo + registra warn.
+    const badCfg = sanitizeWatchdogConfig(
+      { ...DEFAULT_WATCHDOG_CONFIG, managedSessionKeyPattern: '[unclosed' },
+      fakeLogFn,
+    );
+    assert.equal(badCfg.managedSessionKeyPattern, undefined); // removido por ser inválida
+    assert.ok(warnLogs.some(l => l.level === 'warn'));        // warn foi emitido
+
+    // Config vazio/vazio-string também é tratado como OFF (sem regex).
+    const emptyStrCfg = sanitizeWatchdogConfig({ managedSessionKeyPattern: '' });
+    assert.equal(emptyStrCfg.managedSessionKeyPattern, undefined);
+  });
 });
