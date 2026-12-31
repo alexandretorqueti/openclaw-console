@@ -1,0 +1,408 @@
+// Testes do guardião de execução (loop + continuação após erro).
+// Runner: vitest (gate do painel: `npx vitest run`) — API test()/assert compatível com o harness antigo de node:test.
+import assert from "node:assert/strict";
+import { test } from "vitest";
+import type { ChatActivityEvent, ChatEvent, WatchdogEvent } from "@alexandretorqueti/openclaw-console-contracts";
+import { RunWatchdog, WATCHDOG_LOOP_TEXT, WATCHDOG_NUDGE_TEXT, type WatchdogDeps } from "./watchdog.js";
+
+const KEY = "***";
+
+interface Harness {
+  watchdog: RunWatchdog;
+  aborts: { sessionKey: string; runId?: string }[];
+  nudges: string[];
+  events: WatchdogEvent[];
+  scheduled: { id: number; fn: () => void; ms: number; cancelled: boolean }[];
+  runScheduled: () => void;
+}
+
+function harness(overrides?: Partial<WatchdogConfigLike>): Harness {
+  const aborts: Harness["aborts"] = [];
+  const nudges: string[] = [];
+  const events: WatchdogEvent[] = [];
+  const scheduled: Harness["scheduled"] = [];
+  let nextTimerId = 1;
+  const deps: WatchdogDeps = {
+    abortRun: async (input) => { aborts.push({ sessionKey: input.sessionKey, ...(input.runId ? { runId: input.runId } : {}) }); },
+    sendNudge: async (input) => { nudges.push(input.message); },
+    onEvent: (event) => { events.push(event); },
+    log: () => {},
+    timer: (fn, ms) => {
+      const id = nextTimerId++;
+      scheduled.push({ id, fn, ms, cancelled: false });
+      return id;
+    },
+    clearTimer: (handle) => {
+      const item = scheduled.find((entry) => entry.id === handle);
+      if (item) item.cancelled = true;
+    },
+  };
+  const watchdog = new RunWatchdog(deps);
+  if (overrides) watchdog.configure(overrides);
+  return {
+    watchdog, aborts, nudges, events, scheduled,
+    runScheduled: () => {
+      for (const item of scheduled.splice(0)) {
+        if (!item.cancelled) item.fn();
+      }
+    },
+  };
+}
+
+type WatchdogConfigLike = { loopControlEnabled: boolean; loopRepeats: number; errorResumeEnabled: boolean; contextGuardEnabled: boolean; contextMaxResultChars: number };
+
+function resultEvent(runId: string, chars: number): ChatActivityEvent {
+  return {
+    runId, sessionKey: KEY, seq: 1, resultChars: chars,
+    message: { id: `live-tool-${runId}-${chars}`, role: "tool", content: "saida", status: "completed", toolName: "exec", runId },
+  } as ChatActivityEvent;
+}
+
+function toolEvent(runId: string, toolName: string, args: string, seq = 1): ChatActivityEvent {
+  return {
+    runId, sessionKey: KEY, seq,
+    message: { id: `live-tool-${toolName}-${seq}`, role: "tool", content: args ? `${toolName}\n${args}` : toolName, status: "requested", toolName, runId },
+  } as ChatActivityEvent;
+}
+
+function chatEvent(state: ChatEvent["state"], extra: Partial<ChatEvent> = {}, runId = "r1"): ChatEvent {
+  return { runId, sessionKey: KEY, seq: 1, state, ...extra } as ChatEvent;
+}
+
+const finalWith = (text: string): Partial<ChatEvent> => ({ message: { id: "m1", role: "assistant", content: text } as ChatEvent["message"] });
+
+test("final e depois error no MESMO run = ruído de encerramento → não cutuca (e repeats também não)", () => {
+  const h = harness();
+  h.watchdog.noteChat(chatEvent("final", finalWith("Pronto."), "r1"));
+  h.watchdog.noteChat(chatEvent("error", { errorKind: "unknown" }, "r1"));
+  h.watchdog.noteChat(chatEvent("error", { errorKind: "unknown" }, "r1")); // segundo atraso, idem
+  assert.equal(h.scheduled.length, 0);
+  assert.equal(h.events.filter((event) => event.action === "error-resume-skipped").length, 2);
+});
+
+test("erro SEM final continua cutucando; já erro com 'abort' na mensagem é ignorado", () => {
+  const h = harness();
+  h.watchdog.noteChat(chatEvent("error", { errorKind: "timeout" }, "r5"));
+  assert.equal(h.scheduled.length, 1);
+  const h2 = harness();
+  h2.watchdog.noteChat(chatEvent("error", { errorKind: "unknown", errorMessage: "AbortError: stream aborted" }, "r6"));
+  assert.equal(h2.scheduled.length, 0);
+});
+
+test("sem evidência de saída: barra maior (2×N), arma uma única vez por run, NUNCA aborta e NUNCA nudga durante o run (Desvio 1a)", () => {
+  const h = harness();
+  h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 1));
+  h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 2));
+  assert.equal(h.nudges.length, 0);
+  // sem command_output não há prova de estagnação: 3× NÃO basta mais (colisão de meta)
+  h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 3));
+  assert.equal(h.nudges.length, 0);
+  h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 4));
+  h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 5));
+  assert.equal(h.nudges.length, 0);
+  h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 6));
+  // Fantasmas D — Desvio 1a: a detecção só ANUNCIA (evento visual) e ARMA a flag do run;
+  // o nudge é adiado para o evento terminal (subtarefa 2). Nada de chat.send em run ativo.
+  assert.deepEqual(h.aborts, []);
+  assert.deepEqual(h.nudges, []);
+  assert.equal(h.events[0]?.action, "loop-detected");
+  assert.equal(h.watchdog.isLoopArmed(KEY, "r1"), true);
+  // sétima repetição não reanuncia o mesmo run (loopFired continua valendo como dedupe)
+  h.watchdog.noteActivity(toolEvent("r1", "exec", "rm -rf /tmp/x", 7));
+  assert.equal(h.nudges.length, 0);
+  assert.equal(h.events.filter((event) => event.action === "loop-detected").length, 1);
+});
+
+test("assinatura considera argumentos: ferramentas diferentes (ou args diferentes) não disparam", () => {
+  const h = harness();
+  h.watchdog.noteActivity(toolEvent("r1", "exec", "ls", 1));
+  h.watchdog.noteActivity(toolEvent("r1", "read", "ls", 2));
+  h.watchdog.noteActivity(toolEvent("r1", "exec", "pwd", 3));
+  assert.equal(h.aborts.length, 0);
+});
+
+test("sem argumentos não conta (evita falso positivo)", () => {
+  const h = harness();
+  for (let i = 1; i <= 5; i += 1) h.watchdog.noteActivity(toolEvent("r1", "screenshot", "", i));
+  assert.equal(h.aborts.length, 0);
+});
+
+test("process nunca conta como loop (espera/sondagem legítima; casos 26/12)", () => {
+  const h = harness();
+  for (let i = 1; i <= 4; i += 1) h.watchdog.noteActivity(toolEvent("r1", "process", '{"action":"poll","sessionId":"tide-glade","timeout":30000}', i));
+  assert.equal(h.aborts.length, 0);
+  for (let i = 1; i <= 4; i += 1) h.watchdog.noteActivity(toolEvent("r1", "process", '{"action":"log","sessionId":"tide-glade"}', i + 10));
+  assert.equal(h.aborts.length, 0);
+});
+
+test("erro agenda continuação com a frase pedida; rate_limit espera mais", () => {
+  const h = harness();
+  h.watchdog.noteChat(chatEvent("error", { errorKind: "timeout" }));
+  assert.equal(h.events[0]?.action, "error-resume");
+  assert.equal(h.scheduled.length, 1);
+  assert.equal(h.scheduled[0]!.ms, 5_000);
+  h.runScheduled();
+  assert.deepEqual(h.nudges, [WATCHDOG_NUDGE_TEXT]);
+  const h2 = harness();
+  h2.watchdog.noteChat(chatEvent("error", { errorKind: "rate_limit" }, "r2"));
+  assert.equal(h2.scheduled[0]!.ms, 60_000);
+});
+
+test("teto de continuações por janela: terceiro erro só é sinalizado, não cutucado", () => {
+  const h = harness();
+  h.watchdog.noteChat(chatEvent("error", {}, "r1"));
+  h.runScheduled();
+  h.watchdog.noteChat(chatEvent("error", {}, "r2"));
+  h.runScheduled();
+  assert.equal(h.nudges.length, 2);
+  h.watchdog.noteChat(chatEvent("error", {}, "r3"));
+  assert.equal(h.scheduled.length, 0);
+  assert.equal(h.events[h.events.length - 1]?.action, "error-resume-skipped");
+  assert.equal(h.nudges.length, 2);
+});
+
+test("final com sucesso zera o contador de continuações", () => {
+  const h = harness();
+  h.watchdog.noteChat(chatEvent("error", {}, "r1"));
+  h.runScheduled();
+  h.watchdog.noteChat(chatEvent("error", {}, "r2"));
+  h.runScheduled();
+  assert.equal(h.nudges.length, 2); // teto atingido a partir de agora
+  h.watchdog.noteChat(chatEvent("final", finalWith("Pronto, fiz tudo."), "r2"));
+  h.watchdog.noteChat(chatEvent("error", {}, "r3"));
+  assert.equal(h.scheduled.length, 1); // sem o reset do final, seria 0 (teto)
+});
+
+test("context_length nunca recebe continuação (e explica o porquê)", () => {
+  const h = harness();
+  h.watchdog.noteChat(chatEvent("error", { errorKind: "context_length" }));
+  assert.equal(h.scheduled.length, 0);
+  assert.equal(h.events[0]?.action, "error-resume-skipped");
+});
+
+test("config desligada: nem abort, nem nudge", () => {
+  const h = harness({ loopControlEnabled: false, errorResumeEnabled: false });
+  for (let i = 1; i <= 4; i += 1) h.watchdog.noteActivity(toolEvent("r1", "exec", "mesmo-cmd", i));
+  h.watchdog.noteChat(chatEvent("error", {}, "r1"));
+  assert.equal(h.aborts.length, 0);
+  assert.equal(h.scheduled.length, 0);
+});
+
+test("xerife de contexto: no final emite alerta (1×/janela) sem acordar sessão encerrada", () => {
+  const h = harness();
+  h.watchdog.noteActivity(resultEvent("r1", 25_000));
+  h.watchdog.noteChat(chatEvent("final", finalWith("Pronto."), "r1"));
+  assert.equal(h.scheduled.length, 0);
+  assert.equal(h.events.filter((event) => event.action === "context-warning").length, 1);
+  // segundo run grande na janela (10 min): silenciado
+  h.watchdog.noteActivity(resultEvent("r2", 40_000));
+  h.watchdog.noteChat(chatEvent("final", finalWith("De novo."), "r2"));
+  assert.equal(h.events.filter((event) => event.action === "context-warning").length, 1);
+  assert.equal(h.scheduled.length, 0);
+});
+
+test("xerife de contexto: no erro incorpora disciplina no MESMO nudge de retomada (sem nudge duplo)", () => {
+  const h = harness();
+  h.watchdog.noteActivity(resultEvent("r1", 25_000));
+  h.watchdog.noteChat(chatEvent("error", { errorKind: "timeout" }, "r1"));
+  assert.equal(h.scheduled.length, 1);
+  assert.equal(h.events.filter((event) => event.action === "context-warning").length, 1);
+  assert.equal(h.events.filter((event) => event.action === "error-resume").length, 1);
+  h.runScheduled();
+  assert.equal(h.nudges.length, 1);
+  assert.match(h.nudges[0] ?? "", new RegExp(WATCHDOG_NUDGE_TEXT.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  assert.match(h.nudges[0] ?? "", /imensos|rg\/grep|tail/i);
+});
+
+test("xerife de contexto: resultados pequenos não disparam; acumulado no run dispara alerta", () => {
+  const h = harness();
+  h.watchdog.noteActivity(resultEvent("r1", 3_000));
+  h.watchdog.noteChat(chatEvent("final", finalWith("ok."), "r1"));
+  assert.equal(h.events.filter((event) => event.action === "context-warning").length, 0);
+  for (let i = 0; i < 12; i += 1) h.watchdog.noteActivity({ ...resultEvent("r2", 5_000), message: { ...resultEvent("r2", 5_000).message, id: `t${i}` } });
+  h.watchdog.noteChat(chatEvent("final", finalWith("ok tambem."), "r2"));
+  assert.equal(h.events.filter((event) => event.action === "context-warning").length, 1); // 60k acumulado = 3× o limite de 20k
+  assert.equal(h.scheduled.length, 0);
+});
+
+test("xerife desligado na config: nada de repreensão", () => {
+  const h = harness({ contextGuardEnabled: false });
+  h.watchdog.noteActivity(resultEvent("r1", 300_000));
+  h.watchdog.noteChat(chatEvent("final", finalWith("Pronto."), "r1"));
+  assert.equal(h.events.filter((event) => event.action === "context-warning").length, 0);
+  assert.equal(h.scheduled.length, 0);
+});
+
+test("aborted limpa contextRuns e não dispara alerta nem nudge", () => {
+  const h = harness();
+  h.watchdog.noteActivity(resultEvent("r1", 90_000));
+  h.watchdog.noteChat(chatEvent("aborted", {}, "r1"));
+  assert.equal(h.events.filter((event) => event.action === "context-warning").length, 0);
+  assert.equal(h.scheduled.length, 0);
+  // mesmo runId finalizando depois não herda stats antigos
+  h.watchdog.noteChat(chatEvent("final", finalWith("ok"), "r1"));
+  assert.equal(h.events.filter((event) => event.action === "context-warning").length, 0);
+});
+
+test("finals idênticos repetidos → loop-detected e supressão de continuações", () => {
+  const h = harness();
+  h.watchdog.noteChat(chatEvent("final", finalWith("Vou repetir sempre a mesma coisa."), "r1"));
+  h.watchdog.noteChat(chatEvent("final", finalWith("Vou repetir sempre a mesma coisa."), "r2"));
+  assert.equal(h.events.filter((event) => event.action === "loop-detected").length, 0);
+  h.watchdog.noteChat(chatEvent("final", finalWith("Vou repetir sempre a mesma coisa."), "r3"));
+  const detected = h.events.filter((event) => event.action === "loop-detected");
+  assert.equal(detected.length, 1);
+  // em supressão: erro não cutuca (para não realimentar o loop)
+  h.watchdog.noteChat(chatEvent("error", {}, "r4"));
+  assert.equal(h.scheduled.length, 0);
+  // resposta diferente quebra o loop → volta a cutucar
+  h.watchdog.noteChat(chatEvent("final", finalWith("Agora sim, outro conteúdo!"), "r5"));
+  h.watchdog.noteChat(chatEvent("error", {}, "r6"));
+  assert.equal(h.scheduled.length, 1);
+});
+
+// ── Evidência de saída (meta colidente do Gateway 2026.7.1) ──
+function reqWithId(runId: string, toolName: string, args: string, id: string): ChatActivityEvent {
+  return { runId, sessionKey: KEY, seq: 1,
+    message: { id, role: "tool", content: `${toolName}\n${args}`, status: "requested", toolName, runId } } as ChatActivityEvent;
+}
+function doneWithId(runId: string, toolName: string, id: string, output: string): ChatActivityEvent {
+  return { runId, sessionKey: KEY, seq: 1, resultChars: output.length,
+    message: { id, role: "tool", content: output, status: "completed", toolName, runId } } as ChatActivityEvent;
+}
+
+test("assinaturas colidentes com SAÍDAS DIFERENTES = trabalhando, não aborta (sessão motor, 26/12)", () => {
+  const h = harness();
+  // mesmo prefixo longo (meta ~64 chars idêntico) → mesma assinatura; resultados mudam
+  const args = 'cd /data/workspace/projects/codigofonte/biblioteca-global/projects/gerenteagentes/motor-v3/src; grep -n "X" a.ts';
+  h.watchdog.noteActivity(reqWithId("r1", "exec", args, "c1"));
+  h.watchdog.noteActivity(doneWithId("r1", "exec", "c1", "resultado 1"));
+  h.watchdog.noteActivity(reqWithId("r1", "exec", args, "c2"));
+  h.watchdog.noteActivity(doneWithId("r1", "exec", "c2", "resultado 2"));
+  h.watchdog.noteActivity(reqWithId("r1", "exec", args, "c3"));
+  h.watchdog.noteActivity(doneWithId("r1", "exec", "c3", "resultado 3"));
+  h.watchdog.noteActivity(reqWithId("r1", "exec", args, "c4"));
+  assert.equal(h.aborts.length, 0);
+});
+
+test("repetição com SAÍDAS IDÊNTICAS arma o run na terceira: loop-detected sem nudge imediato (Desvio 1a)", () => {
+  const h = harness();
+  const args = 'cd /data/workspace/projects/codigofonte/biblioteca-global/projects/gerenteagentes/motor-v3/src; grep -n "X" a.ts';
+  h.watchdog.noteActivity(reqWithId("r1", "exec", args, "c1"));
+  h.watchdog.noteActivity(doneWithId("r1", "exec", "c1", "mesma saida"));
+  h.watchdog.noteActivity(reqWithId("r1", "exec", args, "c2"));
+  h.watchdog.noteActivity(doneWithId("r1", "exec", "c2", "mesma saida"));
+  h.watchdog.noteActivity(reqWithId("r1", "exec", args, "c3"));
+  // Fantasmas D — Desvio 1a: 3 tool requests idênticos com saídas colidentes → flag armada,
+  // evento visual, ZERO sendNudge (chat.send em run ativo causava takeover no Gateway).
+  assert.deepEqual(h.aborts, []);
+  assert.deepEqual(h.nudges, []);
+  assert.equal(h.events.filter((event) => event.action === "loop-detected").length, 1);
+  assert.equal(h.watchdog.isLoopArmed(KEY, "r1"), true);
+  // dedupe mantido: quarta chamada idêntica NÃO gera segundo loop-detected no mesmo run
+  h.watchdog.noteActivity(reqWithId("r1", "exec", args, "c4"));
+  assert.equal(h.events.filter((event) => event.action === "loop-detected").length, 1);
+  assert.deepEqual(h.nudges, []);
+});
+
+test("run novo (runId diferente) desarma a flag do run armado; final do run antigo não nudga (Desvio 1a item c)", () => {
+  const h = harness();
+  const args = 'grep -rn "FLAG" src/server';
+  h.watchdog.noteActivity(reqWithId("r1", "exec", args, "c1"));
+  h.watchdog.noteActivity(doneWithId("r1", "exec", "c1", "mesma saida"));
+  h.watchdog.noteActivity(reqWithId("r1", "exec", args, "c2"));
+  h.watchdog.noteActivity(doneWithId("r1", "exec", "c2", "mesma saida"));
+  h.watchdog.noteActivity(reqWithId("r1", "exec", args, "c3"));
+  assert.equal(h.watchdog.isLoopArmed(KEY, "r1"), true);
+  // um tool request de OUTRO runId antes do terminal ⇒ run novo começou; o loop era do antigo
+  h.watchdog.noteActivity(reqWithId("r2", "exec", "ls", "d1"));
+  assert.equal(h.watchdog.isLoopArmed(KEY, "r1"), false);
+  // final tardio do run antigo não dispara nudge (e o próprio final ainda não nudga nada nesta
+  // fase — a entrega do nudge armado é a subtarefa 2)
+  h.watchdog.noteChat(chatEvent("final", finalWith("Pronto."), "r1"));
+  assert.deepEqual(h.nudges, []);
+});
+
+// ── Regressões dos bugs corrigidos (dedup de error, cancelamento de timers, cota, memória) ──
+
+test("error duplicado para o MESMO runId agenda apenas 1 retomada e consome 1 cota", () => {
+  const h = harness();
+  h.watchdog.noteChat(chatEvent("error", { errorKind: "unknown" }, "r-dup"), 1_000);
+  h.watchdog.noteChat(chatEvent("error", { errorKind: "unknown" }, "r-dup"), 1_185);
+  assert.equal(h.scheduled.length, 1);
+  assert.equal(h.events.filter((event) => event.action === "error-resume").length, 1);
+  h.runScheduled();
+  assert.equal(h.nudges.length, 1);
+  // ainda resta 1 tentativa na janela para outro runId
+  h.watchdog.noteChat(chatEvent("error", { errorKind: "unknown" }, "r-next"), 2_000);
+  assert.equal(h.scheduled.length, 1);
+});
+
+test("context_length seguido de segundo error sem errorKind no MESMO runId não burla o skip", () => {
+  const h = harness();
+  h.watchdog.noteChat(chatEvent("error", { errorKind: "context_length" }, "r-ctx"), 10_000);
+  h.watchdog.noteChat(chatEvent("error", {}, "r-ctx"), 11_600);
+  assert.equal(h.scheduled.length, 0);
+  assert.equal(h.events.filter((event) => event.action === "error-resume").length, 0);
+  assert.equal(h.events.filter((event) => event.action === "error-resume-skipped").length, 1);
+});
+
+test("timer de retomada é cancelado quando novo delta, abort, envio do usuário ou desligamento ocorre antes do disparo", () => {
+  // 1) delta chegando (novo run já iniciou)
+  const h1 = harness();
+  h1.watchdog.noteChat(chatEvent("error", { errorKind: "timeout" }, "r1"));
+  assert.equal(h1.scheduled.length, 1);
+  h1.watchdog.noteChat(chatEvent("delta", {}, "r2"));
+  assert.equal(h1.scheduled[0]?.cancelled, true);
+  h1.runScheduled();
+  assert.equal(h1.nudges.length, 0);
+
+  // 2) cancelPending explícito (ex.: usuário enviou mensagem ou clicou Parar)
+  const h2 = harness();
+  h2.watchdog.noteChat(chatEvent("error", { errorKind: "timeout" }, "r1"));
+  h2.watchdog.cancelPending(KEY);
+  h2.runScheduled();
+  assert.equal(h2.nudges.length, 0);
+
+  // 3) guardião desligado antes do timer disparar (mesmo se o timer não respeitasse clearTimer)
+  const h3 = harness();
+  h3.watchdog.noteChat(chatEvent("error", { errorKind: "timeout" }, "r1"));
+  const rawCallback = h3.scheduled[0]!.fn;
+  h3.watchdog.configure({ errorResumeEnabled: false });
+  rawCallback();
+  assert.equal(h3.nudges.length, 0);
+
+  // 4) aborted cancela timer pendente
+  const h4 = harness();
+  h4.watchdog.noteChat(chatEvent("error", { errorKind: "timeout" }, "r1"));
+  h4.watchdog.noteChat(chatEvent("aborted", {}, "r2"));
+  h4.runScheduled();
+  assert.equal(h4.nudges.length, 0);
+});
+
+test("final vazio ou NO_REPLY não zera a cota de continuações", () => {
+  const h = harness();
+  h.watchdog.noteChat(chatEvent("error", {}, "r1"), 1_000);
+  h.runScheduled();
+  h.watchdog.noteChat(chatEvent("error", {}, "r2"), 2_000);
+  h.runScheduled();
+  // teto de 2 atingido; final vazio e NO_REPLY não devem resetar
+  h.watchdog.noteChat(chatEvent("final", finalWith(""), "r3"), 3_000);
+  h.watchdog.noteChat(chatEvent("final", finalWith("NO_REPLY"), "r4"), 4_000);
+  h.watchdog.noteChat(chatEvent("error", {}, "r5"), 5_000);
+  assert.equal(h.scheduled.length, 0);
+  assert.equal(h.events[h.events.length - 1]?.action, "error-resume-skipped");
+});
+
+test("sessões ociosas há mais de 2h são podadas da memória, mas sessões com timer pendente permanecem", () => {
+  const h = harness();
+  const t0 = 1_000_000;
+  h.watchdog.noteChat({ runId: "r1", sessionKey: "sess-antiga", seq: 1, state: "final", ...finalWith("ok") } as ChatEvent, t0);
+  h.watchdog.noteChat({ runId: "r2", sessionKey: "sess-com-timer", seq: 1, state: "error" } as ChatEvent, t0);
+  assert.equal(h.watchdog.sessionCount(), 2);
+  // 3 horas depois, outra sessão chega e dispara a poda
+  const tLater = t0 + 3 * 60 * 60_000;
+  h.watchdog.noteChat({ runId: "r3", sessionKey: "sess-nova", seq: 1, state: "final", ...finalWith("ok") } as ChatEvent, tLater);
+  // sess-antiga foi removida; sess-com-timer e sess-nova continuam
+  assert.equal(h.watchdog.sessionCount(), 2);
+});
