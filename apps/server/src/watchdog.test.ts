@@ -636,6 +636,29 @@ describe("isMotorSessionKey — matriz de chaves reais (subtarefa 3)", () => {
     assert.equal(isMotorSessionKey('agent:x:anything', cfgNoPattern), false);
   });
 
+  itVitest("registro ∪ regex: registro false não cega o fallback quando pattern ON", () => {
+    // Spec da subtarefa 3: união das fontes. Registro que NÃO conhece a chave (false) continua
+    // protegido pelo pattern transitório; registro que CONHECE (true) decide mesmo sem pattern.
+    const cfgWithFallback = {
+      ...DEFAULT_WATCHDOG_CONFIG,
+      managedSessionKeyPattern: MOTOR_SESSION_KEY_PATTERN_FALLBACK.source,
+    };
+    const depsRegistro = { isManagedSessionKey: (k: string) => k === 'agent:motor:registada' };
+
+    // registro=false + regex casa → true (união; não pode curta-circuitar para false).
+    assert.equal(
+      isMotorSessionKey('agent:programador-pleno:analysis-qwen3.8-flash-task-p19-1443', cfgWithFallback, depsRegistro),
+      true,
+    );
+    // registro=true + pattern ausente → true (registro vence quando pattern ausente).
+    assert.equal(
+      isMotorSessionKey('agent:motor:registada', { ...DEFAULT_WATCHDOG_CONFIG }, depsRegistro),
+      true,
+    );
+    // registro=false + pattern não casa → false (chave humana segue vigiada).
+    assert.equal(isMotorSessionKey(KEY, cfgWithFallback, depsRegistro), false);
+  });
+
   itVitest("chaves reais do Motor casam com fallback NÃO-ANCORADO; prefixos soltos NÃO existem", () => {
     const cfgWithFallback = {
       ...DEFAULT_WATCHDOG_CONFIG,
