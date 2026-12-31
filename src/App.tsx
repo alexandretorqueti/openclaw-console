@@ -17,7 +17,18 @@ import { useChatNotifications } from './features/notificacoes-chat/useChatNotifi
 import {
   ChatAbortRequestSchema,
   ChatAbortResponseSchema,
+  ChatSendRequestSchema,
+  ChatSendResponseSchema,
 } from './features/enviar-mensagem/schema';
+import {
+  loadPersistedQueue,
+  queueFinishRun,
+  queueMarkRunStarted,
+  queueNext,
+  queuePending,
+  queueReturnToIdle,
+  savePersistedQueue,
+} from './features/enviar-mensagem/messageQueue';
 import {
   useChatStream,
   type LiveActivityEvent,
@@ -311,6 +322,146 @@ export function App() {
     [updateSessionState],
   );
 
+  // ---------------------------------------------------------------------------
+  // Auto-flush da fila ao término do run (task-p19-1414 subtarefa 3): orquestra o
+  // envio sequencial das mensagens enfileiradas (contrato persistido
+  // `painel:chat-queue:v1`) pelo caminho de dispatch existente — updates otimistas
+  // de onStartSend + POST /api/chat/send + semantics de onSent/onSendError. Itens
+  // só ganham entrada em pendingMessages/HistoricoView no instante exato em que saem
+  // para envio real; enquanto aguardam vivem apenas na fila. Sequencial por construção:
+  // a máquina IDLE→SENDING→WAITING_RUN bloqueia novo disparo até o terminal atual.
+  // Falha de envio → item volta à frente da fila, erro visível na sessão e flush parado.
+  const sessaoAtivaRef = useRef(sessaoAtiva);
+  useEffect(() => {
+    sessaoAtivaRef.current = sessaoAtiva;
+  }, [sessaoAtiva]);
+
+
+
+  /** Dispara UMA mensagem da fila pelo caminho de dispatch existente. */
+  const drainNextQueuedMessage = useCallback(
+    async (sessionKey: string) => {
+      const map = loadPersistedQueue();
+      const queueState = map[sessionKey];
+      // Interrompe se não há fila ou um fluxo anterior ainda está em voo.
+      if (!queueState || queueState.flush !== 'IDLE') return false;
+      if (queuePending(map, sessionKey).length === 0) return false;
+
+      const advanced = queueNext(map, sessionKey);
+      if (!advanced.item) return false;
+      savePersistedQueue(advanced.map);
+
+      const item = advanced.item;
+      const now = Date.now();
+      touchAgentActivity(extractAgentId(sessionKey), now);
+      updateSessionState(
+        sessionKey,
+        (prev) => ({
+          ...prev,
+          error: null,
+          liveText: '',
+          liveThinking: '',
+          liveActivities: [],
+          processing: true,
+          lastTerminalRunId: undefined,
+          startedAt: now,
+          pendingMessages: [
+            ...prev.pendingMessages,
+            {
+              id: item.id,
+              text: item.text,
+              sentAt: now,
+              lastHistoryMessageId: prev.lastHistoryMessageId,
+            },
+          ],
+        }),
+        true,
+      );
+
+      try {
+        const body = ChatSendRequestSchema.parse({
+          sessionKey,
+          ...(sessaoAtivaRef.current?.agentId
+            ? { agentId: sessaoAtivaRef.current.agentId }
+            : {}),
+          message: item.text,
+          // Reusa o id do slot da fila como chave de idempotência deduplicável.
+          idempotencyKey: item.id,
+          ...(item.attachments && item.attachments.length > 0
+            ? { attachments: item.attachments }
+            : {}),
+        });
+        const res = await fetch('/api/chat/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        if (!res.ok) {
+          const detail = await res.text().catch(() => '');
+          throw new Error(
+            `HTTP ${res.status}${detail ? `: ${detail.slice(0, 140)}` : ''}`,
+          );
+        }
+        const data = ChatSendResponseSchema.parse(await res.json());
+        // Aceito pelo Gateway → run em andamento; só sai definitivamente no terminal.
+        savePersistedQueue(queueMarkRunStarted(loadPersistedQueue(), sessionKey));
+        updateSessionState(
+          sessionKey,
+          (prev) => ({
+            ...prev,
+            activeRunId: data.runId,
+            pendingMessages: prev.pendingMessages.map((m) =>
+              m.id === item.id ? { ...m, runId: data.runId } : m,
+            ),
+          }),
+          true,
+        );
+        return true;
+      } catch (err) {
+        // Falha antes do run: devolve o item à frente da fila e interrompe o flush.
+        savePersistedQueue(queueReturnToIdle(loadPersistedQueue(), sessionKey));
+        const msg = err instanceof Error ? err.message : String(err);
+        updateSessionState(
+          sessionKey,
+          (prev) => {
+            const remaining = prev.pendingMessages.filter((m) => m.id !== item.id);
+            return {
+              ...prev,
+              processing: remaining.length > 0 ? prev.processing : false,
+              startedAt: remaining.length > 0 ? prev.startedAt : undefined,
+              pendingMessages: remaining,
+              error: `Falha ao enviar mensagem da fila: ${msg}`,
+            };
+          },
+          true,
+        );
+        return false;
+      }
+    },
+    [touchAgentActivity, updateSessionState],
+  );
+
+  /** Só retoma o flush se a sessão está de fato ociosa (sem run/abort em voo). */
+  const maybeResumeQueuedFlush = useCallback(
+    (sessionKey: string | null | undefined) => {
+      if (!sessionKey) return;
+      const runtime = sessionStatesRef.current[sessionKey];
+      if (runtime?.processing || runtime?.aborting) return;
+      void drainNextQueuedMessage(sessionKey);
+    },
+    [drainNextQueuedMessage],
+  );
+
+  // Retomada pós-mount/carregamento de sessão (inclui reload da página): fila
+  // persistida + sessão ociosa → dispara sozinha. A janela curta dá chance ao
+  // verifyRemoteSessionStatus/hidratação marcarem processing antes do primeiro disparo.
+  useEffect(() => {
+    if (!sessaoAtiva?.key) return undefined;
+    const targetKey = sessaoAtiva.key;
+    const timer = window.setTimeout(() => maybeResumeQueuedFlush(targetKey), 900);
+    return () => window.clearTimeout(timer);
+  }, [sessaoAtiva?.key, maybeResumeQueuedFlush]);
+
   // Stream SSE global: acompanha todas as sessões sem perder eventos ao trocar de chat
   useChatStream({
     enabled: true,
@@ -375,6 +526,9 @@ export function App() {
         typeof ev.data?.phase === 'string' ? ev.data.phase : undefined;
       const phase = (ev.phase ?? nestedPhase ?? '').toLowerCase();
       if (ev.stream === 'lifecycle' && (phase === 'end' || phase === 'error')) {
+        // Gatilho alternativo de terminal já tratado no stream: tenta retomar o flush
+        // (idempotente — os guards de IDLE/processing evitam disparo duplicado).
+        maybeResumeQueuedFlush(sessionKey);
         return;
       }
 
@@ -492,6 +646,20 @@ export function App() {
           };
         });
       }, 2200);
+
+      // Auto-flush pós-run terminal (subtarefa 3): consolida o slot em voo conforme o
+      // desfecho e retoma a próxima mensagem se a sessão ficou ociosa. Em 'error' o item
+      // volta à frente da fila interrompendo o flush sem perda; em final/aborted segue a cadeia.
+      const persistedAfterRun = loadPersistedQueue();
+      if (persistedAfterRun[sessionKey]) {
+        if (ev.state === 'error') {
+          // Run terminou em erro: devolve o item em voo à frente da fila e interrompe o flush.
+          savePersistedQueue(queueReturnToIdle(loadPersistedQueue(), sessionKey));
+        } else {
+          savePersistedQueue(queueFinishRun(loadPersistedQueue(), sessionKey));
+          maybeResumeQueuedFlush(sessionKey);
+        }
+      }
     },
   });
 
