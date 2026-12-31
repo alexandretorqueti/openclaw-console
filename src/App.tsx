@@ -42,6 +42,7 @@ import {
   ListarSessoesResponseSchema,
   type SessaoItem,
 } from './features/listar-sessoes/schema';
+import { upsertCachedSession } from './features/listar-sessoes/sessionCache';
 
 interface SessionRuntimeState {
   processing: boolean;
@@ -714,6 +715,22 @@ export function App() {
       if (!res.ok) return;
       const json = (await res.json()) as { key?: string };
       if (typeof json.key === 'string' && json.key) {
+        // Write-through: espelha a sessão nova no cache local para o remount
+        // por sessionsVersion hidratar já com ela (revalidação de background confirma).
+        void upsertCachedSession(agentId, {
+          key: json.key,
+          agentId,
+          title: label,
+          label,
+          state: 'idle',
+          archived: false,
+          pinned: false,
+          unread: false,
+          hasActiveRun: false,
+          contextPercent: 0,
+          updatedAt: Date.now(),
+          createdAt: Date.now(),
+        });
         setSessionsVersion((v) => v + 1);
         setSessaoAtiva({
           key: json.key,
