@@ -75,6 +75,37 @@ export const ChatStreamEventSchema = z.object({
   errorKind: z.string().optional(),
 });
 
+// ---------------------------------------------------------------------------
+// Fila de mensagens (envio enquanto o agente está ocupado)
+// ---------------------------------------------------------------------------
+
+export const QueueFlushStateSchema = z.enum(['IDLE', 'SENDING', 'WAITING_RUN']);
+
+export const QueueItemSchema = z.object({
+  id: z.string().min(1),
+  text: z.string().min(1),
+  sentAt: z.number().finite().nonnegative(),
+  attachments: z.array(ChatSendAttachmentSchema).optional(),
+});
+
+export const SessionQueueSchema = z.object({
+  sessionKey: z.string().min(1),
+  items: z.array(QueueItemSchema),
+  flush: QueueFlushStateSchema,
+  inflightItem: QueueItemSchema.optional(),
+  updatedAt: z.number().finite().nonnegative(),
+});
+
+export const PersistedQueueSchema = z.record(z.string(), SessionQueueSchema);
+
+export const QueueEnqueueRequestSchema = z.object({
+  sessionKey: z.string().min(1),
+  id: z.string().min(1),
+  text: z.string().min(1),
+  sentAt: z.number().finite().nonnegative().optional(),
+  attachments: z.array(ChatSendAttachmentSchema).optional(),
+});
+
 export type ModelItem = z.infer<typeof ModelItemSchema>;
 export type ChatSendAttachment = z.infer<typeof ChatSendAttachmentSchema>;
 export type ChatSendRequest = z.infer<typeof ChatSendRequestSchema>;
@@ -82,3 +113,8 @@ export type ChatSendResponse = z.infer<typeof ChatSendResponseSchema>;
 export type ChatAbortRequest = z.infer<typeof ChatAbortRequestSchema>;
 export type ChatAbortResponse = z.infer<typeof ChatAbortResponseSchema>;
 export type ChatStreamEvent = z.infer<typeof ChatStreamEventSchema>;
+export type QueueFlushState = z.infer<typeof QueueFlushStateSchema>;
+export type QueueItem = z.infer<typeof QueueItemSchema>;
+export type SessionQueue = z.infer<typeof SessionQueueSchema>;
+export type PersistedQueue = z.infer<typeof PersistedQueueSchema>;
+export type QueueEnqueueRequest = z.infer<typeof QueueEnqueueRequestSchema>;

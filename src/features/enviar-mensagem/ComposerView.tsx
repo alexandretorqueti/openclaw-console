@@ -11,6 +11,7 @@ import {
   CornerDownLeft,
   Cpu,
   File as FileIcon,
+  ListOrdered,
   Loader2,
   Minimize2,
   Paperclip,
@@ -27,6 +28,14 @@ import {
 } from './attachments';
 import { ScreenshotCropModal } from './ScreenshotCropModal';
 import { clearDraft, loadDraft, saveDraft } from './composerDrafts';
+import {
+  loadPersistedQueue,
+  queueEnqueue,
+  queuePending,
+  queueRemove,
+  savePersistedQueue,
+  type QueueMap,
+} from './messageQueue';
 import {
   ChatSendRequestSchema,
   ChatSendResponseSchema,
@@ -104,9 +113,15 @@ export function ComposerView({
     clear: clearAttachments,
     setError: setAttachmentError,
   } = useAttachments();
+  const [fila, setFila] = useState<QueueMap>(() => loadPersistedQueue());
+
   const ocupado = processing || enviando;
+  // Itens enfileirados desta sessão (ordem FIFO), para o indicador de fila.
+  const filaItens = queuePending(fila, sessionKey);
+  // O bloqueio de envio é apenas durante `enviando` (request em voo, para não
+  // enviar 2x). Com o agente ocupado (processing) o envio vai para a fila.
   const podeEnviar =
-    !ocupado &&
+    !enviando &&
     !attachmentsProcessing &&
     !capturandoPrint &&
     (Boolean(texto.trim()) || attachmentItems.length > 0);
@@ -262,12 +277,50 @@ export function ComposerView({
     }
   }
 
+  // Agente ocupado: a mensagem entra na fila (persistida em localStorage pelo
+  // contrato `painel:chat-queue:v1`) e será enviada quando o agente terminar.
+  function enfileirar(
+    messageText: string,
+    pendingAttachments: typeof attachmentItems,
+  ) {
+    const id = crypto.randomUUID();
+    const next = queueEnqueue(fila, sessionKey, {
+      id,
+      text: messageText,
+      sentAt: Date.now(),
+      ...(pendingAttachments.length > 0
+        ? {
+            attachments: pendingAttachments.map((item) => ({
+              name: item.name,
+              mimeType: item.mimeType,
+              content: item.base64,
+            })),
+          }
+        : {}),
+    });
+    setFila(next);
+    savePersistedQueue(next);
+    setTexto('');
+    clearDraft(sessionKey);
+    if (pendingAttachments.length > 0) clearAttachments();
+  }
+
+  function removerDaFila(id: string) {
+    const next = queueRemove(fila, sessionKey, id);
+    setFila(next);
+    savePersistedQueue(next);
+  }
+
   async function enviar() {
     const trimmed = texto.trim();
     const pendingAttachments = attachmentItems;
-    if ((!trimmed && pendingAttachments.length === 0) || ocupado) return;
+    if ((!trimmed && pendingAttachments.length === 0) || enviando) return;
 
     const messageText = trimmed || '(anexo)';
+    if (processing) {
+      enfileirar(messageText, pendingAttachments);
+      return;
+    }
     setTexto('');
     await dispatchMessage(messageText, pendingAttachments, trimmed);
   }
@@ -354,6 +407,46 @@ export function ComposerView({
         </div>
       )}
 
+      {filaItens.length > 0 && (
+        <div style={styles.queueBox} aria-label="Mensagens na fila">
+          <div style={styles.queueHeader} role="status" aria-live="polite">
+            <ListOrdered size={13} color="#7dd3fc" />
+            <span>
+              {filaItens.length} na fila —
+              {processing || enviando
+                ? ' serão enviadas quando o agente terminar'
+                : ' enviando em instantes'}
+            </span>
+          </div>
+          <ul style={styles.queueList}>
+            {filaItens.map((item, idx) => (
+              <li key={item.id} style={styles.queueItem}>
+                <span style={styles.queueIndex}>{idx + 1}.</span>
+                <span style={styles.queuePreview} title={item.text}>
+                  {item.text.length > 60 ? `${item.text.slice(0, 60)}…` : item.text}
+                  {item.attachments && item.attachments.length > 0 && (
+                    <span style={styles.queueAtt}>
+                      {' '}
+                      +{item.attachments.length} anexo
+                      {item.attachments.length > 1 ? 's' : ''}
+                    </span>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => removerDaFila(item.id)}
+                  style={styles.queueRemove}
+                  aria-label={`Remover mensagem ${idx + 1} da fila`}
+                  title="Remover da fila"
+                >
+                  <X size={13} />
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       <textarea
         value={texto}
         onChange={(e) => {
@@ -363,8 +456,8 @@ export function ComposerView({
         onKeyDown={handleKeyDown}
         onPaste={handlePaste}
         placeholder={
-          ocupado
-            ? 'Aguardando resposta do agente...'
+          processing
+            ? 'Agente ocupado — sua mensagem entra na fila e é enviada quando ele terminar'
             : sendShortcut === 'ctrl-enter'
               ? `Enviar mensagem para ${agentId}... (Ctrl+Enter envia, Enter quebra linha)`
               : `Enviar mensagem para ${agentId}... (Enter envia, Shift+Enter quebra linha)`
@@ -498,26 +591,27 @@ export function ComposerView({
           )}
         </div>
 
-        {processing && onAbort ? (
-          <button
-            type="button"
-            onClick={onAbort}
-            disabled={aborting}
-            style={{
-              ...styles.abortBtn,
-              opacity: aborting ? 0.7 : 1,
-              cursor: aborting ? 'wait' : 'pointer',
-            }}
-            title="Parar execução atual da sessão"
-          >
-            {aborting ? (
-              <Loader2 size={14} className="painel-spin" />
-            ) : (
-              <Square size={13} fill="currentColor" />
-            )}
-            <span>{aborting ? 'Parando…' : 'Parar'}</span>
-          </button>
-        ) : (
+        <div style={styles.rightTools}>
+          {processing && onAbort && (
+            <button
+              type="button"
+              onClick={onAbort}
+              disabled={aborting}
+              style={{
+                ...styles.abortBtn,
+                opacity: aborting ? 0.7 : 1,
+                cursor: aborting ? 'wait' : 'pointer',
+              }}
+              title="Parar execução atual da sessão"
+            >
+              {aborting ? (
+                <Loader2 size={14} className="painel-spin" />
+              ) : (
+                <Square size={13} fill="currentColor" />
+              )}
+              <span>{aborting ? 'Parando…' : 'Parar'}</span>
+            </button>
+          )}
           <button
             type="submit"
             disabled={!podeEnviar}
@@ -525,15 +619,21 @@ export function ComposerView({
               ...styles.sendBtn,
               opacity: podeEnviar ? 1 : 0.5,
             }}
-            title={ocupado ? processingLabel : 'Enviar mensagem'}
+            title={
+              enviando
+                ? 'Enviando…'
+                : processing
+                  ? 'Adicionar à fila (agente ocupado)'
+                  : 'Enviar mensagem'
+            }
           >
-            {ocupado ? (
+            {enviando ? (
               <Loader2 size={15} className="painel-spin" />
             ) : (
               <Send size={15} />
             )}
           </button>
-        )}
+        </div>
       </div>
     </form>
     {printCaptura && (
@@ -720,6 +820,77 @@ const styles: Record<string, React.CSSProperties> = {
     whiteSpace: 'nowrap',
     overflow: 'hidden',
     textOverflow: 'ellipsis',
+  },
+  queueBox: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '4px',
+    padding: '6px 8px',
+    borderRadius: '8px',
+    border: '1px solid #164e63',
+    backgroundColor: '#0c1a20',
+  },
+  queueHeader: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '6px',
+    fontSize: '11.5px',
+    fontWeight: 600,
+    color: '#7dd3fc',
+  },
+  queueList: {
+    listStyle: 'none',
+    margin: 0,
+    padding: 0,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '2px',
+    maxHeight: '132px',
+    overflowY: 'auto',
+  },
+  queueItem: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '6px',
+    minWidth: 0,
+  },
+  queueIndex: {
+    fontSize: '11px',
+    color: '#71717a',
+    flexShrink: 0,
+    minWidth: '16px',
+  },
+  queuePreview: {
+    fontSize: '12px',
+    color: '#d4d4d8',
+    whiteSpace: 'nowrap',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    minWidth: 0,
+    flex: 1,
+  },
+  queueAtt: {
+    fontSize: '10.5px',
+    color: '#7dd3fc',
+  },
+  queueRemove: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '20px',
+    height: '20px',
+    borderRadius: '5px',
+    border: 'none',
+    backgroundColor: 'transparent',
+    color: '#a1a1aa',
+    cursor: 'pointer',
+    flexShrink: 0,
+  },
+  rightTools: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
+    flexShrink: 0,
   },
   sendBtn: {
     display: 'flex',
