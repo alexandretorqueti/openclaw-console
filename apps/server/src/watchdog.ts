@@ -68,6 +68,11 @@ const CONTEXT_RUN_FACTOR = 3;            // acumulado do run = 3× o limite de u
 const SESSION_TTL_MS = 2 * 60 * 60_000;  // expira estado de sessões ociosas após 2h
 const SESSION_PRUNE_INTERVAL_MS = 10 * 60_000;
 const SESSION_MAX_ENTRIES = 500;
+// (Fantasmas E — Desvio 1b, subtarefa 4) Ring limitado p/ diagnóstico: quantos eventos foram
+// SUPRIMIDOS por sessão gerenciada pelo Motor v3. Guarda só contagem + último timestamp (sem
+// nenhum conteúdo do evento); teto duro de MANAGED_SUPPRESSED_RING entradas (FIFO por chave
+// mais antiga) — nunca cresce com o número de sessões do Motor.
+const MANAGED_SUPPRESSED_RING = 5;
 const SILENT_FINAL_RE = /^(NO_REPLY|HEARTBEAT_OK)$/i;
 
 /**
@@ -235,11 +240,23 @@ export function sanitizeWatchdogConfig(
   return result;
 }
 
+/** Contador diagnóstico de eventos suprimidos da guarda motor (subtarefa 4). Só números. */
+interface ManagedSuppressedEntry {
+  /** total de eventos activity/chat suprimidos nesta chave desde que virou gerenciada */
+  count: number;
+  /** timestamp do último evento suprimido (para correlacionar no diagnóstico) */
+  lastAt: number;
+}
+
 export class RunWatchdog {
   config: WatchdogConfig = { ...DEFAULT_WATCHDOG_CONFIG };
   private sessions = new Map<string, SessionState>();
   private recentEvents: WatchdogEvent[] = [];
   private lastPruneAt = 0;
+  // (Fantasmas E — Desvio 1b, subtarefa 4) Chaves conhecidas como gerenciadas → contagem de
+  // eventos suprimidos p/ diagnóstico. NUNCA cria SessionState para elas (mata a raiz das
+  // "fantasmas" no estado interno); ring limitado em MANAGED_SUPPRESSED_RING entradas.
+  private managedSuppressed = new Map<string, ManagedSuppressedEntry>();
 
   constructor(private readonly deps: WatchdogDeps) {}
 
@@ -253,6 +270,29 @@ export class RunWatchdog {
         this.cancelPending(sessionKey);
       }
     }
+    // (Fantasmas E — Desvio 1b, subtarefa 4) A guarda lê deps.isManagedSessionKey +
+    // cfg.managedSessionKeyPattern sob demanda; o contador de diagnósticos é derivado e
+    // sobrevive a mudanças de config (mudança de pattern não reprocessa eventos antigos).
+  }
+
+  /**
+   * (Fantasmas E — Desvio 1b, subtarefa 4) Esta chave pertence a uma sessão gerenciada pelo
+   * Motor v3? Fonte preferencial: registro explícito injetado (`deps.isManagedSessionKey`,
+   * alimentado por POST /api/watchdog/motor-sessions na criação da sessão). Regex do config só
+   * como fallback transitório. Usado pela camada HTTP (ex.: chat/send) para descartar timers
+   * pendentes quando a sessão virou gerenciada depois do agendamento.
+   *
+   * NOTA DE ROLAGEM (registrada por exigência da subtarefa): eventos de sessões que viraram
+   * gerenciadas DEPOIS de um agendamento têm timer de resume já vivo — a guarda no topo só vale
+   * para eventos NOVOS. O pending antigo permanece até expirar/disparar, limitado à janela de
+   * RESUME_WINDOW_MS (máx. 10 min) — ACEITO pela estratégia da tarefa e MITIGADO pelo chamador
+   * HTTP: no POST /api/chat/send, `if (watchdog.isManaged(sessionKey)) watchdog.cancelPending(sessionKey)`
+   * antes de encaminhar ao gateway descarta o timer assim que qualquer mensagem chega na sessão.
+   * (No painel atual o BFF é proxy puro e a rota chat/send vive no upstream; a chamada do par
+   * isManaged/cancelPending deve ser aplicada onde a rota for montada — contrato mantido aqui.)
+   */
+  isManaged(sessionKey: string): boolean {
+    return isMotorSessionKey(sessionKey, this.config, this.deps);
   }
 
   recent(): WatchdogEvent[] {
@@ -302,6 +342,32 @@ export class RunWatchdog {
     if (!this.deps.timer) {
       clearTimeout(handle as ReturnType<typeof setTimeout>);
     }
+  }
+
+  /**
+   * (Fantasmas E — Desvio 1b, subtarefa 4) GUARDA TOTAL no topo de noteActivity()/noteChat():
+   * sessões do Motor nunca são reanimadas/nudjadas/avisadas nem ganham SessionState/prune.
+   * Registra apenas contagem suprimida (ring limitado, sem conteúdo) e retorna true ⇒ chamador sai.
+   */
+  private suppressIfManaged(event: { sessionKey?: unknown }, now: number): boolean {
+    const key = typeof event.sessionKey === "string" ? event.sessionKey : undefined;
+    if (!key || !this.isManaged(key)) return false;
+    // Guarda só o resultado booleano como contagem p/ diagnóstico (spec da subtarefa).
+    const entry = this.managedSuppressed.get(key) ?? { count: 0, lastAt: now };
+    entry.count += 1;
+    entry.lastAt = now;
+    this.managedSuppressed.set(key, entry);
+    while (this.managedSuppressed.size > MANAGED_SUPPRESSED_RING) {
+      const oldestKey = this.managedSuppressed.keys().next().value as string | undefined;
+      if (oldestKey === undefined) break;
+      this.managedSuppressed.delete(oldestKey);
+    }
+    return true;
+  }
+
+  /** Contagem de eventos suprimidos por sessão gerenciada — SOMENTE diagnósticos/testes. */
+  suppressedCount(sessionKey: string): number {
+    return this.managedSuppressed.get(sessionKey)?.count ?? 0;
   }
 
   private state(sessionKey: string, now: number): SessionState {
@@ -422,6 +488,9 @@ export class RunWatchdog {
 
   /** Ferramentas chamadas (eventos de atividade): loops e resultados imensos. */
   noteActivity(event: ChatActivityEvent, now = Date.now()): void {
+    // (Fantasmas E — Desvio 1b, subtarefa 4) Guarda TOTAL no topo: sessões do Motor v3 nunca
+    // ganham estado nem geram abort/nudge/loop/contexto a partir daqui.
+    if (this.suppressIfManaged(event, now)) return;
     const message = event.message;
     const state = this.state(event.sessionKey, now);
     // Atividade posterior ⇒ o run está vivo: qualquer timer de hang agendado é cancelado
@@ -539,6 +608,8 @@ export class RunWatchdog {
   noteChat(event: ChatEvent, now = Date.now()): void {
     const sessionKey = event.sessionKey;
     if (!sessionKey) return;
+    // (Fantasmas E — Desvio 1b, subtarefa 4) Guarda TOTAL no topo (mesma regra de noteActivity).
+    if (this.suppressIfManaged({ sessionKey }, now)) return;
     if (event.agentId) {
       const existingState = this.sessions.get(sessionKey);
       if (existingState) existingState.lastAgentId = event.agentId;
