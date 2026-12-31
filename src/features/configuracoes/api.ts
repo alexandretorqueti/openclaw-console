@@ -9,6 +9,26 @@ import {
   type WatchdogState,
 } from './schema';
 
+// (Fantasmas E — Desvio 1b, subtarefa 5) Normalização defensiva do corpo de GET/PUT /api/watchdog:
+// garante `managed:boolean` em toda entrada de recent antes do parse. O campo é obrigatório no
+// schema compartilhado; a camada HTTP sempre preenche e payloads legados sem o campo não chegam aqui.
+function normalizeWatchdogBody(body: unknown): unknown {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return body;
+
+  const record = body as Record<string, unknown>;
+  const recentValue = record['recent'];
+  if (!Array.isArray(recentValue)) return body;
+
+  return {
+    ...record,
+    recent: recentValue.map((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+      const eventRecord = item as Record<string, unknown>;
+      return { ...eventRecord, managed: eventRecord['managed'] === true };
+    }),
+  };
+}
+
 async function readError(res: Response): Promise<string> {
   try {
     const text = await res.text();
@@ -62,7 +82,7 @@ export async function fetchWatchdogState(
 ): Promise<WatchdogState> {
   const res = await fetch('/api/watchdog', { signal });
   if (!res.ok) throw new Error(await readError(res));
-  return WatchdogStateSchema.parse(await res.json());
+  return WatchdogStateSchema.parse(normalizeWatchdogBody(await res.json()));
 }
 
 export async function saveWatchdogConfig(
@@ -75,5 +95,7 @@ export async function saveWatchdogConfig(
     body: JSON.stringify(body),
   });
   if (!res.ok) throw new Error(await readError(res));
-  return WatchdogStateSchema.parse(await res.json());
+  // PUT é respondida pelo upstream sem o enriquecimento `managed` (o painel só escreve
+  // `config`, nunca `recent`); normalizar mantém o contrato da fatia sem esperar nada do Motor.
+  return WatchdogStateSchema.parse(normalizeWatchdogBody(await res.json()));
 }

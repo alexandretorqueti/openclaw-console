@@ -9,6 +9,7 @@ import { afterAll, beforeEach, describe, expect, test } from 'vitest';
 import type { Server as HttpServer } from 'node:http';
 import express from 'express';
 import {
+  annotateWatchdogManaged,
   installMotorSessionsRoutes,
   MAX_KEYS,
   MotorSessionRegistry,
@@ -203,5 +204,33 @@ describe('/api/watchdog/motor-sessions — contrato', () => {
     // Cookie de sessão humana NÃO substitui o Bearer de serviço (rotas são de serviço puro).
     const viaCookie = await fetch(`http://127.0.0.1:${port}/api/watchdog/motor-sessions`, { headers: { cookie: `painel_auth=${TEST_TOKEN}` } });
     assert.equal(viaCookie.status, 401);
+  });
+});
+
+// (Fantasmas E — Desvio 1b, subtarefa 5) derivação do flag `managed` para GET /api/watchdog.
+describe('annotateWatchdogManaged — flag managed nas entradas de recent', () => {
+  test('managed=true só para chaves presentes no registro; demais false', () => {
+    const registered = new Set(['agent:motor:task-p19-1443', 'agent:x:analysis-qwen3.8-flash-task-p19-1443']);
+    const events = [
+      { sessionKey: 'agent:motor:task-p19-1443', action: 'loop-detected', reason: 'r1', at: 1 },
+      { sessionKey: 'agent:x:analysis-qwen3.8-flash-task-p19-1443', action: 'error-resume', reason: 'r2', at: 2 },
+      { sessionKey: 'agent:console:sessao-humana', action: 'error-resume', reason: 'r3', at: 3 },
+    ];
+    const out = annotateWatchdogManaged(events, (k) => registered.has(k));
+    expect(out.map((e) => e.managed)).toEqual([true, true, false]);
+    // preserva os campos originais (a lista do Guardião continua renderizável)
+    expect(out[0]).toEqual({ sessionKey: 'agent:motor:task-p19-1443', action: 'loop-detected', reason: 'r1', at: 1, managed: true });
+  });
+
+  test('defensivo: entrada sem sessionKey (ou não-string) vira managed=false e não lança; não muta a entrada original', () => {
+    const raw: Array<{ sessionKey?: unknown; reason: string }> = [
+      { reason: 'sem chave' },
+      { sessionKey: 42, reason: 'chave numérica' },
+      { sessionKey: 'agent:motor:k', reason: 'ok' },
+    ];
+    const out = annotateWatchdogManaged(raw, (k) => k === 'agent:motor:k');
+    expect(out.map((e) => e.managed)).toEqual([false, false, true]);
+    // cópia rasa: original permanece sem o campo
+    expect('managed' in raw[0]).toBe(false);
   });
 });

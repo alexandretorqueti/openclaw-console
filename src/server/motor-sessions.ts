@@ -226,3 +226,26 @@ export function installMotorSessionsRoutes(app: express.Express, deps: MotorSess
     }
   });
 }
+
+/**
+ * (Fantasmas E — Desvio 1b, subtarefa 5) Deriva o flag booleano `managed` para as entradas do
+ * estado do watchdog exposto em GET/PUT /api/watchdog. Fonte: registro explícito local
+ * (`MotorSessionRegistry.has`) — as mesmas chaves que o Motor v3 informou ao criar as sessões.
+ * A regex transitória de apps/server/src/watchdog.ts (`cfg.managedSessionKeyPattern`) NÃO é
+ * aplicada nesta camada: ela só
+ * existe no estado vivo do RunWatchdog (console antigo) e vale para a guarda de noteActivity/noteChat
+ * (subtarefa 4), não para o registro local deste BFF — aqui a fonte preferencial é o registro
+ * explícito reportado pelo Motor.
+ *
+ * Função pura e defensiva: eventos sem sessionKey string recebem managed=false; nunca lança nem
+ * muta os objetos recebidos (retorna cópias rasas com o campo acrescentado).
+ */
+export function annotateWatchdogManaged<T extends { sessionKey?: unknown }>(
+  events: readonly T[],
+  hasKey: (key: string) => boolean,
+): Array<T & { managed: boolean }> {
+  return events.map((event) => ({
+    ...event,
+    managed: typeof event.sessionKey === 'string' && hasKey(event.sessionKey),
+  }));
+}
