@@ -775,7 +775,7 @@ const styles: Record<string, React.CSSProperties> = {
   },
   clearBtn: {
     display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-    padding: '2px', border: 'none', backgroundColor: 'transparent',
+    padding: '2px', border: 'none', outline: 'none', backgroundColor: 'transparent',
     color: '#71717a', cursor: 'pointer', flexShrink: 0,
   },
   searchProgress: {
@@ -794,7 +794,7 @@ const styles: Record<string, React.CSSProperties> = {
   grupo: { display: 'flex', flexDirection: 'column', gap: '2px' },
   grupoHeader: {
     display: 'flex', alignItems: 'center', gap: '6px', padding: '6px 4px',
-    backgroundColor: 'transparent', border: 'none', color: '#a1a1aa',
+    backgroundColor: 'transparent', border: 'none', outline: 'none', color: '#a1a1aa',
     fontSize: '11px', fontWeight: 600, letterSpacing: '0.04em', cursor: 'pointer',
   },
   grupoTitulo: { flex: 1, textAlign: 'left' },
@@ -810,11 +810,14 @@ const styles: Record<string, React.CSSProperties> = {
     minWidth: 0, overflow: 'hidden',
   },
   itemAtivo: {
-    backgroundColor: '#18181b', borderColor: '#27272a',
+    // 'border' completo (não só borderColor): ao deselecionar, o React troca o
+    // shorthand e a borda volta a 'transparent'. Usar só borderColor deixava
+    // border-width/style residuais sem cor -> currentColor = borda branca.
+    backgroundColor: '#18181b', border: '1px solid #27272a',
   },
   itemSelectBtn: {
     flex: 1, display: 'flex', flexDirection: 'column', gap: '3px',
-    padding: '7px 8px', border: 'none', backgroundColor: 'transparent',
+    padding: '7px 8px', border: 'none', outline: 'none', backgroundColor: 'transparent',
     fontSize: '13px', textAlign: 'left', cursor: 'pointer',
     minWidth: 0, overflow: 'hidden',
   },
@@ -825,7 +828,7 @@ const styles: Record<string, React.CSSProperties> = {
   actionBtn: {
     display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
     width: '22px', height: '22px', borderRadius: '4px',
-    border: 'none', backgroundColor: 'transparent',
+    border: 'none', outline: 'none', backgroundColor: 'transparent',
     color: '#a1a1aa', cursor: 'pointer', flexShrink: 0,
   },
   deleteBtn: {
