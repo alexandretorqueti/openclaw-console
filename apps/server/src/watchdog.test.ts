@@ -3,13 +3,16 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
 import type { ChatActivityEvent, ChatEvent, WatchdogEvent } from "@alexandretorqueti/openclaw-console-contracts";
-import { RunWatchdog, WATCHDOG_LOOP_TEXT, WATCHDOG_NUDGE_TEXT, type WatchdogDeps } from "./watchdog.js";
+import { HANG_TIMEOUT_MS, RunWatchdog, WATCHDOG_LOOP_TEXT, WATCHDOG_NUDGE_TEXT, type WatchdogDeps } from "./watchdog.js";
 
 const KEY = "***";
 
+/** Roda os microtasks pendentes (promessas de deps.sendNudge/abortRun resolvem em ticks). */
+const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+
 interface Harness {
   watchdog: RunWatchdog;
-  aborts: { sessionKey: string; runId?: string }[];
+  aborts: { sessionKey: string; agentId?: string; runId?: string }[];
   nudges: string[];
   events: WatchdogEvent[];
   scheduled: { id: number; fn: () => void; ms: number; cancelled: boolean }[];
@@ -23,7 +26,7 @@ function harness(overrides?: Partial<WatchdogConfigLike>): Harness {
   const scheduled: Harness["scheduled"] = [];
   let nextTimerId = 1;
   const deps: WatchdogDeps = {
-    abortRun: async (input) => { aborts.push({ sessionKey: input.sessionKey, ...(input.runId ? { runId: input.runId } : {}) }); },
+    abortRun: async (input) => { aborts.push({ sessionKey: input.sessionKey, ...(input.agentId ? { agentId: input.agentId } : {}), ...(input.runId ? { runId: input.runId } : {}) }); },
     sendNudge: async (input) => { nudges.push(input.message); },
     onEvent: (event) => { events.push(event); },
     log: () => {},
@@ -424,6 +427,76 @@ test("final de runId DIFERENTE do armado → 0 sendNudge e flag desarmada", asyn
   h.watchdog.noteChat(chatEvent("final", finalWith("Agora o run armado."), "r1"));
   await Promise.resolve();
   assert.deepEqual(h.nudges, []);
+});
+
+// ── Fantasmas D — Desvio 1a, subtarefa 3: timer de hang (timeout duro sem eventos → abort + nudge) ──
+
+const startRun = (h: Harness, runId: string): void => {
+  // tool request que inicia o ciclo de hang do run (o tipo ChatActivityEvent não expõe agentId)
+  h.watchdog.noteActivity(reqWithId(runId, "exec", `cmd-${runId}`, `${runId}-c0`));
+};
+
+test("hang: run ativo SEM nenhum evento posterior + timeout disparado → exatamente 1 abortRun + 1 sendNudge", async () => {
+  const h = harness();
+  startRun(h, "rH");
+  assert.equal(h.scheduled.length, 1);
+  assert.equal(h.scheduled[0]!.ms, HANG_TIMEOUT_MS);
+  h.runScheduled(); // dispara o callback do hang (abort é fire-and-forget)
+  await flush();
+  // tool request não carrega agentId (contrato ChatActivityEvent) ⇒ payload mínimo correto:
+  assert.deepEqual(h.aborts, [{ sessionKey: KEY, runId: "rH" }]);
+  assert.deepEqual(h.nudges, [WATCHDOG_NUDGE_TEXT]);
+});
+
+test("hang: delta antes do timeout cancela o timer; atividade tool também; zero abort e zero nudge", () => {
+  // delta chegando ⇒ run vivo
+  const h1 = harness();
+  startRun(h1, "rD");
+  h1.watchdog.noteChat(chatEvent("delta", {}, "rD"));
+  assert.equal(h1.scheduled[0]?.cancelled, true);
+  h1.runScheduled();
+  assert.equal(h1.aborts.length, 0);
+  assert.equal(h1.nudges.length, 0);
+
+  // resultado de ferramenta (atividade posterior) ⇒ cancela o hang pendente; sem novo
+  // tool request não há novo ciclo de hang agendado — nada dispara.
+  const h2 = harness();
+  startRun(h2, "rT");
+  h2.watchdog.noteActivity(resultEvent("rT", 5_000));
+  assert.equal(h2.scheduled[0]?.cancelled, true);
+  assert.equal(h2.scheduled.filter((item) => !item.cancelled).length, 0);
+  h2.runScheduled();
+});
+
+test("hang: início de NOVO turno/runId invalida o timer antigo via epoch (sem abort/nudge obsoleto)", async () => {
+  const h = harness();
+  startRun(h, "rOld");
+  assert.equal(h.scheduled.length, 1);
+  const oldTimer = h.scheduled[0]!;
+  // tool request de um runId diferente ⇒ novo turno começou; epoch avança e agenda novo ciclo
+  startRun(h, "rNew");
+  assert.equal(oldTimer.cancelled, true); // cancelPending explícito derrubou o handle antigo
+  // callback órfão do timer antigo (mesmo se clearTimer não fosse respeitado): epoch divergente ⇒ nada dispara
+  oldTimer.fn();
+  await flush();
+  assert.deepEqual(h.aborts, []);
+  assert.deepEqual(h.nudges, []);
+  // só o timer vigente (do rNew) pode disparar — com sessionKey/runId corretos
+  h.runScheduled();
+  await flush();
+  assert.deepEqual(h.aborts, [{ sessionKey: KEY, runId: "rNew" }]);
+});
+
+test("hang: terminal do run (final/aborted/error) cancela o timer pendente", () => {
+  for (const state of ["final", "aborted"] as const) {
+    const h = harness();
+    startRun(h, `r-${state}`);
+    h.watchdog.noteChat(chatEvent(state, finalWith("Concluí."), `r-${state}`));
+    assert.equal(h.scheduled[0]?.cancelled, true);
+    h.runScheduled();
+    assert.equal(h.aborts.length, 0);
+    assert.equal(h.nudges.length, 0);
+  }
 });
 
 // ── Regressões dos bugs corrigidos (dedup de error, cancelamento de timers, cota, memória) ──

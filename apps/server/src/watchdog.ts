@@ -15,6 +15,10 @@
 //     - um final com sucesso zera o contador;
 //     - context_length/recusação NUNCA recebem continuação (não adianta);
 //     - rate_limit espera RESUME_DELAY_RATE_LIMIT_MS antes de tentar.
+//  3. TIMER DE HANG (Fantasmas D — Desvio 1a, subtarefa 3): run ativo SEM nenhum
+//     evento posterior dentro de HANG_TIMEOUT_MS → deps.abortRun + nudge de retomada.
+//     Qualquer delta ou atividade cancela o timer; um novo turno/runId invalida o
+//     timer obsoleto via epoch (reaproveita o mecanismo pendingResume/epoch).
 //
 // O watchdog é puro (dependências injetadas) para testar sem Gateway: `now`
 // e `timer` entram por parâmetro; ações (abort/send/evento) vêm em `deps`.
@@ -53,6 +57,14 @@ const SESSION_TTL_MS = 2 * 60 * 60_000;  // expira estado de sessões ociosas ap
 const SESSION_PRUNE_INTERVAL_MS = 10 * 60_000;
 const SESSION_MAX_ENTRIES = 500;
 const SILENT_FINAL_RE = /^(NO_REPLY|HEARTBEAT_OK)$/i;
+
+/**
+ * (Fantasmas D — Desvio 1a, subtarefa 3) Timeout duro do detector de hang: um run que
+ * fica ativo sem NENHUM evento posterior (delta/tool/error/final) por esta duração é
+ * tratado como travado → deps.abortRun + nudge de retomada. Constante local documentada:
+ * fora do WatchdogConfigSchema/contracts/UI por decisão registrada na estratégia da tarefa.
+ */
+export const HANG_TIMEOUT_MS = 5 * 60_000;
 
 export interface WatchdogDeps {
   abortRun: (input: { sessionKey: string; agentId?: string; runId?: string }) => Promise<void>;
@@ -99,6 +111,12 @@ interface SessionState {
   epoch: number;
   /** timer pendente de retomada após erro (cancelável) */
   pendingResume?: PendingTimer;
+  /** run ativo atualmente rastreado para o detector de hang (subtarefa 3) */
+  activeRunId?: string;
+  /** agentId do último evento observado na sessão (payload p/ abortRun/nudge do hang) */
+  lastAgentId?: string;
+  /** timer pendente do detector de hang, atrelado ao epoch vigente (subtarefa 3) */
+  pendingHang?: PendingTimer;
   /** última atividade observada na sessão (para limpeza de memória) */
   lastSeenAt: number;
 }
@@ -137,6 +155,8 @@ export class RunWatchdog {
 
   configure(config: Partial<WatchdogConfig>): void {
     this.config = { ...this.config, ...config };
+    // O desligamento da retomada por erro também derruba o timer de hang agendado
+    // (mesmo mecanismo pendingResume/pendingHang + epoch — subtarefa 3).
     if (!this.config.errorResumeEnabled) {
       for (const sessionKey of this.sessions.keys()) {
         this.cancelPending(sessionKey);
@@ -163,7 +183,11 @@ export class RunWatchdog {
     return this.sessions.get(sessionKey)?.loopFired.has(runId) ?? false;
   }
 
-  /** Cancela qualquer retomada agendada para esta sessão (ex.: usuário enviou mensagem ou clicou Parar). */
+  /**
+   * Cancela qualquer retomada/hang agendado para esta sessão e avança o epoch, invalidando
+   * timers obsoletos mesmo que o clearTimer não seja respeitado. Usado quando o usuário envia
+   * mensagem/clica Parar, em terminais do run e ao iniciar um novo turno.
+   */
   cancelPending(sessionKey: string): void {
     const state = this.sessions.get(sessionKey);
     if (!state) return;
@@ -171,6 +195,10 @@ export class RunWatchdog {
     if (state.pendingResume) {
       this.clearHandle(state.pendingResume.handle);
       state.pendingResume = undefined;
+    }
+    if (state.pendingHang) {
+      this.clearHandle(state.pendingHang.handle);
+      state.pendingHang = undefined;
     }
   }
 
@@ -200,6 +228,8 @@ export class RunWatchdog {
         contextTimes: [],
         suppressed: false,
         epoch: 0,
+        activeRunId: undefined,
+        pendingHang: undefined,
         lastSeenAt: now,
       };
       this.sessions.set(sessionKey, state);
@@ -215,14 +245,15 @@ export class RunWatchdog {
   private pruneSessions(now: number, keepSessionKey?: string): void {
     this.lastPruneAt = now;
     for (const [key, entry] of this.sessions) {
-      if (key === keepSessionKey || entry.pendingResume) continue;
+      // Sessões com timer pendente de resume OU de hang não são podadas.
+      if (key === keepSessionKey || entry.pendingResume || entry.pendingHang) continue;
       if (now - entry.lastSeenAt > SESSION_TTL_MS) {
         this.sessions.delete(key);
       }
     }
     if (this.sessions.size <= SESSION_MAX_ENTRIES) return;
     const candidates = [...this.sessions.entries()]
-      .filter(([key, entry]) => key !== keepSessionKey && !entry.pendingResume)
+      .filter(([key, entry]) => key !== keepSessionKey && !entry.pendingResume && !entry.pendingHang)
       .sort((a, b) => a[1].lastSeenAt - b[1].lastSeenAt);
     let excess = this.sessions.size - SESSION_MAX_ENTRIES;
     for (const [key] of candidates) {
@@ -249,6 +280,35 @@ export class RunWatchdog {
     }
   }
 
+  /**
+   * (Fantasmas D — Desvio 1a, subtarefa 3) Agenda o timer de hang para a sessão quando um
+   * run fica ativo. Qualquer delta/atividade posterior cancela; um novo turno/runId invalida
+   * o timer obsoleto via epoch (cancelPending + re-agendamento). Reusa pendingResume/epoch:
+   * o handle vive em `pendingHang` e é limpo pelos mesmos pontos de cancelamento.
+   */
+  private scheduleHang(state: SessionState, sessionKey: string): void {
+    // Guardião desligado (retomada por erro off) ⇒ sem timer de hang: não há como nudge/abort.
+    if (!this.config.errorResumeEnabled) return;
+    this.cancelPending(sessionKey); // avança epoch → invalida timers obsoletos deste ou de turnos anteriores
+    const scheduledEpoch = state.epoch;
+    const schedule = this.deps.timer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
+    const agentId = state.lastAgentId;
+    const runIdForAbort = state.activeRunId;
+    const handle = schedule(() => {
+      // Epoch diferente ⇒ um novo turno/run começou depois do agendamento: abort/nudge obsoleto.
+      if (state.pendingHang?.epoch === scheduledEpoch) {
+        state.pendingHang = undefined;
+      }
+      if (state.epoch !== scheduledEpoch || !this.config.errorResumeEnabled || state.suppressed) return;
+      // Hang duro SEM NENHUM evento posterior ao run ativo → abort + nudge de retomada.
+      void this.deps.abortRun({ sessionKey, ...(agentId ? { agentId } : {}), ...(runIdForAbort ? { runId: runIdForAbort } : {}) })
+        .catch((error: unknown) => this.deps.log("warn", "watchdog hang abort failed", { err: String(error), sessionKey }))
+        .then(() => this.deps.sendNudge({ sessionKey, ...(agentId ? { agentId } : {}), message: WATCHDOG_NUDGE_TEXT }))
+        .catch((error: unknown) => this.deps.log("warn", "watchdog hang nudge failed", { err: String(error), sessionKey }));
+    }, HANG_TIMEOUT_MS);
+    state.pendingHang = { handle, epoch: scheduledEpoch };
+  }
+
   private emit(event: WatchdogEvent): void {
     this.recentEvents.unshift(event);
     if (this.recentEvents.length > RECENT_RING) this.recentEvents.length = RECENT_RING;
@@ -263,9 +323,19 @@ export class RunWatchdog {
   noteActivity(event: ChatActivityEvent, now = Date.now()): void {
     const message = event.message;
     const state = this.state(event.sessionKey, now);
-    // Se uma ferramenta começou a rodar, já existe run ativo — cancela retomada pendente.
-    if (message.role === "tool" && message.status === "requested" && state.pendingResume) {
+    // Atividade posterior ⇒ o run está vivo: qualquer timer de hang agendado é cancelado
+    // (subtarefa 3). Reusa pendingResume/epoch via cancelPending. Um tool request com um
+    // NOVO runId sinaliza início de novo turno → agenda um novo ciclo de hang para ele.
+    if (state.pendingHang || message.role === "tool") {
+      // Qualquer atividade é sinal de run vivo ⇒ cancela resume/hang pendentes. O epoch
+      // avançado pelo cancelPending invalida callbacks órfãos de turnos anteriores mesmo
+      // se clearTimer não for respeitado; um tool request reagenda logo abaixo.
       this.cancelPending(event.sessionKey);
+    }
+    if (event.agentId) state.lastAgentId = event.agentId;
+    if (message.role === "tool" && message.status === "requested") {
+      state.activeRunId = event.runId;
+      this.scheduleHang(state, event.sessionKey);
     }
     // Xerife de contexto: mede os RESULTADOS de ferramenta (completed/error) do run.
     if (this.config.contextGuardEnabled && message.role === "tool" && (message.status === "completed" || message.status === "error")) {
@@ -368,12 +438,17 @@ export class RunWatchdog {
   noteChat(event: ChatEvent, now = Date.now()): void {
     const sessionKey = event.sessionKey;
     if (!sessionKey) return;
+    if (event.agentId) {
+      const existingState = this.sessions.get(sessionKey);
+      if (existingState) existingState.lastAgentId = event.agentId;
+    }
     if (event.state === "delta") {
-      // Caminho rápido O(1): só cancela se houver timer pendente nesta sessão.
+      // Caminho rápido O(1): delta é atividade do run ⇒ cancela resume E hang pendentes
+      // (subtarefa 3). Só mexe no estado quando há timer de verdade agendado.
       const existing = this.sessions.get(sessionKey);
       if (existing) {
         existing.lastSeenAt = now;
-        if (existing.pendingResume) this.cancelPending(sessionKey);
+        if (existing.pendingResume || existing.pendingHang) this.cancelPending(sessionKey);
       }
       return;
     }
@@ -381,7 +456,8 @@ export class RunWatchdog {
     const state = this.state(sessionKey, now);
 
     if (event.state === "aborted") {
-      this.cancelPending(sessionKey);
+      this.cancelPending(sessionKey); // terminal do run ⇒ mata resume E hang pendentes
+      state.activeRunId = undefined;
       // (Desvio 1a, subtarefa 2) capturar a flag ANTES de clearRunState apagá-la.
       const armedRunId = event.runId && state.loopFired.has(event.runId) ? event.runId : undefined;
       if (!armedRunId && event.runId && state.loopFired.size > 0) {
@@ -395,7 +471,8 @@ export class RunWatchdog {
     }
 
     if (event.state === "final") {
-      this.cancelPending(sessionKey);
+      this.cancelPending(sessionKey); // turno concluído ⇒ mata resume E hang pendentes
+      state.activeRunId = undefined;
       const contextStats = event.runId ? state.contextRuns.get(event.runId) : undefined;
       // (Desvio 1a, subtarefa 2) capturar a flag ANTES de clearRunState apagá-la.
       const armedRunId = event.runId && state.loopFired.has(event.runId) ? event.runId : undefined;
@@ -446,6 +523,7 @@ export class RunWatchdog {
     }
 
     // state === "error"
+    state.activeRunId = undefined; // erro encerra o ciclo de atividade do run
     const contextStats = event.runId ? state.contextRuns.get(event.runId) : undefined;
     this.clearRunState(state, event.runId);
     // Erro que chega DEPOIS do final do mesmo run = ruído de encerramento do
