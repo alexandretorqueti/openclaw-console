@@ -51,7 +51,11 @@ test("status killer/timeout/failed também contam como terminais", () => {
   assert.equal(isTerminalSessionStatus(undefined), false);
 });
 
-test("sem status terminal, hasActiveRun sem atividade há mais de 20min → fantasma", () => {
+test("default do cinto é 60 minutos", () => {
+  assert.equal(DEFAULT_STALE_RUN_MS, 60 * 60_000);
+});
+
+test("sem status terminal, hasActiveRun sem atividade há mais de 60min → fantasma", () => {
   const decision = resolveStaleRun(session({ updatedAt: NOW - 119 * MIN }), { now: NOW });
   assert.equal(decision.stale, true);
   assert.equal(decision.reason, "no-activity");

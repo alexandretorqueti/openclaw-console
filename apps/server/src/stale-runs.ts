@@ -21,13 +21,13 @@
 //     `updatedAt`) com mais de TERMINAL_RUN_GRACE_MS → run morto, sem dúvida.
 //   - `hasActiveRun` sem NENHUM sinal de vida (updatedAt/lastActivityAt) há mais
 //     de staleRunMs → run presumidamente morto (o Gateway derruba run ocioso
-//     bem antes disso; 20 min é folga larga).
+//     bem antes disso; 60 min é folga larga).
 // Sem timestamp algum o guarda NÃO opina (conservador): não inventa ociosidade.
 
 import type { Session } from "@alexandretorqueti/openclaw-console-contracts";
 
 /** Sessão sem sinal de vida há mais que isso deixa de ser "em execução". */
-export const DEFAULT_STALE_RUN_MS = 20 * 60_000;
+export const DEFAULT_STALE_RUN_MS = 60 * 60_000;
 /** Carência após o encerramento oficial antes de desmentir o hasActiveRun. */
 export const TERMINAL_RUN_GRACE_MS = 60_000;
 
