@@ -1,0 +1,163 @@
+import { describe, it, expect } from 'vitest';
+import {
+  loadAgentCache,
+  saveAgentCache,
+  upsertCachedSession,
+  removeCachedSession,
+  isCacheFresh,
+  setSessaoCacheStore,
+  mesclarSessoes,
+  removerSessaoPorKey,
+} from './sessionCache';
+import type { SessaoItem } from './schema';
+
+// Store em memória para testes (mesma interface do IndexedDB real).
+const criarMemoria = (): Map<string, unknown> => new Map();
+
+const baseSessao: SessaoItem = {
+  key: 'agent:main:dashboard:chat-01',
+  agentId: 'main',
+  title: 'Chat 01',
+  label: 'Chat 01',
+  state: 'idle',
+  archived: false,
+  pinned: false,
+  unread: false,
+  hasActiveRun: false,
+  contextPercent: 10,
+};
+
+describe('cache local das listas de sessões por agente', () => {
+  it('saveAgentCache + loadAgentCache fazem roundtrip do registro completo', async () => {
+    const mem = criarMemoria();
+    setSessaoCacheStore({
+      read: async (id) => mem.get(id),
+      write: async (id, entry) => { mem.set(id, entry); return true; },
+    });
+
+    const gravado = await saveAgentCache('ag-1', {
+      sessions: [baseSessao],
+      nextOffset: 50,
+      hasMore: true,
+    });
+    expect(gravado).toBe(true);
+
+    const lido = await loadAgentCache('ag-1');
+    expect(lido?.sessions).toHaveLength(1);
+    expect(lido?.nextOffset).toBe(50);
+    expect(lido?.hasMore).toBe(true);
+    expect(typeof lido?.savedAt).toBe('number');
+  });
+
+  it('loadAgentCache devolve null para agente sem cache', async () => {
+    setSessaoCacheStore({ read: async () => undefined, write: async () => true });
+    const lido = await loadAgentCache('ag-vazio');
+    expect(lido).toBeNull();
+  });
+
+  it('upsertCachedSession substitui sessão da mesma key e reordena por recência', async () => {
+    const mem = criarMemoria();
+    setSessaoCacheStore({
+      read: async (id) => mem.get(id),
+      write: async (id, entry) => { mem.set(id, entry); return true; },
+    });
+
+    await saveAgentCache('ag-up', {
+      sessions: [
+        { ...baseSessao, key: 'k-a', updatedAt: 100 },
+        { ...baseSessao, key: 'k-b', updatedAt: 200 },
+      ],
+    });
+
+    const ok = await upsertCachedSession('ag-up', {
+      ...baseSessao,
+      key: 'k-a',
+      title: 'Chat A atualizado',
+      updatedAt: 300,
+    });
+
+    expect(ok).toBe(true);
+    const lido = await loadAgentCache('ag-up');
+    expect(lido?.sessions).toHaveLength(2); // substituiu k-a em vez de duplicar
+    expect(lido?.sessions[0]?.key).toBe('k-a'); // mais recente primeiro após upsert
+    expect(lido?.sessions[0]?.title).toBe('Chat A atualizado');
+  });
+
+  it('removeCachedSession remove a sessão da key sem afetar as demais', async () => {
+    const mem = criarMemoria();
+    setSessaoCacheStore({
+      read: async (id) => mem.get(id),
+      write: async (id, entry) => { mem.set(id, entry); return true; },
+    });
+
+    await saveAgentCache('ag-rm', {
+      sessions: [
+        { ...baseSessao, key: 'k-x', updatedAt: 10 },
+        { ...baseSessao, key: 'k-y', updatedAt: 20 },
+      ],
+      nextOffset: 40,
+      hasMore: true,
+    });
+
+    const ok = await removeCachedSession('ag-rm', 'k-x');
+    expect(ok).toBe(true);
+    const lido = await loadAgentCache('ag-rm');
+    expect(lido?.sessions.map((s) => s.key)).toEqual(['k-y']); // só k-x saiu
+    expect(lido?.nextOffset).toBe(40); // metadados preservados após remoção
+    expect(lido?.hasMore).toBe(true);
+  });
+
+  it('isCacheFresh distingue registro dentro e fora do TTL', () => {
+    const fresco = { sessions: [baseSessao], savedAt: Date.now() };
+    const velho = { sessions: [baseSessao], savedAt: Date.now() - 120_000 };
+
+    expect(isCacheFresh(fresco)).toBe(true); // dentro do TTL padrão de 60s
+    expect(isCacheFresh(velho)).toBe(false); // fora da janela
+    expect(isCacheFresh(null)).toBe(false); // sem entrada nunca fresh
+    expect(isCacheFresh(velho, 300_000)).toBe(true); // TTL maior inclui o registro
+  });
+
+  it('payload corrompido vira cache perdido (null) na leitura', async () => {
+    setSessaoCacheStore({ read: async () => ({ sessions: [{ key: 'x' }] }), write: async () => true });
+    const lido = await loadAgentCache('ag-corrompido');
+    expect(lido).toBeNull(); // item inválido ⇒ registro inteiro descartado
+  });
+
+  it('sem IndexedDB o módulo não lança: leitura null e escrita no-op', async () => {
+    setSessaoCacheStore(null); // restaura o store padrão (no-op sem indexedDB no ambiente Node)
+
+    const lido = await loadAgentCache('ag-sem-idb');
+    expect(lido).toBeNull(); // sem IDB ⇒ cache perdido, nunca lança
+
+    const gravado = await saveAgentCache('ag-sem-idb', {
+      sessions: [baseSessao],
+    });
+    expect(gravado).toBe(false); // no-op sem IDB — nunca lança
+
+    const upsertOk = await upsertCachedSession('ag-sem-idb', baseSessao);
+    expect(upsertOk).toBe(false); // write no-op falha silenciosamente — nunca lança
+  });
+
+  it('mesclarSessoes substitui por key e ordena por recência', () => {
+    const antiga: SessaoItem = { ...baseSessao, key: 'k-1', updatedAt: 10 };
+    const novaVersao: SessaoItem = { ...baseSessao, key: 'k-1', updatedAt: 99, title: 'Nova' };
+    const outra: SessaoItem = { ...baseSessao, key: 'k-2', updatedAt: 50 };
+
+    const resultado = mesclarSessoes([antiga], [novaVersao, outra]);
+
+    expect(resultado).toHaveLength(2); // k-1 substituída em vez de duplicada
+    expect(resultado[0]?.key).toBe('k-1'); // mais recente primeiro (versão 99)
+    expect(resultado[0]?.title).toBe('Nova');
+  });
+
+  it('removerSessaoPorKey remove só a chave informada', () => {
+    const lista: SessaoItem[] = [
+      { ...baseSessao, key: 'a' },
+      { ...baseSessao, key: 'b' },
+      { ...baseSessao, key: 'c' },
+    ];
+
+    expect(removerSessaoPorKey(lista, 'b').map((s) => s.key)).toEqual(['a', 'c']);
+    expect(lista).toHaveLength(3); // entrada original intacta (função pura)
+  });
+});

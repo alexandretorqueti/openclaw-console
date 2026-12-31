@@ -20,6 +20,13 @@ import {
   type IndexedSessionTranscript,
   type SessionSearchMatch,
 } from './search';
+import {
+  isCacheFresh,
+  loadAgentCache,
+  removeCachedSession,
+  saveAgentCache,
+  upsertCachedSession,
+} from './sessionCache';
 
 type SessaoGrupo = 'CHATS' | 'TAREFAS' | 'GRUPOS' | 'SUBAGENTES' | 'HELPDESK';
 
@@ -146,13 +153,33 @@ export function SessaoListView({
         return;
       }
 
-      setCarregando(true);
       setErro(null);
-      setHasMore(false);
-      setNextOffset(0);
+
+      // Hidratação stale-while-revalidate a partir do cache local (IndexedDB).
+      const entry = await loadAgentCache(agente).catch(() => null); // nunca lança; redundância defensiva
+      if (!ativo) return;
+
+      let base: SessaoItem[] = [];
+
+      if (entry) {
+        // Cache presente: popula imediatamente, sem spinner bloqueante.
+        base = ordenarPorRecencia(entry.sessions);
+        setSessoes(base);
+        setHasMore(entry.hasMore ?? false);
+        setNextOffset(entry.nextOffset ?? 0);
+        onFirstSessionReadyRef.current?.(
+          agente,
+          pickFirstConversation(base),
+        );
+
+        if (isCacheFresh(entry)) return; // dentro do TTL: nada a buscar
+      } else {
+        // Sem cache: mantém exatamente o fluxo atual (spinner + páginas remotas).
+        setCarregando(true);
+      }
 
       try {
-        let acumuladas: SessaoItem[] = [];
+        let acumuladas = base; // acumula sobre cache/tela — revalidação não apaga a lista em exibição
         let offset = 0;
         let maisPaginas = true;
 
@@ -186,6 +213,13 @@ export function SessaoListView({
           offset = proxOffset;
           setHasMore(maisPaginas);
           setNextOffset(offset);
+
+          // Write-through por página concluída (cobre também a consolidação sem cache).
+          void saveAgentCache(agente, {
+            sessions: acumuladas,
+            nextOffset: offset,
+            hasMore: maisPaginas,
+          });
 
           const chatsCount = acumuladas.filter(
             (s) => classificarGrupo(s) === 'CHATS',
@@ -241,6 +275,13 @@ export function SessaoListView({
             : recebidas.length >= SESSIONS_PAGE_SIZE));
       setNextOffset(proxOffset);
       setHasMore(mais);
+
+      // Espelha a página consolidada no cache após merge (estado segue com update funcional acima).
+      void saveAgentCache(agente, {
+        sessions: mesclarSessoes(sessoes, recebidas),
+        nextOffset: proxOffset,
+        hasMore: mais,
+      });
     } catch (e) {
       console.error('[SessaoListView] carregar mais:', e);
     } finally {
@@ -409,6 +450,7 @@ export function SessaoListView({
             : item,
         ),
       );
+      void upsertCachedSession(agente, { ...sessao, label: nextLabel, title: nextLabel }); // espelha o rename no cache local (write-through)
       onSessionRenamed?.(sessao.key, nextLabel);
       cancelRename();
     } catch (e) {
@@ -460,6 +502,7 @@ export function SessaoListView({
 
       const restantes = sessoes.filter((item) => item.key !== sessao.key);
       setSessoes(restantes);
+      void removeCachedSession(agente, sessao.key); // espelha a exclusão no cache local (write-through)
       if (editingKey === sessao.key) cancelRename();
       onSessionDeleted?.(sessao.key, pickFirstConversation(restantes));
     } catch (e) {
@@ -732,7 +775,7 @@ const styles: Record<string, React.CSSProperties> = {
   },
   clearBtn: {
     display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-    padding: '2px', border: 'none', backgroundColor: 'transparent',
+    padding: '2px', border: 'none', outline: 'none', backgroundColor: 'transparent',
     color: '#71717a', cursor: 'pointer', flexShrink: 0,
   },
   searchProgress: {
@@ -751,7 +794,7 @@ const styles: Record<string, React.CSSProperties> = {
   grupo: { display: 'flex', flexDirection: 'column', gap: '2px' },
   grupoHeader: {
     display: 'flex', alignItems: 'center', gap: '6px', padding: '6px 4px',
-    backgroundColor: 'transparent', border: 'none', color: '#a1a1aa',
+    backgroundColor: 'transparent', border: 'none', outline: 'none', color: '#a1a1aa',
     fontSize: '11px', fontWeight: 600, letterSpacing: '0.04em', cursor: 'pointer',
   },
   grupoTitulo: { flex: 1, textAlign: 'left' },
@@ -767,11 +810,14 @@ const styles: Record<string, React.CSSProperties> = {
     minWidth: 0, overflow: 'hidden',
   },
   itemAtivo: {
-    backgroundColor: '#18181b', borderColor: '#27272a',
+    // 'border' completo (não só borderColor): ao deselecionar, o React troca o
+    // shorthand e a borda volta a 'transparent'. Usar só borderColor deixava
+    // border-width/style residuais sem cor -> currentColor = borda branca.
+    backgroundColor: '#18181b', border: '1px solid #27272a',
   },
   itemSelectBtn: {
     flex: 1, display: 'flex', flexDirection: 'column', gap: '3px',
-    padding: '7px 8px', border: 'none', backgroundColor: 'transparent',
+    padding: '7px 8px', border: 'none', outline: 'none', backgroundColor: 'transparent',
     fontSize: '13px', textAlign: 'left', cursor: 'pointer',
     minWidth: 0, overflow: 'hidden',
   },
@@ -782,7 +828,7 @@ const styles: Record<string, React.CSSProperties> = {
   actionBtn: {
     display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
     width: '22px', height: '22px', borderRadius: '4px',
-    border: 'none', backgroundColor: 'transparent',
+    border: 'none', outline: 'none', backgroundColor: 'transparent',
     color: '#a1a1aa', cursor: 'pointer', flexShrink: 0,
   },
   deleteBtn: {
