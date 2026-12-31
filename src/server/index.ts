@@ -26,6 +26,10 @@ import {
 // Rotas autenticadas por token de serviço próprio (OPENCLAW_CONSOLE_SERVICE_TOKEN), montadas ANTES do
 // proxy global para que não sejam engolidas pelo rewrite /api/*. Ver contrato no header de motor-sessions.ts.
 import { MotorSessionRegistry, annotateWatchdogManaged, installMotorSessionsRoutes } from './motor-sessions.ts';
+// (Fantasmas E — Desvio 1b, subtarefa 3) Criação/fork de sessão com campo opcional `managed` e registro explícito
+// da chave canônica no MotorSessionRegistry quando managed===true. Montadas ANTES do proxy /api/* para que as rotas
+// POST interceptem a criação/fork antes do rewrite PT→EN; sem o flag o comportamento é idêntico ao proxy existente.
+import { installMotorSessionCreateRoutes } from './motor-session-create.ts';
 
 const app = express();
 
@@ -70,6 +74,11 @@ installMotorSessionsRoutes(app, { registry: motorRegistry });
 
 app.get('/api/auth/check', handleAuthCheck);
 app.use(requireAuth);
+
+// --- criação/fork de sessões gerenciadas (/api/sessoes + /api/sessoes/fork) -----------------------
+// Rotas humanas como o resto do painel: ficam DEPOIS do requireAuth e ANTES do proxy /api/* (senão o rewrite
+// engoliria). Usam o MESMO motorRegistry das rotas de serviço — registro na criação quando managed===true.
+installMotorSessionCreateRoutes(app, { registry: motorRegistry });
 
 // --- rotas openclaw (únicos fontes; precisam vir ANTES do proxy genérico) -----
 // O middleware equivalente no dev-server do Vite foi REMOVIDO (task-p19-1406);
