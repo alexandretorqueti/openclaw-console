@@ -189,8 +189,11 @@ export function isMotorSessionKey(
   deps?: Pick<WatchdogDeps, "isManagedSessionKey"> | null,
 ): boolean {
   // Fonte preferencial: registro explícito injetado pelo runtime real (motor-sessions registry).
+  // Semântica de UNIÃO (registro ∪ regex): registro true decide imediatamente ("registro vence"
+  // quando pattern ausente); registro false NÃO cega o fallback — enquanto o registro não cobrir
+  // todas as chaves, o pattern transitório continua protegendo (spec da subtarefa 3).
   if (deps?.isManagedSessionKey && typeof deps.isManagedSessionKey === 'function') {
-    try { return Boolean(deps.isManagedSessionKey(key)); } catch { /* falha de injeção = não-managed */ }
+    try { if (deps.isManagedSessionKey(key)) return true; } catch { /* falha de injeção = ignorar fonte */ }
   }
 
   // Fallback transitório: apenas se pattern configurado E regex compila sem erro.
