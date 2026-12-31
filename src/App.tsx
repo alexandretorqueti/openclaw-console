@@ -28,9 +28,12 @@ import {
   loadPersistedRuns,
   mergeThinkingChunk,
   normalizeToolActivity,
+  parsePersistedRuns,
+  persistSessionRun,
   reconcilePendingWithHistory,
-  savePersistedRuns,
+  reconcileSessionsFromStorage,
   upsertLiveActivity,
+  type LiveActivityLike,
   type PendingUserMessage,
   type PersistedSessionRun,
 } from './features/enviar-mensagem/pendingMessages';
@@ -53,6 +56,8 @@ interface SessionRuntimeState {
   reloadKey: number;
   error: string | null;
   lastEventAt?: number;
+  lastTerminalAt?: number;
+  lastTerminalRunId?: string;
   lastHistoryMessageId?: string | null;
 }
 
@@ -89,21 +94,35 @@ function hydrateInitialStates(): Record<string, SessionRuntimeState> {
   return initial;
 }
 
-function toPersistedMap(
-  states: Record<string, SessionRuntimeState>,
-): Record<string, PersistedSessionRun> {
-  const now = Date.now();
-  const map: Record<string, PersistedSessionRun> = {};
-  for (const [sessionKey, state] of Object.entries(states)) {
-    if (state.pendingMessages.length === 0 && !state.processing) continue;
-    map[sessionKey] = {
-      pendingMessages: state.pendingMessages,
-      processing: state.processing,
-      startedAt: state.startedAt ?? now,
-      updatedAt: now,
-    };
-  }
-  return map;
+function isTerminalActivityStatus(item: LiveActivityLike | null): boolean {
+  if (!item) return false;
+  const status = (item.status ?? '').toLowerCase();
+  const phase = (item.phase ?? '').toLowerCase();
+  return (
+    status === 'done' ||
+    status === 'ok' ||
+    status === 'completed' ||
+    status === 'success' ||
+    status === 'error' ||
+    status === 'failed' ||
+    phase === 'end' ||
+    phase === 'result' ||
+    phase === 'done' ||
+    phase === 'error'
+  );
+}
+
+function toPersistedEntry(
+  state: SessionRuntimeState,
+  now: number = Date.now(),
+): PersistedSessionRun | null {
+  if (state.pendingMessages.length === 0 && !state.processing) return null;
+  return {
+    pendingMessages: state.pendingMessages,
+    processing: state.processing,
+    startedAt: state.startedAt ?? now,
+    updatedAt: now,
+  };
 }
 
 function normalizeTimestampMs(ts?: number): number | undefined {
@@ -174,7 +193,7 @@ export function App() {
         if (next === current) return prevMap;
         const nextMap = { ...prevMap, [sessionKey]: next };
         if (persist) {
-          savePersistedRuns(toPersistedMap(nextMap));
+          persistSessionRun(sessionKey, toPersistedEntry(next));
         }
         return nextMap;
       });
@@ -182,32 +201,38 @@ export function App() {
     [],
   );
 
-  // Sincroniza mensagens pendentes entre abas do mesmo navegador
+  // Sincroniza mensagens pendentes e estado processing entre abas do mesmo navegador
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
-      if (e.key !== PENDING_STORAGE_KEY) return;
-      const persisted = loadPersistedRuns();
-      setSessionStates((prevMap) => {
-        const nextMap = { ...prevMap };
-        for (const [key, run] of Object.entries(persisted)) {
-          const existing = nextMap[key] ?? createEmptySessionState();
-          nextMap[key] = {
-            ...existing,
-            pendingMessages: run.pendingMessages,
-            processing: existing.processing || run.processing,
-            startedAt: existing.startedAt ?? run.startedAt,
-          };
-        }
-        return nextMap;
-      });
+      if (e.key !== PENDING_STORAGE_KEY && e.key !== null) return;
+      const now = Date.now();
+      const previousPersisted =
+        e.key === PENDING_STORAGE_KEY ? parsePersistedRuns(e.oldValue, now) : {};
+      const currentPersisted =
+        e.key === PENDING_STORAGE_KEY ? parsePersistedRuns(e.newValue, now) : {};
+      setSessionStates((prevMap) =>
+        reconcileSessionsFromStorage(
+          prevMap,
+          previousPersisted,
+          currentPersisted,
+          createEmptySessionState,
+          now,
+        ),
+      );
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
   }, []);
 
   const verifyRemoteSessionStatus = useCallback(
-    async (sessionKey: string, targetAgentId: string, signal?: AbortSignal) => {
+    async (
+      sessionKey: string,
+      targetAgentId: string,
+      signal?: AbortSignal,
+      options?: { reloadIfStillActive?: boolean },
+    ) => {
       if (!sessionKey || !targetAgentId) return;
+      const requestStartedAt = Date.now();
       try {
         const params = new URLSearchParams({
           agentId: targetAgentId,
@@ -227,7 +252,22 @@ export function App() {
           sessionKey,
           (prev) => {
             if (match.hasActiveRun) {
-              if (prev.processing) return prev;
+              if (prev.processing) {
+                if (options?.reloadIfStillActive) {
+                  return {
+                    ...prev,
+                    reloadKey: prev.reloadKey + 1,
+                  };
+                }
+                return prev;
+              }
+              if (
+                prev.lastTerminalAt !== undefined &&
+                (prev.lastTerminalAt >= requestStartedAt ||
+                  now - prev.lastTerminalAt < 5000)
+              ) {
+                return prev;
+              }
               return {
                 ...prev,
                 processing: true,
@@ -240,7 +280,7 @@ export function App() {
 
             // Só limpa processing com base em hasActiveRun=false se não houve envio ou evento recente
             const recentEvent =
-              prev.lastEventAt !== undefined && now - prev.lastEventAt < 5000;
+              prev.lastEventAt !== undefined && now - prev.lastEventAt < 3500;
             const recentSend = prev.pendingMessages.some(
               (m) => now - m.sentAt < 5000,
             );
@@ -251,6 +291,9 @@ export function App() {
             return {
               ...prev,
               processing: false,
+              aborting: false,
+              activeRunId: undefined,
+              lastTerminalAt: now,
               startedAt: undefined,
               liveText: '',
               liveThinking: '',
@@ -258,7 +301,7 @@ export function App() {
               reloadKey: prev.reloadKey + 1,
             };
           },
-          true,
+          !match.hasActiveRun,
         );
       } catch {
         // Ignora abort ou falha temporária de rede na verificação auxiliar
@@ -290,22 +333,38 @@ export function App() {
 
       updateSessionState(
         sessionKey,
-        (prev) => ({
-          ...prev,
-          processing: true,
-          aborting: false,
-          activeRunId: ev.runId ?? prev.activeRunId,
-          startedAt: prev.startedAt ?? now,
-          lastEventAt: now,
-          liveText: replace ? delta : prev.liveText + delta,
-          liveThinking: thinkingChunk
-            ? mergeThinkingChunk(
-                prev.liveThinking,
-                thinkingChunk.chunk,
-                thinkingChunk.isDelta,
-              )
-            : prev.liveThinking,
-        }),
+        (prev) => {
+          if (
+            ev.runId &&
+            prev.lastTerminalRunId &&
+            ev.runId === prev.lastTerminalRunId
+          ) {
+            return prev;
+          }
+          if (ev.state === 'delta' && !delta && !thinkingChunk && !prev.processing) {
+            return prev;
+          }
+          return {
+            ...prev,
+            processing: true,
+            aborting: false,
+            activeRunId: ev.runId ?? prev.activeRunId,
+            lastTerminalRunId:
+              ev.runId && ev.runId !== prev.lastTerminalRunId
+                ? undefined
+                : prev.lastTerminalRunId,
+            startedAt: prev.startedAt ?? now,
+            lastEventAt: now,
+            liveText: replace ? delta : prev.liveText + delta,
+            liveThinking: thinkingChunk
+              ? mergeThinkingChunk(
+                  prev.liveThinking,
+                  thinkingChunk.chunk,
+                  thinkingChunk.isDelta,
+                )
+              : prev.liveThinking,
+          };
+        },
         false,
       );
     },
@@ -320,28 +379,49 @@ export function App() {
 
       const { chunk, isDelta, replace } = extractThinkingFromActivity(ev);
       const activityItem = normalizeToolActivity(ev);
+      if (!chunk && !activityItem) return;
 
       updateSessionState(
         sessionKey,
-        (prev) => ({
-          ...prev,
-          processing: true,
-          aborting: false,
-          activeRunId: ev.runId ?? prev.activeRunId,
-          startedAt: prev.startedAt ?? now,
-          lastEventAt: now,
-          liveThinking: chunk
-            ? replace
-              ? chunk
-              : mergeThinkingChunk(prev.liveThinking, chunk, isDelta)
-            : prev.liveThinking,
-          liveActivities: activityItem
-            ? upsertLiveActivity(
-                prev.liveActivities,
-                activityItem as LiveActivityEvent,
-              )
-            : prev.liveActivities,
-        }),
+        (prev) => {
+          if (
+            ev.runId &&
+            prev.lastTerminalRunId &&
+            ev.runId === prev.lastTerminalRunId
+          ) {
+            return prev;
+          }
+          if (
+            !prev.processing &&
+            !chunk &&
+            isTerminalActivityStatus(activityItem)
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            processing: true,
+            aborting: false,
+            activeRunId: ev.runId ?? prev.activeRunId,
+            lastTerminalRunId:
+              ev.runId && ev.runId !== prev.lastTerminalRunId
+                ? undefined
+                : prev.lastTerminalRunId,
+            startedAt: prev.startedAt ?? now,
+            lastEventAt: now,
+            liveThinking: chunk
+              ? replace
+                ? chunk
+                : mergeThinkingChunk(prev.liveThinking, chunk, isDelta)
+              : prev.liveThinking,
+            liveActivities: activityItem
+              ? upsertLiveActivity(
+                  prev.liveActivities,
+                  activityItem as LiveActivityEvent,
+                )
+              : prev.liveActivities,
+          };
+        },
         false,
       );
     },
@@ -377,6 +457,8 @@ export function App() {
             processing: false,
             aborting: false,
             activeRunId: undefined,
+            lastTerminalAt: now,
+            lastTerminalRunId: ev.runId ?? prev.activeRunId,
             startedAt: undefined,
             lastEventAt: now,
             liveText: '',
@@ -442,20 +524,13 @@ export function App() {
       const idleMs = Date.now() - (current.lastEventAt ?? 0);
       if (idleMs < 3500) return;
 
-      updateSessionState(targetKey, (prev) => ({
-        ...prev,
-        reloadKey: prev.reloadKey + 1,
-      }));
-      void verifyRemoteSessionStatus(targetKey, targetAgent);
+      void verifyRemoteSessionStatus(targetKey, targetAgent, undefined, {
+        reloadIfStillActive: true,
+      });
     }, 4000);
 
     return () => window.clearInterval(timer);
-  }, [
-    sessaoAtiva,
-    activeState.processing,
-    updateSessionState,
-    verifyRemoteSessionStatus,
-  ]);
+  }, [sessaoAtiva, activeState.processing, verifyRemoteSessionStatus]);
 
   const handleSelectSessao = useCallback(
     (sessao: SessaoItem) => {
@@ -464,7 +539,13 @@ export function App() {
       updateSessionState(
         sessao.key,
         (prev) => {
-          const shouldMarkProcessing = prev.processing || sessao.hasActiveRun;
+          const sessionSnapshotTs =
+            normalizeTimestampMs(sessao.lastActivityAt ?? sessao.updatedAt) ?? 0;
+          const terminalIsNewer =
+            prev.lastTerminalAt !== undefined &&
+            prev.lastTerminalAt >= sessionSnapshotTs;
+          const shouldMarkProcessing =
+            prev.processing || (sessao.hasActiveRun && !terminalIsNewer);
           return {
             ...prev,
             error: null,
@@ -584,6 +665,8 @@ export function App() {
             processing: false,
             aborting: false,
             activeRunId: undefined,
+            lastTerminalAt: now,
+            lastTerminalRunId: runId ?? prev.activeRunId,
             userAbortedAt: now,
             startedAt: undefined,
             lastEventAt: now,
@@ -912,6 +995,7 @@ export function App() {
                       liveThinking: '',
                       liveActivities: [],
                       processing: true,
+                      lastTerminalRunId: undefined,
                       startedAt: now,
                       pendingMessages: [
                         ...prev.pendingMessages,

@@ -7,7 +7,9 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "typecheck": "tsc -b",
+    "test": "vitest run"
   },
   "dependencies": {
     "@alexandretorqueti/openclaw-gateway-client": "file:vendor/openclaw-gateway-client",

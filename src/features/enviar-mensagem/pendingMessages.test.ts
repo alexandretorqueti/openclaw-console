@@ -4,11 +4,15 @@ import {
   loadPersistedRuns,
   mergeThinkingChunk,
   normalizeToolActivity,
+  parsePersistedRuns,
+  persistSessionRun,
   reconcilePendingWithHistory,
+  reconcileSessionsFromStorage,
   savePersistedRuns,
   upsertLiveActivity,
   type LiveActivityLike,
   type PendingUserMessage,
+  type SyncableSessionState,
 } from './pendingMessages';
 import { formatAttachmentSize } from './attachments';
 import {
@@ -284,5 +288,201 @@ describe('pendingMessages', () => {
     expect(formatAttachmentSize(512)).toBe('512 B');
     expect(formatAttachmentSize(2048)).toBe('2 KB');
     expect(formatAttachmentSize(2.5 * 1024 * 1024)).toBe('2.5 MB');
+  });
+
+  it('persistSessionRun atualiza apenas a chave alvo sem ressuscitar outra sessão encerrada', () => {
+    const storage = createMemoryStorage();
+    const now = 1_700_000_000_000;
+
+    savePersistedRuns(
+      {
+        A: {
+          pendingMessages: [],
+          processing: true,
+          startedAt: now - 5_000,
+          updatedAt: now - 5_000,
+        },
+        B: {
+          pendingMessages: [],
+          processing: true,
+          startedAt: now - 4_000,
+          updatedAt: now - 4_000,
+        },
+      },
+      storage,
+    );
+
+    expect(persistSessionRun('A', null, storage, now)).toBe(true);
+    expect(Object.keys(loadPersistedRuns(storage, now))).toEqual(['B']);
+
+    expect(persistSessionRun('B', null, storage, now)).toBe(true);
+    expect(loadPersistedRuns(storage, now)).toEqual({});
+
+    // Idempotente: chave já ausente não dispara nova escrita
+    expect(persistSessionRun('B', null, storage, now)).toBe(false);
+  });
+
+  it('reconcileSessionsFromStorage elimina loop ping-pong entre duas abas', () => {
+    const now = 1_700_000_010_000;
+    const makeEmpty = (): SyncableSessionState => ({
+      processing: false,
+      aborting: false,
+      liveText: '',
+      liveThinking: '',
+      liveActivities: [],
+      pendingMessages: [],
+    });
+
+    const oldRawAB = JSON.stringify({
+      A: {
+        pendingMessages: [{ id: 'pA', text: 'oi', sentAt: now - 8_000 }],
+        processing: true,
+        startedAt: now - 8_000,
+        updatedAt: now - 8_000,
+      },
+      B: {
+        pendingMessages: [{ id: 'pB', text: 'olá', sentAt: now - 7_000 }],
+        processing: true,
+        startedAt: now - 7_000,
+        updatedAt: now - 7_000,
+      },
+    });
+    const newRawB = JSON.stringify({
+      B: {
+        pendingMessages: [{ id: 'pB', text: 'olá', sentAt: now - 7_000 }],
+        processing: true,
+        startedAt: now - 7_000,
+        updatedAt: now - 7_000,
+      },
+    });
+
+    // Aba B tinha A e B ativos em memória; Aba A encerra A
+    const tabBState: Record<string, SyncableSessionState> = {
+      A: {
+        ...makeEmpty(),
+        processing: true,
+        startedAt: now - 8_000,
+        liveText: 'parcial',
+        pendingMessages: [{ id: 'pA', text: 'oi', sentAt: now - 8_000 }],
+      },
+      B: {
+        ...makeEmpty(),
+        processing: true,
+        startedAt: now - 7_000,
+        pendingMessages: [{ id: 'pB', text: 'olá', sentAt: now - 7_000 }],
+      },
+    };
+
+    const afterAClosed = reconcileSessionsFromStorage(
+      tabBState,
+      parsePersistedRuns(oldRawAB, now),
+      parsePersistedRuns(newRawB, now),
+      makeEmpty,
+      now,
+    );
+    expect(afterAClosed.A.processing).toBe(false);
+    expect(afterAClosed.A.liveText).toBe('');
+    expect(afterAClosed.A.pendingMessages).toEqual([]);
+    expect(afterAClosed.B.processing).toBe(true);
+
+    // Depois Aba B encerra B; Aba A recebe old={B} e new=null
+    const tabAState: Record<string, SyncableSessionState> = {
+      A: { ...makeEmpty(), processing: false, lastTerminalAt: now - 1_000 },
+      B: {
+        ...makeEmpty(),
+        processing: true,
+        startedAt: now - 7_000,
+        pendingMessages: [{ id: 'pB', text: 'olá', sentAt: now - 7_000 }],
+      },
+    };
+
+    const afterBClosed = reconcileSessionsFromStorage(
+      tabAState,
+      parsePersistedRuns(newRawB, now),
+      parsePersistedRuns(null, now),
+      makeEmpty,
+      now,
+    );
+    expect(afterBClosed.A.processing).toBe(false);
+    expect(afterBClosed.B.processing).toBe(false);
+    expect(afterBClosed.B.pendingMessages).toEqual([]);
+  });
+
+  it('reconcileSessionsFromStorage respeita lastTerminalAt mais recente que updatedAt', () => {
+    const now = 1_700_000_010_000;
+    const makeEmpty = (): SyncableSessionState => ({
+      processing: false,
+      aborting: false,
+      liveText: '',
+      liveThinking: '',
+      liveActivities: [],
+      pendingMessages: [],
+    });
+
+    const prevMap: Record<string, SyncableSessionState> = {
+      A: { ...makeEmpty(), processing: false, lastTerminalAt: 2000 },
+    };
+    const nextPersisted = {
+      A: {
+        pendingMessages: [],
+        processing: true,
+        startedAt: 1000,
+        updatedAt: 1500,
+      },
+    };
+
+    const result = reconcileSessionsFromStorage(
+      prevMap,
+      {},
+      nextPersisted,
+      makeEmpty,
+      now,
+    );
+    expect(result).toBe(prevMap);
+    expect(result.A.processing).toBe(false);
+  });
+
+  it('reconcileSessionsFromStorage não limpa sessão local que não estava em previousPersisted', () => {
+    const now = 1_700_000_010_000;
+    const makeEmpty = (): SyncableSessionState => ({
+      processing: false,
+      aborting: false,
+      liveText: '',
+      liveThinking: '',
+      liveActivities: [],
+      pendingMessages: [],
+    });
+
+    const prevMap: Record<string, SyncableSessionState> = {
+      A: {
+        ...makeEmpty(),
+        processing: true,
+        startedAt: now - 10_000,
+      },
+      C: {
+        ...makeEmpty(),
+        processing: true,
+        startedAt: now - 2_000,
+      },
+    };
+
+    const previousPersisted = {
+      A: {
+        pendingMessages: [],
+        processing: true,
+        startedAt: now - 10_000,
+        updatedAt: now - 10_000,
+      },
+    };
+
+    const result = reconcileSessionsFromStorage(
+      prevMap,
+      previousPersisted,
+      {},
+      makeEmpty,
+      now,
+    );
+    expect(result.A.processing).toBe(false);
+    expect(result.C.processing).toBe(true);
   });
 });

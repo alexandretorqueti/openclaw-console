@@ -1,9 +1,9 @@
 /**
  * openclaw-config-api.ts — helpers de config OpenClaw (canal/config).
- * COPIA FIEL do bloco de helpers de vite.config.ts (dev middleware).
- * Usado por src/server/index.ts (painel-bff). O vite.config.ts original segue intocado.
+ * Compartilhado entre src/server/routes-openclaw.ts (painel-bff) e vite.config.ts (dev).
+ * Mantém openclaw.json e openclaw-provider.env (OPENCLAW_CONFIG_JSON) sincronizados.
  */
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { promisify } from 'node:util';
 import {
@@ -11,13 +11,64 @@ import {
   type OpenClawConfigResponse,
   type OpenClawModelOption,
   type OpenClawProviderTimeout,
+  type UpdateOpenClawConfigRequest,
 } from '../features/configuracoes/schema.ts';
 import {
   buildChannelsOverviewFromRaw,
   type ChannelsOverviewResponse,
+  type UpdateChannelRequest,
 } from '../features/gerenciar-conexoes/schema.ts';
+import {
+  patchProviderEnvForChannel,
+  patchProviderEnvForOpenClawConfig,
+  resolveProviderEnvPath,
+} from './openclaw-provider-env.ts';
 
 export const execFileAsync = promisify(execFile);
+
+const ATOMIC_WRITE_ENV_SCRIPT = `
+const fs = require('node:fs');
+const path = require('node:path');
+const targetPath = process.argv[1];
+if (!targetPath) {
+  console.error('targetPath ausente');
+  process.exit(1);
+}
+const chunks = [];
+process.stdin.on('data', (chunk) => chunks.push(chunk));
+process.stdin.on('end', () => {
+  const content = Buffer.concat(chunks).toString('utf8');
+  if (!content.trim()) {
+    console.error('conteúdo vazio');
+    process.exit(1);
+  }
+  let origStat = null;
+  try {
+    origStat = fs.statSync(targetPath);
+  } catch {
+    origStat = null;
+  }
+  const dir = path.dirname(targetPath);
+  const tmpPath = path.join(dir, '.' + path.basename(targetPath) + '.tmp-' + process.pid + '-' + Date.now());
+  try {
+    const mode = origStat ? (origStat.mode & 0o777) : 0o664;
+    fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode });
+    if (origStat) {
+      try {
+        fs.chownSync(tmpPath, origStat.uid, origStat.gid);
+      } catch {
+        // segue mesmo se o FS não suportar chown
+      }
+      fs.chmodSync(tmpPath, mode);
+    }
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try { fs.unlinkSync(tmpPath); } catch {}
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  }
+});
+`;
 
 export function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -25,16 +76,9 @@ export function asRecord(value: unknown): Record<string, unknown> {
     : {};
 }
 
-export async function readOpenClawConfig(
-  containerName: string,
-): Promise<OpenClawConfigResponse> {
-  const { stdout } = await execFileAsync(
-    'docker',
-    ['exec', containerName, 'cat', '/data/.openclaw/openclaw.json'],
-    { maxBuffer: 8 * 1024 * 1024, timeout: 15_000 },
-  );
-
-  const root = asRecord(JSON.parse(stdout));
+export function parseOpenClawConfigFromRoot(
+  root: Record<string, unknown>,
+): OpenClawConfigResponse {
   const agentsDefaults = asRecord(asRecord(root.agents).defaults);
   const modelCfg = asRecord(agentsDefaults.model);
   const compactionCfg = asRecord(agentsDefaults.compaction);
@@ -170,6 +214,13 @@ export async function readOpenClawConfig(
   });
 }
 
+export async function readOpenClawConfig(
+  containerName: string,
+): Promise<OpenClawConfigResponse> {
+  const root = await readOpenClawRawJson(containerName);
+  return parseOpenClawConfigFromRoot(root);
+}
+
 export async function readRequestBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -219,4 +270,97 @@ export async function readChannelsOverview(
     readOpenClawRawJson(containerName),
   ]);
   return buildChannelsOverviewFromRaw(statusRaw, configRaw);
+}
+
+async function readProviderEnvRaw(
+  containerName: string,
+  envPath: string,
+): Promise<string> {
+  const { stdout } = await execFileAsync(
+    'docker',
+    ['exec', containerName, 'cat', envPath],
+    { maxBuffer: 8 * 1024 * 1024, timeout: 15_000 },
+  );
+  return stdout;
+}
+
+async function writeProviderEnvRaw(
+  containerName: string,
+  envPath: string,
+  content: string,
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(
+      'docker',
+      ['exec', '-i', containerName, 'node', '-e', ATOMIC_WRITE_ENV_SCRIPT, envPath],
+      { stdio: ['pipe', 'ignore', 'pipe'] },
+    );
+
+    const stderrChunks: Buffer[] = [];
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill('SIGTERM');
+      reject(new Error(`Timeout ao gravar ${envPath}`));
+    }, 15_000);
+
+    child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code === 0) {
+        resolve();
+      } else {
+        const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
+        reject(
+          new Error(
+            `Falha ao gravar ${envPath} (exit ${code ?? 'null'})${stderr ? `: ${stderr}` : ''}`,
+          ),
+        );
+      }
+    });
+
+    child.stdin.end(content, 'utf8');
+  });
+}
+
+export async function syncOpenClawConfigToProviderEnv(
+  containerName: string,
+  nextInput: UpdateOpenClawConfigRequest,
+  envPath = resolveProviderEnvPath(),
+): Promise<boolean> {
+  const rawEnv = await readProviderEnvRaw(containerName, envPath);
+  const { content, changed } = patchProviderEnvForOpenClawConfig(
+    rawEnv,
+    parseOpenClawConfigFromRoot,
+    nextInput,
+  );
+  if (!changed) return false;
+  await writeProviderEnvRaw(containerName, envPath, content);
+  return true;
+}
+
+export async function syncChannelConfigToProviderEnv(
+  containerName: string,
+  channelId: string,
+  nextInput: UpdateChannelRequest,
+  envPath = resolveProviderEnvPath(),
+): Promise<boolean> {
+  const rawEnv = await readProviderEnvRaw(containerName, envPath);
+  const { content, changed } = patchProviderEnvForChannel(
+    rawEnv,
+    channelId,
+    nextInput,
+  );
+  if (!changed) return false;
+  await writeProviderEnvRaw(containerName, envPath, content);
+  return true;
 }
