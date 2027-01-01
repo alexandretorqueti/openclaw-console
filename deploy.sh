@@ -59,6 +59,22 @@ load_env() {
 }
 load_env
 
+# --- Node/npm no PATH (shell não-interativo) ---------------------------------
+# O motor invoca este script via SSH NÃO-interativo (`bash -lc`); o nvm do host
+# só é carregado no .bashrc interativo, então npm/npx ficam fora do PATH e o
+# build morre com exit 127 ("npm: comando não encontrado"). Bootstrap explícito:
+if ! command -v npm >/dev/null 2>&1; then
+  export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
+  if [ -s "$NVM_DIR/nvm.sh" ]; then
+    # shellcheck disable=SC1091
+    . "$NVM_DIR/nvm.sh" >/dev/null 2>&1 || true
+  fi
+fi
+if ! command -v npm >/dev/null 2>&1; then
+  echo "[deploy] npm não encontrado no PATH mesmo após bootstrap do nvm (NVM_DIR=${NVM_DIR:-?}). Instale Node.js no host." >&2
+  exit 1
+fi
+
 # --- Config -----------------------------------------------------------------
 CONTAINER="openclaw-console-app"
 IMAGE_NAME="openclaw-console-app"
