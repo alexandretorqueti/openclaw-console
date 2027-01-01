@@ -107,6 +107,84 @@ describe('cache local das listas de sessões por agente', () => {
     expect(lido?.hasMore).toBe(true);
   });
 
+  it('upsertCachedSession sobre registro inexistente grava entrada não-fresca (força fetch remoto)', async () => {
+    const mem = criarMemoria();
+    setSessaoCacheStore({
+      read: async (id) => mem.get(id),
+      write: async (id, entry) => { mem.set(id, entry); return true; },
+    });
+
+    const ok = await upsertCachedSession('ag-frio', { ...baseSessao, key: 'k-nova' });
+    expect(ok).toBe(true);
+
+    const lido = await loadAgentCache('ag-frio');
+    expect(lido?.sessions.map((s) => s.key)).toEqual(['k-nova']); // sessão presente no registro
+    expect(isCacheFresh(lido)).toBe(false); // escrita parcial sem base nunca re-fresca o TTL
+  });
+
+  it('upsertCachedSession sobre registro existente preserva o savedAt anterior (não re-fresca)', async () => {
+    const mem = criarMemoria();
+    setSessaoCacheStore({
+      read: async (id) => mem.get(id),
+      write: async (id, entry) => { mem.set(id, entry); return true; },
+    });
+
+    const savedAtAntigo = Date.now() - 120_000; // registro fora do TTL (60s)
+    mem.set('ag-pres', {
+      sessions: [{ ...baseSessao, key: 'k-velha', updatedAt: 10 }],
+      nextOffset: 7,
+      hasMore: true,
+      savedAt: savedAtAntigo,
+    });
+
+    const ok = await upsertCachedSession('ag-pres', { ...baseSessao, key: 'k-nova', updatedAt: 20 });
+    expect(ok).toBe(true);
+
+    const lido = await loadAgentCache('ag-pres');
+    expect(lido?.savedAt).toBe(savedAtAntigo); // frescor original intocado pela escrita parcial
+    expect(lido?.nextOffset).toBe(7); // metadados do registro existente preservados
+    expect(lido?.hasMore).toBe(true);
+    expect(lido?.sessions.map((s) => s.key)).toEqual(['k-nova', 'k-velha']); // merge/order por recência mantidos
+    expect(isCacheFresh(lido)).toBe(false); // expirado continua expirado ⇒ fetch remoto não é pulado
+  });
+
+  it('removeCachedSession com registro existente preserva o savedAt (não re-fresca)', async () => {
+    const mem = criarMemoria();
+    setSessaoCacheStore({
+      read: async (id) => mem.get(id),
+      write: async (id, entry) => { mem.set(id, entry); return true; },
+    });
+
+    const savedAtAntigo = Date.now() - 120_000;
+    mem.set('ag-rm-pres', {
+      sessions: [
+        { ...baseSessao, key: 'k-x', updatedAt: 10 },
+        { ...baseSessao, key: 'k-y', updatedAt: 20 },
+      ],
+      savedAt: savedAtAntigo,
+    });
+
+    const ok = await removeCachedSession('ag-rm-pres', 'k-x');
+    expect(ok).toBe(true);
+    const lido = await loadAgentCache('ag-rm-pres');
+    expect(lido?.sessions.map((s) => s.key)).toEqual(['k-y']);
+    expect(lido?.savedAt).toBe(savedAtAntigo); // mesma regra de escrita parcial do upsert
+    expect(isCacheFresh(lido)).toBe(false);
+  });
+
+  it('removeCachedSession sem registro válido é no-op (não escreve nada)', async () => {
+    const mem = criarMemoria();
+    setSessaoCacheStore({
+      read: async (id) => mem.get(id),
+      write: async (id, entry) => { mem.set(id, entry); return true; },
+    });
+
+    const ok = await removeCachedSession('ag-rm-vazio', 'k-qualquer');
+    expect(ok).toBe(true); // contrato atual: sem registro ⇒ nada a remover, nunca falha
+    expect(mem.has('ag-rm-vazio')).toBe(false); // nenhuma escrita feita
+    expect(await loadAgentCache('ag-rm-vazio')).toBeNull();
+  });
+
   it('isCacheFresh distingue registro dentro e fora do TTL', () => {
     const fresco = { sessions: [baseSessao], savedAt: Date.now() };
     const velho = { sessions: [baseSessao], savedAt: Date.now() - 120_000 };
