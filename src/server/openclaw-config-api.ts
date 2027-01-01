@@ -13,12 +13,12 @@ import {
   type OpenClawModelOption,
   type OpenClawProviderTimeout,
   type UpdateOpenClawConfigRequest,
-} from '../features/configuracoes/schema.ts';
+} from '../features/settings/schema.ts';
 import {
   buildChannelsOverviewFromRaw,
   type ChannelsOverviewResponse,
   type UpdateChannelRequest,
-} from '../features/gerenciar-conexoes/schema.ts';
+} from '../features/manage-connections/schema.ts';
 import {
   patchProviderEnvForChannel,
   patchProviderEnvForOpenClawConfig,

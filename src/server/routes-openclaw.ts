@@ -17,8 +17,8 @@ import {
   syncChannelConfigToProviderEnv,
   syncOpenClawConfigToProviderEnv,
 } from './openclaw-config-api.ts';
-import { UpdateOpenClawConfigRequestSchema, buildOpenClawBatchUpdates } from '../features/configuracoes/schema.ts';
-import { ChannelIdSchema, UpdateChannelRequestSchema, buildChannelBatchUpdates } from '../features/gerenciar-conexoes/schema.ts';
+import { UpdateOpenClawConfigRequestSchema, buildOpenClawBatchUpdates } from '../features/settings/schema.ts';
+import { ChannelIdSchema, UpdateChannelRequestSchema, buildChannelBatchUpdates } from '../features/manage-connections/schema.ts';
 
 const containerName = process.env.OPENCLAW_CONTAINER_NAME?.trim() || 'openclaw';
 

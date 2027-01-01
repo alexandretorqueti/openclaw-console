@@ -104,6 +104,9 @@ installOpenClawRoutes(app);
 // --- proxy /api/* -> console antigo -------------------------------------------
 // Precisa vir ANTES de qualquer body parser para preservar o stream (SSE, uploads).
 app.use('/api', express.raw({ type: () => true, limit: '32mb' }), async (req, res) => {
+  // Alias de retrocompatibilidade: rotas antigas em PT-BR (/api/agentes, /api/sessoes)
+  // são reescritas para as canônicas em EN (/api/agents, /api/sessions). O frontend
+  // já fala só EN; isto permanece para URLs antigas salvas em favoritos/docs do console.
   const rewrittenPath = req.originalUrl
     .replace(/^\/api\/agentes/, '/api/agents')
     .replace(/^\/api\/sessoes/, '/api/sessions');

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { UpdateOpenClawConfigRequest } from '../features/configuracoes/schema.ts';
+import type { UpdateOpenClawConfigRequest } from '../features/settings/schema.ts';
 import { parseOpenClawConfigFromRoot } from './openclaw-config-api.ts';
 import {
   applyBatchUpdatesToObject,
