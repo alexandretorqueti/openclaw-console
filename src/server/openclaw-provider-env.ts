@@ -3,11 +3,11 @@ import {
   type ConfigBatchOp,
   type OpenClawConfigResponse,
   type UpdateOpenClawConfigRequest,
-} from '../features/configuracoes/schema.ts';
+} from '../features/settings/schema.ts';
 import {
   buildChannelBatchUpdates,
   type UpdateChannelRequest,
-} from '../features/gerenciar-conexoes/schema.ts';
+} from '../features/manage-connections/schema.ts';
 
 export const DEFAULT_PROVIDER_ENV_PATH =
   '/data/workspace/docker/openclaw/openclaw-provider.env';

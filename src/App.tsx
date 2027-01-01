@@ -1,25 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ConsoleLayout } from './layouts/ConsoleLayout';
-import { AgenteSelect } from './features/listar-agentes/AgenteSelect';
-import { SessaoListView } from './features/listar-sessoes/SessaoListView';
-import { HistoricoView } from './features/exibir-historico/HistoricoView';
-import { ComposerView } from './features/enviar-mensagem/ComposerView';
-import { ProvidersView } from './features/listar-providers/ProvidersView';
-import { AgentesView } from './features/manutencao-agentes/AgentesView';
-import { AgendamentosView } from './features/agendamentos/AgendamentosView';
-import { ConfiguracoesView } from './features/configuracoes/ConfiguracoesView';
-import { ConexoesView } from './features/gerenciar-conexoes/ConexoesView';
+import { AgentSelect } from './features/list-agents/AgentSelect';
+import { SessionListView } from './features/list-sessions/SessionListView';
+import { HistoryView } from './features/chat-history/HistoryView';
+import { ComposerView } from './features/send-message/ComposerView';
+import { ProvidersView } from './features/list-providers/ProvidersView';
+import { AgentsView } from './features/manage-agents/AgentsView';
+import { SchedulesView } from './features/schedules/SchedulesView';
+import { SettingsView } from './features/settings/SettingsView';
+import { ConnectionsView } from './features/manage-connections/ConnectionsView';
 import {
   NotificationBell,
   NotificationToast,
-} from './features/notificacoes-chat/NotificationCenter';
-import { useChatNotifications } from './features/notificacoes-chat/useChatNotifications';
+} from './features/chat-notifications/NotificationCenter';
+import { useChatNotifications } from './features/chat-notifications/useChatNotifications';
 import {
   ChatAbortRequestSchema,
   ChatAbortResponseSchema,
   ChatSendRequestSchema,
   ChatSendResponseSchema,
-} from './features/enviar-mensagem/schema';
+} from './features/send-message/schema';
 import {
   loadPersistedQueue,
   queueFinishRun,
@@ -29,11 +29,11 @@ import {
   queueResumableSessions,
   queueReturnToIdle,
   savePersistedQueue,
-} from './features/enviar-mensagem/messageQueue';
+} from './features/send-message/messageQueue';
 import {
   useChatStream,
   type LiveActivityEvent,
-} from './features/enviar-mensagem/useChatStream';
+} from './features/send-message/useChatStream';
 import {
   PENDING_STORAGE_KEY,
   extractThinkingFromActivity,
@@ -48,19 +48,19 @@ import {
   type LiveActivityLike,
   type PendingUserMessage,
   type PersistedSessionRun,
-} from './features/enviar-mensagem/pendingMessages';
-import type { ChatMessage } from './features/exibir-historico/schema';
+} from './features/send-message/pendingMessages';
+import type { ChatMessage } from './features/chat-history/schema';
 import {
-  ListarSessoesResponseSchema,
-  type SessaoItem,
-} from './features/listar-sessoes/schema';
+  ListSessionsResponseSchema,
+  type SessionItem,
+} from './features/list-sessions/schema';
 import {
   patchCachedSession,
   upsertCachedSession,
-} from './features/listar-sessoes/sessionCache';
+} from './features/list-sessions/sessionCache';
 
 // Callback do composition root p/ useChatNotifications: espelha no cache local as sessões marcadas como lidas.
-const handleSessoesMarcadasLidas = (items: Array<{ key: string; agentId: string }>) => {
+const handleSessionsMarkedRead = (items: Array<{ key: string; agentId: string }>) => {
   for (const item of items) {
     void patchCachedSession(item.agentId, item.key, { unread: false });
   }
@@ -163,7 +163,7 @@ function extractAgentId(
 }
 
 export function App() {
-  const [activeNav, setActiveNav] = useState('sessoes');
+  const [activeNav, setActiveNav] = useState('sessions');
   const [agentId, setAgentId] = useState('');
   const [autoSelectFirstForAgent, setAutoSelectFirstForAgent] = useState<
     string | null
@@ -173,7 +173,7 @@ export function App() {
   const [agentLastActivity, setAgentLastActivity] = useState<
     Record<string, number>
   >({});
-  const [sessaoAtiva, setSessaoAtiva] = useState<SessaoItem | null>(null);
+  const [activeSession, setActiveSession] = useState<SessionItem | null>(null);
   const [sessionStates, setSessionStates] = useState<
     Record<string, SessionRuntimeState>
   >(() => hydrateInitialStates());
@@ -187,8 +187,8 @@ export function App() {
     notifySessionEvent,
   } = useChatNotifications({
     activeNav,
-    activeSessionKey: sessaoAtiva?.key ?? null,
-    onSessoesMarcadasLidas: handleSessoesMarcadasLidas,
+    activeSessionKey: activeSession?.key ?? null,
+    onSessoesMarcadasLidas: handleSessionsMarkedRead,
   });
 
   const touchAgentActivity = useCallback((targetAgentId: string | undefined, ts: number) => {
@@ -263,9 +263,9 @@ export function App() {
           limit: '200',
           offset: '0',
         });
-        const res = await fetch(`/api/sessoes?${params.toString()}`, { signal });
+        const res = await fetch(`/api/sessions?${params.toString()}`, { signal });
         if (!res.ok) return;
-        const parsed = ListarSessoesResponseSchema.safeParse(await res.json());
+        const parsed = ListSessionsResponseSchema.safeParse(await res.json());
         if (!parsed.success) return;
 
         const match = parsed.data.sessions.find((s) => s.key === sessionKey);
@@ -343,10 +343,10 @@ export function App() {
   // para envio real; enquanto aguardam vivem apenas na fila. Sequencial por construção:
   // a máquina IDLE→SENDING→WAITING_RUN bloqueia novo disparo até o terminal atual.
   // Falha de envio → item volta à frente da fila, erro visível na sessão e flush parado.
-  const sessaoAtivaRef = useRef(sessaoAtiva);
+  const activeSessionRef = useRef(activeSession);
   useEffect(() => {
-    sessaoAtivaRef.current = sessaoAtiva;
-  }, [sessaoAtiva]);
+    activeSessionRef.current = activeSession;
+  }, [activeSession]);
 
   // Pausa por sessão do auto-flush (postdeploy-c5578f22): marcada quando o flush é
   // interrompido por falha de envio ou run terminando em erro; enquanto pausada,
@@ -405,8 +405,8 @@ export function App() {
       try {
         const body = ChatSendRequestSchema.parse({
           sessionKey,
-          ...(sessaoAtivaRef.current?.agentId
-            ? { agentId: sessaoAtivaRef.current.agentId }
+          ...(activeSessionRef.current?.agentId
+            ? { agentId: activeSessionRef.current.agentId }
             : {}),
           message: item.text,
           // Reusa o id do slot da fila como chave de idempotência deduplicável.
@@ -484,11 +484,11 @@ export function App() {
   // persistida + sessão ociosa → dispara sozinha. A janela curta dá chance ao
   // verifyRemoteSessionStatus/hidratação marcarem processing antes do primeiro disparo.
   useEffect(() => {
-    if (!sessaoAtiva?.key) return undefined;
-    const targetKey = sessaoAtiva.key;
+    if (!activeSession?.key) return undefined;
+    const targetKey = activeSession.key;
     const timer = window.setTimeout(() => maybeResumeQueuedFlush(targetKey), 900);
     return () => window.clearTimeout(timer);
-  }, [sessaoAtiva?.key, maybeResumeQueuedFlush]);
+  }, [activeSession?.key, maybeResumeQueuedFlush]);
 
   // Observa transição processing true→false por sessão (após sessionStatesRef sincronizar)
   // para disparar o auto-flush da fila persistida quando o run termina.
@@ -724,9 +724,9 @@ export function App() {
 
   // Verifica status remoto ao abrir/trocar de sessão
   useEffect(() => {
-    if (!sessaoAtiva) return;
+    if (!activeSession) return;
     const controller = new AbortController();
-    const { key, agentId: targetAgentId } = sessaoAtiva;
+    const { key, agentId: targetAgentId } = activeSession;
     const timer = window.setTimeout(() => {
       void verifyRemoteSessionStatus(key, targetAgentId, controller.signal);
     }, 0);
@@ -734,17 +734,17 @@ export function App() {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [sessaoAtiva, verifyRemoteSessionStatus]);
+  }, [activeSession, verifyRemoteSessionStatus]);
 
-  const activeState = sessaoAtiva
-    ? (sessionStates[sessaoAtiva.key] ?? EMPTY_SESSION_STATE)
+  const activeState = activeSession
+    ? (sessionStates[activeSession.key] ?? EMPTY_SESSION_STATE)
     : EMPTY_SESSION_STATE;
 
   // Polling leve de reconciliação apenas enquanto a sessão aberta está processando sem SSE recente
   useEffect(() => {
-    if (!sessaoAtiva || !activeState.processing) return;
-    const targetKey = sessaoAtiva.key;
-    const targetAgent = sessaoAtiva.agentId;
+    if (!activeSession || !activeState.processing) return;
+    const targetKey = activeSession.key;
+    const targetAgent = activeSession.agentId;
 
     const timer = window.setInterval(() => {
       const current = sessionStatesRef.current[targetKey];
@@ -758,22 +758,22 @@ export function App() {
     }, 4000);
 
     return () => window.clearInterval(timer);
-  }, [sessaoAtiva, activeState.processing, verifyRemoteSessionStatus]);
+  }, [activeSession, activeState.processing, verifyRemoteSessionStatus]);
 
-  const handleSelectSessao = useCallback(
-    (sessao: SessaoItem) => {
-      setSessaoAtiva(sessao);
+  const handleSelectSession = useCallback(
+    (session: SessionItem) => {
+      setActiveSession(session);
 
       updateSessionState(
-        sessao.key,
+        session.key,
         (prev) => {
           const sessionSnapshotTs =
-            normalizeTimestampMs(sessao.lastActivityAt ?? sessao.updatedAt) ?? 0;
+            normalizeTimestampMs(session.lastActivityAt ?? session.updatedAt) ?? 0;
           const terminalIsNewer =
             prev.lastTerminalAt !== undefined &&
             prev.lastTerminalAt >= sessionSnapshotTs;
           const shouldMarkProcessing =
-            prev.processing || (sessao.hasActiveRun && !terminalIsNewer);
+            prev.processing || (session.hasActiveRun && !terminalIsNewer);
           return {
             ...prev,
             error: null,
@@ -781,7 +781,7 @@ export function App() {
             startedAt: shouldMarkProcessing
               ? (prev.startedAt ??
                 normalizeTimestampMs(
-                  sessao.lastActivityAt ?? sessao.updatedAt,
+                  session.lastActivityAt ?? session.updatedAt,
                 ) ??
                 Date.now())
               : undefined,
@@ -966,7 +966,7 @@ export function App() {
           // para nunca deixar de incrementar sessionsVersion (fetch remoto no remount converge).
         }
         setSessionsVersion((v) => v + 1);
-        setSessaoAtiva({
+        setActiveSession({
           key: json.key,
           agentId,
           title: label,
@@ -989,10 +989,10 @@ export function App() {
       const targetAgent =
         extractAgentId(sessionKey, explicitAgentId) ?? agentId ?? 'main';
 
-      setActiveNav('sessoes');
+      setActiveNav('sessions');
       setAutoSelectFirstForAgent(null);
       setAgentId(targetAgent);
-      setSessaoAtiva((prev) =>
+      setActiveSession((prev) =>
         prev?.key === sessionKey
           ? prev
           : {
@@ -1014,13 +1014,13 @@ export function App() {
           limit: '200',
           offset: '0',
         });
-        const res = await fetch(`/api/sessoes?${params.toString()}`);
+        const res = await fetch(`/api/sessions?${params.toString()}`);
         if (!res.ok) return;
-        const parsed = ListarSessoesResponseSchema.safeParse(await res.json());
+        const parsed = ListSessionsResponseSchema.safeParse(await res.json());
         if (!parsed.success) return;
         const found = parsed.data.sessions.find((s) => s.key === sessionKey);
         if (found) {
-          setSessaoAtiva(found);
+          setActiveSession(found);
         }
       } catch {
         // Mantém a sessão mínima já aberta se a busca de metadados falhar
@@ -1033,26 +1033,26 @@ export function App() {
     (nextAgentId: string) => {
       if (!nextAgentId || nextAgentId === agentId) return;
       setAgentId(nextAgentId);
-      setSessaoAtiva(null);
+      setActiveSession(null);
       setAutoSelectFirstForAgent(nextAgentId);
     },
     [agentId],
   );
 
   const handleFirstSessionReady = useCallback(
-    (loadedAgentId: string, first: SessaoItem | null) => {
+    (loadedAgentId: string, first: SessionItem | null) => {
       if (autoSelectFirstForAgent !== loadedAgentId) return;
       setAutoSelectFirstForAgent(null);
       if (first) {
-        handleSelectSessao(first);
+        handleSelectSession(first);
       }
     },
-    [autoSelectFirstForAgent, handleSelectSessao],
+    [autoSelectFirstForAgent, handleSelectSession],
   );
 
   const handleSessionRenamed = useCallback(
     (sessionKey: string, label: string) => {
-      setSessaoAtiva((prev) =>
+      setActiveSession((prev) =>
         prev && prev.key === sessionKey
           ? { ...prev, label, title: label }
           : prev,
@@ -1062,39 +1062,39 @@ export function App() {
   );
 
   const handleSessionDeleted = useCallback(
-    (sessionKey: string, nextSession: SessaoItem | null) => {
-      if (sessaoAtiva?.key !== sessionKey) return;
+    (sessionKey: string, nextSession: SessionItem | null) => {
+      if (activeSession?.key !== sessionKey) return;
       if (nextSession) {
-        handleSelectSessao(nextSession);
+        handleSelectSession(nextSession);
       } else {
-        setSessaoAtiva(null);
+        setActiveSession(null);
       }
     },
-    [sessaoAtiva, handleSelectSessao],
+    [activeSession, handleSelectSession],
   );
 
   function handleModelChanged(modelRef: string) {
-    if (!sessaoAtiva) return;
+    if (!activeSession) return;
     const slash = modelRef.indexOf('/');
     const modelProvider = slash > 0 ? modelRef.slice(0, slash) : undefined;
     const model = slash > 0 ? modelRef.slice(slash + 1) : modelRef;
-    setSessaoAtiva((prev) =>
+    setActiveSession((prev) =>
       prev ? { ...prev, model, ...(modelProvider ? { modelProvider } : {}) } : prev,
     );
     // Write-through no cache: sem isso, trocar de agente/voltar/recarregar dentro
     // do TTL de 60s restaura a sessão com model/modelProvider antigos.
-    void patchCachedSession(sessaoAtiva.agentId, sessaoAtiva.key, {
+    void patchCachedSession(activeSession.agentId, activeSession.key, {
       model,
       ...(modelProvider !== undefined ? { modelProvider } : {}),
     });
   }
 
-  const currentModelRef = sessaoAtiva?.model
-    ? sessaoAtiva.model.includes('/')
-      ? sessaoAtiva.model
-      : sessaoAtiva.modelProvider
-        ? `${sessaoAtiva.modelProvider}/${sessaoAtiva.model}`
-        : sessaoAtiva.model
+  const currentModelRef = activeSession?.model
+    ? activeSession.model.includes('/')
+      ? activeSession.model
+      : activeSession.modelProvider
+        ? `${activeSession.modelProvider}/${activeSession.model}`
+        : activeSession.model
     : undefined;
 
   const composerProcessingLabel = activeState.liveText.trim()
@@ -1106,16 +1106,16 @@ export function App() {
   const pageTitle =
     activeNav === 'providers'
       ? 'Providers'
-      : activeNav === 'conexoes'
+      : activeNav === 'connections'
         ? 'Conexões'
-        : activeNav === 'agentes'
+        : activeNav === 'agents'
           ? 'Manutenção de Agentes'
-          : activeNav === 'agendamentos'
+          : activeNav === 'schedules'
             ? 'Agendamentos'
-            : activeNav === 'configuracoes'
+            : activeNav === 'settings'
               ? 'Configurações'
-              : activeNav === 'sessoes'
-                ? (sessaoAtiva ? sessaoAtiva.title : 'Sessões OpenClaw')
+              : activeNav === 'sessions'
+                ? (activeSession ? activeSession.title : 'Sessões OpenClaw')
                 : activeNav;
 
   return (
@@ -1146,7 +1146,7 @@ export function App() {
         />
       }
     >
-      {activeNav === 'sessoes' ? (
+      {activeNav === 'sessions' ? (
         <div
           style={{
             display: 'flex',
@@ -1167,27 +1167,27 @@ export function App() {
               overflowY: 'auto',
             }}
           >
-            <AgenteSelect
+            <AgentSelect
               key={agentsVersion}
               value={agentId}
               onChange={handleAgentSelectChange}
               recentActivity={agentLastActivity}
             />
             {agentId && (
-              <SessaoListView
+              <SessionListView
                 key={`${agentId}:${sessionsVersion}`}
-                agente={agentId}
-                selectedId={sessaoAtiva?.key}
-                onSelectSessao={handleSelectSessao}
+                agentId={agentId}
+                selectedId={activeSession?.key}
+                onSelectSession={handleSelectSession}
                 onFirstSessionReady={handleFirstSessionReady}
                 onSessionRenamed={handleSessionRenamed}
                 onSessionDeleted={handleSessionDeleted}
-                onNovoChat={() => void handleCreateNewChat()}
+                onNewChat={() => void handleCreateNewChat()}
               />
             )}
           </div>
 
-          {sessaoAtiva ? (
+          {activeSession ? (
             <div
               style={{
                 flex: 1,
@@ -1198,11 +1198,11 @@ export function App() {
                 gap: '8px',
               }}
             >
-              <HistoricoView
-                key={sessaoAtiva.key}
-                sessionKey={sessaoAtiva.key}
-                agentId={sessaoAtiva.agentId}
-                title={sessaoAtiva.label ?? sessaoAtiva.title}
+              <HistoryView
+                key={activeSession.key}
+                sessionKey={activeSession.key}
+                agentId={activeSession.agentId}
+                title={activeSession.label ?? activeSession.title}
                 liveText={activeState.liveText}
                 liveThinking={activeState.liveThinking}
                 liveActivities={activeState.liveActivities}
@@ -1211,7 +1211,7 @@ export function App() {
                 processingStartedAt={activeState.startedAt}
                 aborting={activeState.aborting}
                 onAbort={() => {
-                  void handleAbortSession(sessaoAtiva.key, sessaoAtiva.agentId);
+                  void handleAbortSession(activeSession.key, activeSession.agentId);
                 }}
                 reloadKey={activeState.reloadKey}
                 onHistoryLoaded={handleHistoryLoaded}
@@ -1230,14 +1230,14 @@ export function App() {
                 </div>
               )}
               <ComposerView
-                sessionKey={sessaoAtiva.key}
-                agentId={sessaoAtiva.agentId}
+                sessionKey={activeSession.key}
+                agentId={activeSession.agentId}
                 modelRef={currentModelRef}
                 processing={activeState.processing}
                 processingLabel={composerProcessingLabel}
                 aborting={activeState.aborting}
                 onAbort={() => {
-                  void handleAbortSession(sessaoAtiva.key, sessaoAtiva.agentId);
+                  void handleAbortSession(activeSession.key, activeSession.agentId);
                 }}
                 onModelChange={handleModelChanged}
                 onStartSend={(text, clientMessageId, targetSessionKey) => {
@@ -1245,7 +1245,7 @@ export function App() {
                   // falha pendente na fila, a retomada automática volta a valer.
                   unpauseQueueFlush(targetSessionKey);
                   const now = Date.now();
-                  touchAgentActivity(sessaoAtiva.agentId, now);
+                  touchAgentActivity(activeSession.agentId, now);
                   updateSessionState(
                     targetSessionKey,
                     (prev) => ({
@@ -1321,16 +1321,16 @@ export function App() {
             )
           }
         />
-      ) : activeNav === 'conexoes' ? (
-        <ConexoesView />
-      ) : activeNav === 'agentes' ? (
-        <AgentesView
+      ) : activeNav === 'connections' ? (
+        <ConnectionsView />
+      ) : activeNav === 'agents' ? (
+        <AgentsView
           onAgentsChanged={() => setAgentsVersion((v) => v + 1)}
         />
-      ) : activeNav === 'agendamentos' ? (
-        <AgendamentosView />
-      ) : activeNav === 'configuracoes' ? (
-        <ConfiguracoesView />
+      ) : activeNav === 'schedules' ? (
+        <SchedulesView />
+      ) : activeNav === 'settings' ? (
+        <SettingsView />
       ) : (
         <div style={{ color: '#a1a1aa', fontSize: '14px' }}>
           Em breve: fatia <strong>{activeNav}</strong>.
