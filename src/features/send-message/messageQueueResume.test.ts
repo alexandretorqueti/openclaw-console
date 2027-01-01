@@ -11,6 +11,7 @@ import {
   queueReturnToIdle,
   savePersistedQueue,
   type QueueMap,
+  type QueueRuntimeState,
 } from './messageQueue';
 
 const NOW = 1_700_000_000_000;
@@ -233,37 +234,125 @@ describe('queueResumableSessions — decisão pura de retomada do auto-flush', (
     ).toEqual([]); // pós-fix: [] | pré-fix (ramo alreadyIdle): ['s9'] — FALHA no código antigo
   });
 
-  it('sessão com erro/pausada após transição observada não vira retomável sem pausa aplicada', () => {
-    // Caminho real pós-falha (subtarefa 3): drainNextQueuedMessage falhou → catch seta
-    // error + processing:false; onTerminal(state='error') faz o mesmo. O contrato da função
-    // pura é "não está processing/aborting" — o gate de pausa vive em pausedQueueSessionsRef
-    // (App.tsx), fora desta função. Este caso trava a SEMÂNTICA do contrato para que uma
-    // mudança futura não volte a tornar sessões com erro retomaáveis automaticamente:
-    //
-    // - Sem pausa aplicada e COM transição processamento→ocioso (true→false), a chave É
-    //   devolvida: retorno NÃO pode virar disparo automático por si só — quem decide é o
-    //   chamador, que pula sessões pausadas antes de drena.
+  it('sessão com runtime.error não vira retomável mesmo em transição válida true→false (guarda de erro)', () => {
+    // Regressão REQ6 (loop de reenvio): no catch de falha de envio e em onTerminal com
+    // state='error', o chamador seta error + processing:false. Sem a guarda de erro dentro
+    // da função pura, o watcher detectaria a transição e re-dispararia POST /api/chat/send
+    // imediatamente (loop sem backoff) ou drenaria após run encerrado em erro.
     const map = seed('s1', 'm1');
+
+    // Transição válida (true→false) MAS erro presente → nunca retoma.
     expect(
       queueResumableSessions({
         previousStates: { s1: { processing: true, aborting: false } },
-        runtimeStates: { s1: { processing: false, aborting: false } },
+        runtimeStates: { s1: { processing: false, aborting: false, error: 'POST /api/chat/send falhou' } },
+        queueMap: map,
+        now: NOW,
+      }),
+    ).toEqual([]);
+
+    // Erro string vazio é tratado como ausência (contrato: error?: string | null; falsy não bloqueia).
+    expect(
+      queueResumableSessions({
+        previousStates: { s1: { processing: true, aborting: false } },
+        runtimeStates: { s1: { processing: false, aborting: false, error: '' } },
         queueMap: map,
         now: NOW,
       }),
     ).toEqual(['s1']);
 
-    // Sessão PAUSADA após falha/run em erro (catch/onTerminal da subtarefa 3): o estado
-    // efetivo pós-falha tem processamento ainda interrompido/mantido. Com transição
-    // observada + pausa aplicada, NENHUMA variante retorna a chave — sem essa guarda o
-    // watcher re-dispararia POST /api/chat/send imediatamente contra sessão com erro visível.
+    // error: null explícito (sem erro visível) + transição válida → retoma normalmente.
     expect(
       queueResumableSessions({
         previousStates: { s1: { processing: true, aborting: false } },
-        runtimeStates: { s1: { processing: true, aborting: false } }, // pausa mantém processamento travado até interação manual
+        runtimeStates: { s1: { processing: false, aborting: false, error: null } },
         queueMap: map,
         now: NOW,
       }),
-    ).toEqual([]); // pré-fix (sem guarda de pausa no chamador + alreadyIdle) devolvia ['s1'] → FALHA no código antigo
+    ).toEqual(['s1']);
+
+    // Caminho de mount (sem previousStates) também respeita a guarda de erro.
+    expect(
+      queueResumableSessions({
+        runtimeStates: { s1: { processing: false, aborting: false, error: 'run encerrado em erro' } },
+        queueMap: map,
+        now: NOW,
+      }),
+    ).toEqual([]);
+  });
+
+  it('mount inicial com prev===next (mesma referência de objeto) não retorna sessão alguma', () => {
+    // Regressão REQ6 (disparo em 0ms no primeiro mount): o watcher pode rodar com
+    // previousStates apontando para o MESMO objeto de runtimeStates. Com transição
+    // estrita isso nunca retorna chave — sessão ociosa + fila IDLE persistida não fura
+    // a janela de 900ms.
+    const map = seed('s1', 'm1', 'm2');
+    const states: Record<string, QueueRuntimeState> = { s1: { processing: false, aborting: false } };
+    expect(queueResumableSessions({ previousStates: states, runtimeStates: states, queueMap: map, now: NOW })).toEqual([]);
+  });
+
+  it('sessão já-ociosa com estado recriado (ex.: timer de reloadKey) não retoma sem transição', () => {
+    // Regressão REQ6 (re-disparo em updates incidentais): sessionStates sofre update
+    // (reloadKey/timer/SSE de outra sessão) e a sessão ociosa ganha um objeto NOBO de
+    // estado com os mesmos campos. `prev?.processing === true` é false → já-ociosa é
+    // sempre excluída (ramo alreadyIdle não existe mais).
+    const map = seed('s1', 'm1');
+    expect(
+      queueResumableSessions({
+        previousStates: { s1: { processing: false, aborting: false } },
+        runtimeStates: { s1: { processing: false, aborting: false } }, // objeto novo, mesmos valores
+        queueMap: map,
+        now: NOW + 60_000,
+      }),
+    ).toEqual([]);
+  });
+
+  it('REQ6 cadeia simulada com falha: erro após drenagem interrompe a cadeia (erro→parada)', () => {
+    // Drena m1 com sucesso inicial, depois o envio de m2 falha: o catch devolve o item à
+    // frente (queueReturnToIdle) e seta error + processing:false. O watcher NÃO pode
+    // re-disparar; a retomada só volta a ser possível quando o erro for limpo.
+    let map = seed('s1', 'm1', 'm2');
+
+    // Run inicial termina (true→false sem erro) → watcher retoma e drena m1.
+    let prev: Record<string, QueueRuntimeState> = { s1: { processing: true, aborting: false } };
+    let curr: Record<string, QueueRuntimeState> = { s1: { processing: false, aborting: false } };
+    expect(queueResumableSessions({ previousStates: prev, runtimeStates: curr, queueMap: map, now: NOW })).toEqual(['s1']);
+    const n1 = queueNext(map, 's1', NOW);
+    expect(n1.item?.id).toBe('m1');
+    map = queueMarkRunStarted(n1.map, 's1', NOW);
+    map = queueFinishRun(map, 's1', NOW); // m1 entregue
+
+    // Ciclo seguinte: run termina e o envio de m2 FALHA (catch: returnToIdle + error).
+    prev = curr;
+    curr = { s1: { processing: true, aborting: false } };
+    prev = curr;
+    const n2 = queueNext(map, 's1', NOW);
+    expect(n2.item?.id).toBe('m2');
+    map = queueReturnToIdle(n2.map, 's1', NOW); // item devolvido à frente, flush IDLE
+    curr = { s1: { processing: false, aborting: false, error: 'network down' } };
+
+    // Transição true→false haveria, mas o erro presente para a cadeia.
+    expect(queueFlushState(map, 's1')).toBe('IDLE');
+    expect(queuePending(map, 's1').map((i) => i.id)).toEqual(['m2']);
+    expect(queueResumableSessions({ previousStates: prev, runtimeStates: curr, queueMap: map, now: NOW })).toEqual([]);
+
+    // Usuário limpa o erro (Interação manual → error:null) + nova transição válida → retoma.
+    prev = { s1: { processing: true, aborting: false, error: null } };
+    curr = { s1: { processing: false, aborting: false, error: null } };
+    expect(queueResumableSessions({ previousStates: prev, runtimeStates: curr, queueMap: map, now: NOW })).toEqual(['s1']);
+  });
+
+  it('cadeia completa de drenagem final→próximo mantém semântica de transição estrita', () => {
+    // Regressão REQ6 (encadeamento): a cada onTerminal final bem-sucedido o chamador faz
+    // finishRun + processing:false; o watcher só retoma pelo ramo de transição verdadeira,
+    // e NUNCA por já-ociosia entre passos (prev/curr alternam 100% do tempo).
+    const map = seed('s1', 'm1', 'm2');
+    let prev: Record<string, QueueRuntimeState> = { s1: { processing: false, aborting: false } };
+    let curr: Record<string, QueueRuntimeState> = { s1: { processing: false, aborting: false } };
+    // Nenhum passo "ocioso→ocioso" (como timers de reloadKey entre renders) retorna chave.
+    expect(queueResumableSessions({ previousStates: prev, runtimeStates: curr, queueMap: map, now: NOW })).toEqual([]);
+    // Somente o cruzamento processing:true → false libera a drenagem.
+    prev = { s1: { processing: true, aborting: false } };
+    expect(queueResumableSessions({ previousStates: prev, runtimeStates: curr, queueMap: map, now: NOW })).toEqual(['s1']);
   });
 });
