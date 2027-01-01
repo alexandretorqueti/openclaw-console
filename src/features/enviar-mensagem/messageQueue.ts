@@ -235,9 +235,19 @@ export interface QueueResumableInput {
  *
  * Função pura: sem React, sem fetch e sem localStorage (o chamador passa o
  * mapa já carregado). Retorna chaves de sessão que:
- * - não estão `processing` nem `aborting` no estado atual (cruzaram de
- *   `processing: true` para `false` ou já estavam ociosas com fila consistente);
+ * - não estão `processing` nem `aborting` no estado atual; quando há histórico
+ *   anterior (`previousStates` definido), exige transição observada nesta janela
+ *   (`processing: true → false`) — a variante "já estava ocioso" só vale quando o
+ *   chamador NÃO fornece histórico (efeito de mount/reload);
  * - têm fila em flush `IDLE` com itens pendentes (`queuePending` não vazio).
+ *
+ * Motivo da remoção do ramo `alreadyIdle` no watcher reativo (subtarefa 3, tarefa
+ * postdeploy-b2215ca8): qualquer mudança incidental em runtime states com sessão
+ * ociosa + fila IDLE disparava drain imediato, contornando a guarda de mount
+ * (janela de 900ms + verifyRemoteSessionStatus/hidratação) e arriscando envio contra
+ * sessão com run ativo remoto. A retomada pós-mount/reload continua via efeito de
+ * 900ms, que chama esta função SEM `previousStates`. Decisão documentada aqui para
+ * não reintroduzir o bypass sem aprovação.
  */
 export function queueResumableSessions(input: QueueResumableInput): string[] {
   const { runtimeStates, previousStates, queueMap } = input;
@@ -252,8 +262,9 @@ export function queueResumableSessions(input: QueueResumableInput): string[] {
     if (previousStates) {
       const prev = previousStates[sessionKey];
       const becameIdle = Boolean(prev?.processing && !runtime?.processing);
-      const alreadyIdle = !prev?.processing && !runtime?.processing;
-      if (!becameIdle && !alreadyIdle) continue;
+      // Sem `alreadyIdle`: com histórico presente só transição real true→false retoma —
+      // ver doc da função (guarda anti-bypass do watcher).
+      if (!becameIdle) continue;
     }
 
     resumable.push(sessionKey);

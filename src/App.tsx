@@ -492,6 +492,11 @@ export function App() {
 
   // Observa transição processing true→false por sessão (após sessionStatesRef sincronizar)
   // para disparar o auto-flush da fila persistida quando o run termina.
+  // Gate de retomada: SEMPRE com previousStates → a função exige transição observada e o
+  // ramo "já estava ocioso" NÃO é aceito aqui; qualquer mudança incidental em runtime states
+  // não dispara POST automático. A retomada pós-mount/reload fica exclusivamente no efeito
+  // de 900ms acima (chama queueResumableSessions sem previousStates), preservando a janela
+  // que dá chance ao verifyRemoteSessionStatus/hidratação marcarem processing antes do primeiro envio.
   const prevStatesRef = useRef<Record<string, SessionRuntimeState>>(sessionStates);
   useEffect(() => {
     const prevMap = prevStatesRef.current;
@@ -694,9 +699,15 @@ export function App() {
         });
       }, 2200);
 
-      // Auto-flush pós-run terminal (subtarefa 3): consolida o slot em voo conforme o
-      // desfecho. Em 'error' o item volta à frente da fila interrompendo o flush sem perda;
-      // em final/aborted segue a cadeia via watcher de transição processing true→false.
+      // Auto-flush pós-run terminal (subtarefa 3): consolida o slot em voo conforme o desfecho.
+      // - 'final': encerra o run e mantém a cadeia automática — o watcher de transição
+      //   processing true→false drena o próximo item sem interação (requisito postdeploy-1414).
+      // - 'error': pausa o auto-flush desta sessão + devolve o item em voo à frente da fila;
+      //   com o fix de returnToIdle valendo para WAITING_RUN, nenhum disparo automático retoma:
+      //   só interação manual do usuário despausa (onStartSend → unpauseQueueFlush). Erro fica visível.
+      // - 'aborted': DECISÃO EXPLÍCITA — cai no ramo else e segue queueFinishRun, que descarta o
+      //   slot em voo SEM pausar nem devolver (mesmo comportamento anterior ao watcher reativo);
+      //   não mudar sem aprovação explícita. O watcher pode então retomar a cadeia para os itens restantes.
       const persistedAfterRun = loadPersistedQueue();
       if (persistedAfterRun[sessionKey]) {
         if (ev.state === 'error') {

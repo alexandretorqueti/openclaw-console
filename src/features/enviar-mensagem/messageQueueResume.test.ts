@@ -94,13 +94,23 @@ describe('queueResumableSessions — decisão pura de retomada do auto-flush', (
     ).toEqual([]);
   });
 
-  it('retorna a chave quando item foi devolvido à frente via queueReturnToIdle e sessão está ociosa', () => {
+  it('retorna a chave quando item foi devolvido à frente via queueReturnToIdle e sessão cruzou processing true→false', () => {
     let map = seed('s1', 'm1', 'm2');
     map = queueNext(map, 's1', NOW).map;
     map = queueReturnToIdle(map, 's1', NOW);
 
     expect(queueFlushState(map, 's1')).toBe('IDLE');
     expect(queuePending(map, 's1').map((i) => i.id)).toEqual(['m1', 'm2']);
+    // Com previousStates (caminho do watcher reativo): exige transição observada.
+    expect(
+      queueResumableSessions({
+        previousStates: { s1: { processing: true, aborting: false } },
+        runtimeStates: { s1: { processing: false, aborting: false } },
+        queueMap: map,
+        now: NOW,
+      }),
+    ).toEqual(['s1']);
+    // Sem previousStates (caminho do efeito de mount/900ms): retomada sem histórico.
     expect(
       queueResumableSessions({
         runtimeStates: { s1: { processing: false, aborting: false } },
@@ -155,5 +165,51 @@ describe('queueResumableSessions — decisão pura de retomada do auto-flush', (
 
     expect(delivered).toEqual(['m1', 'm2']);
     expect(map.s1).toBeUndefined();
+  });
+
+  it('não retorna a chave para sessão já ociosa SEM transição observada (guarda anti-bypass do watcher)', () => {
+    // Mount/reload com fila IDLE pendente e sessão ociosa: qualquer mudança incidental em
+    // sessionStates NÃO pode disparar drain imediato — isso bypassaria a janela de 900ms do
+    // mount e o verifyRemoteSessionStatus/hidratação (risco de enviar contra run ativo remoto).
+    const map = seed('s1', 'm1');
+
+    // Sessão nunca esteve no histórico anterior e está ociosa agora → não retomável pelo watcher.
+    expect(
+      queueResumableSessions({
+        previousStates: {},
+        runtimeStates: { s1: { processing: false, aborting: false } },
+        queueMap: map,
+        now: NOW,
+      }),
+    ).toEqual([]);
+
+    // Já estava ocioso antes E continua ocioso (sem processamento entre as renders) → não retoma.
+    expect(
+      queueResumableSessions({
+        previousStates: { s1: { processing: false, aborting: false } },
+        runtimeStates: { s1: { processing: false, aborting: false } },
+        queueMap: map,
+        now: NOW,
+      }),
+    ).toEqual([]);
+
+    // Qualquer outra chave nova/ociosa no mapa também não conta sem transição própria.
+    expect(
+      queueResumableSessions({
+        previousStates: { s2: { processing: true, aborting: false } },
+        runtimeStates: { s2: { processing: false, aborting: false }, s3: { processing: false, aborting: false } },
+        queueMap: map,
+        now: NOW,
+      }),
+    ).toEqual([]);
+
+    // O caminho legítimo de mount/reload (efeito de 900ms chama SEM previousStates) segue valendo.
+    expect(
+      queueResumableSessions({
+        runtimeStates: { s1: { processing: false, aborting: false } },
+        queueMap: map,
+        now: NOW,
+      }),
+    ).toEqual(['s1']);
   });
 });
