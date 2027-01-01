@@ -34,6 +34,7 @@ import {
   queuePending,
   queueRemove,
   savePersistedQueue,
+  subscribeQueueChanges,
   type QueueMap,
 } from './messageQueue';
 import {
@@ -114,6 +115,13 @@ export function ComposerView({
     setError: setAttachmentError,
   } = useAttachments();
   const [fila, setFila] = useState<QueueMap>(() => loadPersistedQueue());
+
+  useEffect(() => {
+    setFila(loadPersistedQueue());
+    return subscribeQueueChanges(() => {
+      setFila(loadPersistedQueue());
+    });
+  }, [sessionKey]);
 
   const ocupado = processing || enviando;
   // Itens enfileirados desta sessão (ordem FIFO), para o indicador de fila.
@@ -284,7 +292,7 @@ export function ComposerView({
     pendingAttachments: typeof attachmentItems,
   ) {
     const id = crypto.randomUUID();
-    const next = queueEnqueue(fila, sessionKey, {
+    const next = queueEnqueue(loadPersistedQueue(), sessionKey, {
       id,
       text: messageText,
       sentAt: Date.now(),
@@ -306,7 +314,7 @@ export function ComposerView({
   }
 
   function removerDaFila(id: string) {
-    const next = queueRemove(fila, sessionKey, id);
+    const next = queueRemove(loadPersistedQueue(), sessionKey, id);
     setFila(next);
     savePersistedQueue(next);
   }
