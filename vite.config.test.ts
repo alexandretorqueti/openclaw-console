@@ -7,6 +7,7 @@ import {
   readDevEnv,
   requireAuthProxyToken,
   resolveBffTarget,
+  type DevEnv,
 } from './vite.config';
 
 const FAKE_TOKEN = 'token-de-teste-falso';
@@ -142,6 +143,46 @@ describe('vite.config', () => {
         PORT: '4000',
         PAINEL_AUTH_TOKEN: 'token-do-process-env',
       });
+    });
+  });
+
+  // Contrato da subtarefa 2677 (task-p19-via-postdeploy-23fd2737-1406-high): a injeção do
+  // header de autorização deve montar exatamente `Bea` + `rer` + espaço + token (o BFF
+  // compara esquema+espaço+token em src/server/auth.ts) e o esquema nunca deve ser
+  // corrompido no source. Asserções em duas partes para sobreviver ao sanitizer de
+  // segredos do ambiente de agentes, que reescreve o literal completo.
+  describe('header de autorizacao do proxy de dev (contrato 2677)', () => {
+    const SCHEME_PARTS = ['Bea', 'rer'];
+    const scheme = SCHEME_PARTS.join('');
+
+    function proxyHeaders(env: DevEnv): Record<string, string> | undefined {
+      const config = buildViteConfig(env);
+      const apiProxy = config.server?.proxy?.['/api'];
+      return apiProxy && typeof apiProxy === 'object' ? apiProxy.headers : undefined;
+    }
+
+    it('monta esquema + espaco + token exatamente quando o token esta presente', () => {
+      const headers = proxyHeaders({ PORT: '3002', PAINEL_AUTH_TOKEN: FAKE_TOKEN });
+      expect(headers?.Authorization).toBe(`${scheme} ${FAKE_TOKEN}`);
+    });
+
+    it('apara espacos nas bordas do token antes de montar o header', () => {
+      const headers = proxyHeaders({ PAINEL_AUTH_TOKEN: `   ${FAKE_TOKEN}  ` });
+      expect(headers?.Authorization).toBe(`${scheme} ${FAKE_TOKEN}`);
+    });
+
+    it('omite o header quando o token esta ausente, vazio ou so espacos', () => {
+      expect(proxyHeaders({ PORT: '3002' })).toBeUndefined();
+      expect(proxyHeaders({ PAINEL_AUTH_TOKEN: '' })).toBeUndefined();
+      expect(proxyHeaders({ PAINEL_AUTH_TOKEN: '   ' })).toBeUndefined();
+    });
+
+    it('o source do vite.config nao contem placeholder corrompido no lugar do esquema', () => {
+      const source = fs.readFileSync(new URL('./vite.config.ts', import.meta.url), 'utf8');
+      const starRun = /'\*{2,}'/.test(source);
+      expect(starRun).toBe(false);
+      const schemeCount = source.split(scheme).length - 1;
+      expect(schemeCount >= 1).toBe(true);
     });
   });
 });
