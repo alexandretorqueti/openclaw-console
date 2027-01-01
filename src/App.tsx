@@ -348,7 +348,19 @@ export function App() {
     sessaoAtivaRef.current = sessaoAtiva;
   }, [sessaoAtiva]);
 
+  // Pausa por sessão do auto-flush (postdeploy-c5578f22): marcada quando o flush é
+  // interrompido por falha de envio ou run terminando em erro; enquanto pausada,
+  // NENHUM disparo automático toca a fila e o erro permanece visível (auto-drain nunca
+  // limpa `error`). Só interação explícita do usuário com a fila/envio manual despausa.
+  const pausedQueueSessionsRef = useRef(new Set<string>());
 
+  function pauseQueueFlush(sessionKey: string) {
+    pausedQueueSessionsRef.current.add(sessionKey);
+  }
+
+  function unpauseQueueFlush(sessionKey: string) {
+    pausedQueueSessionsRef.current.delete(sessionKey);
+  }
 
   /** Dispara UMA mensagem da fila pelo caminho de dispatch existente. */
   const drainNextQueuedMessage = useCallback(
@@ -430,7 +442,9 @@ export function App() {
         );
         return true;
       } catch (err) {
-        // Falha antes do run: devolve o item à frente da fila e interrompe o flush.
+        // Falha antes do run: pausa o auto-flush, devolve o item à frente da fila e mantém
+        // o erro visível — sem isso o watcher re-dispararia POST /api/chat/send em loop.
+        pauseQueueFlush(sessionKey);
         savePersistedQueue(queueReturnToIdle(loadPersistedQueue(), sessionKey));
         const msg = err instanceof Error ? err.message : String(err);
         updateSessionState(
@@ -453,10 +467,12 @@ export function App() {
     [touchAgentActivity, updateSessionState],
   );
 
-  /** Só retoma o flush se a sessão está de fato ociosa (sem run/abort em voo). */
+  /** Só retoma o flush se a sessão não está pausada e está de fato ociosa. */
   const maybeResumeQueuedFlush = useCallback(
     (sessionKey: string | null | undefined) => {
       if (!sessionKey) return;
+      // Sessão com auto-flush pausado (falha de envio/run em erro): interação manual é exigida.
+      if (pausedQueueSessionsRef.current.has(sessionKey)) return;
       const runtime = sessionStatesRef.current[sessionKey];
       if (runtime?.processing || runtime?.aborting) return;
       void drainNextQueuedMessage(sessionKey);
@@ -476,6 +492,11 @@ export function App() {
 
   // Observa transição processing true→false por sessão (após sessionStatesRef sincronizar)
   // para disparar o auto-flush da fila persistida quando o run termina.
+  // Gate de retomada: SEMPRE com previousStates → a função exige transição observada e o
+  // ramo "já estava ocioso" NÃO é aceito aqui; qualquer mudança incidental em runtime states
+  // não dispara POST automático. A retomada pós-mount/reload fica exclusivamente no efeito
+  // de 900ms acima (chama queueResumableSessions sem previousStates), preservando a janela
+  // que dá chance ao verifyRemoteSessionStatus/hidratação marcarem processing antes do primeiro envio.
   const prevStatesRef = useRef<Record<string, SessionRuntimeState>>(sessionStates);
   useEffect(() => {
     const prevMap = prevStatesRef.current;
@@ -488,6 +509,9 @@ export function App() {
       queueMap: persistedQueue,
     });
     for (const sessionKey of resumable) {
+      // Guarda anti-loop: sessões pausadas (falha de envio/run em erro) nunca são
+      // re-disparadas automaticamente — o usuário precisa interagir novamente.
+      if (pausedQueueSessionsRef.current.has(sessionKey)) continue;
       void drainNextQueuedMessage(sessionKey);
     }
   }, [sessionStates, drainNextQueuedMessage]);
@@ -675,13 +699,21 @@ export function App() {
         });
       }, 2200);
 
-      // Auto-flush pós-run terminal (subtarefa 3): consolida o slot em voo conforme o
-      // desfecho. Em 'error' o item volta à frente da fila interrompendo o flush sem perda;
-      // em final/aborted segue a cadeia via watcher de transição processing true→false.
+      // Auto-flush pós-run terminal (subtarefa 3): consolida o slot em voo conforme o desfecho.
+      // - 'final': encerra o run e mantém a cadeia automática — o watcher de transição
+      //   processing true→false drena o próximo item sem interação (requisito postdeploy-1414).
+      // - 'error': pausa o auto-flush desta sessão + devolve o item em voo à frente da fila;
+      //   com o fix de returnToIdle valendo para WAITING_RUN, nenhum disparo automático retoma:
+      //   só interação manual do usuário despausa (onStartSend → unpauseQueueFlush). Erro fica visível.
+      // - 'aborted': DECISÃO EXPLÍCITA — cai no ramo else e segue queueFinishRun, que descarta o
+      //   slot em voo SEM pausar nem devolver (mesmo comportamento anterior ao watcher reativo);
+      //   não mudar sem aprovação explícita. O watcher pode então retomar a cadeia para os itens restantes.
       const persistedAfterRun = loadPersistedQueue();
       if (persistedAfterRun[sessionKey]) {
         if (ev.state === 'error') {
-          // Run terminou em erro: devolve o item em voo à frente da fila e interrompe o flush.
+          // Run terminou em erro: pausa o auto-flush, devolve o item em voo à frente da
+          // fila e mantém o erro visível sem disparo automático adicional.
+          pauseQueueFlush(sessionKey);
           savePersistedQueue(queueReturnToIdle(loadPersistedQueue(), sessionKey));
         } else {
           savePersistedQueue(queueFinishRun(loadPersistedQueue(), sessionKey));
@@ -1209,6 +1241,9 @@ export function App() {
                 }}
                 onModelChange={handleModelChanged}
                 onStartSend={(text, clientMessageId, targetSessionKey) => {
+                  // Envio manual do usuário despausa o auto-flush da sessão: se havia
+                  // falha pendente na fila, a retomada automática volta a valer.
+                  unpauseQueueFlush(targetSessionKey);
                   const now = Date.now();
                   touchAgentActivity(sessaoAtiva.agentId, now);
                   updateSessionState(
