@@ -22,7 +22,32 @@ import {
 } from './schema';
 
 export const QUEUE_STORAGE_KEY = 'painel:chat-queue:v1';
+export const QUEUE_CHANGED_EVENT = 'painel:chat-queue-changed';
 export const QUEUE_TTL_MS = 30 * 60 * 1000;
+
+export type QueueChangeListener = (map: QueueMap) => void;
+
+const queueChangeListeners = new Set<QueueChangeListener>();
+
+/**
+ * Inscreve um ouvinte para ser notificado na mesma aba sempre que
+ * `savePersistedQueue` persistir uma alteração. Retorna a função de cancelamento.
+ */
+export function subscribeQueueChanges(listener: QueueChangeListener): () => void {
+  queueChangeListeners.add(listener);
+  return () => {
+    queueChangeListeners.delete(listener);
+  };
+}
+
+function emitQueueChanged(map: QueueMap): void {
+  for (const listener of queueChangeListeners) {
+    listener(map);
+  }
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new CustomEvent<QueueMap>(QUEUE_CHANGED_EVENT, { detail: map }));
+  }
+}
 
 export type QueueMap = Record<string, SessionQueue>;
 
@@ -331,6 +356,7 @@ export function savePersistedQueue(
     } else {
       store.setItem(QUEUE_STORAGE_KEY, JSON.stringify(compact));
     }
+    emitQueueChanged(compact);
   } catch {
     // Ignora falhas de cota ou modo privado
   }
