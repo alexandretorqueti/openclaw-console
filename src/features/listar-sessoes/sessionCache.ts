@@ -15,6 +15,10 @@ export interface AgentSessionCacheEntry {
   savedAt: number;
 }
 
+// Selo temporal que marca um registro como deliberadamente expirado (isCacheFresh sempre false).
+// Usado em escritas parciais sem registro válido anterior: o próximo loadAgentCache força fetch remoto.
+const SAVED_AT_EXPIRADO = 0;
+
 /** Store injetável atrás da camada IndexedDB (implementação real ou memória nos testes). */
 export interface SessaoCacheStore {
   read(agentId: string): Promise<unknown>;
@@ -206,13 +210,12 @@ export async function upsertCachedSession(
 ): Promise<boolean> {
   try {
     const atual = validarPayload(await resolverStore().read(agentId)); // lê-modifica-grava sempre sobre o registro persistido
-    const base: AgentSessionCacheEntry =
-      atual ?? { sessions: [], savedAt: Date.now() }; // sem registro válido ⇒ começa vazio (nunca assume entrada em memória)
-    const entry: AgentSessionCacheEntry = {
-      ...base,
-      sessions: mesclarSessoes(base.sessions, [sessao]), // merge por key reordenando por recência
-      savedAt: Date.now(),
-    };
+    // Escrita parcial NUNCA re-fresca o snapshot: com registro válido, preserva o savedAt original;
+    // sem registro válido, grava marcado como expirado (fetch remoto no próximo load, mesmo que o
+    // upsert conclua antes do remount — evita esconder as demais sessões do agente pelo TTL).
+    const entry: AgentSessionCacheEntry = atual
+      ? { ...atual, sessions: mesclarSessoes(atual.sessions, [sessao]) } // mesclarSessoes reordena por recência
+      : { sessions: [sessao], savedAt: SAVED_AT_EXPIRADO };
     return await resolverStore().write(agentId, entry);
   } catch (err) {
     console.warn('[session-cache] falha ao upsert de sessão no cache', err);
@@ -227,11 +230,11 @@ export async function removeCachedSession(
 ): Promise<boolean> {
   try {
     const atual = validarPayload(await resolverStore().read(agentId)); // lê-modifica-grava sempre sobre o registro persistido
-    if (!atual) return true; // sem registro válido ⇒ nada a remover (já é cache perdido)
+    if (!atual) return true; // sem registro válido ⇒ nada a escrever (no-op; mantém comportamento atual)
+    // Escrita parcial: preserva o savedAt original (não re-fresca o snapshot ao remover uma sessão).
     const entry: AgentSessionCacheEntry = {
       ...atual,
       sessions: removerSessaoPorKey(atual.sessions, key), // remove preservando nextOffset/hasMore/savedAt originais
-      savedAt: Date.now(),
     };
     return await resolverStore().write(agentId, entry);
   } catch (err) {
