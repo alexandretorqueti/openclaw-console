@@ -11,7 +11,7 @@ import {
   type Session,
   type SessionsResponse,
 } from "@alexandretorqueti/openclaw-console-contracts";
-import { isAbsolute, relative, resolve } from "node:path";
+import { basename, isAbsolute, relative, resolve } from "node:path";
 import { statSync } from "node:fs";
 import type { GatewayEventFrame } from "@alexandretorqueti/openclaw-gateway-client";
 
@@ -241,6 +241,68 @@ export function toMessageAttachment(ref: MediaRef): NonNullable<ChatMessage["att
     ...(ref.mimeType ? { mimeType: ref.mimeType } : {}),
   };
 }
+
+// task-p19-1432 (Anexo no chat): além do texto, o Gateway grava no registro do
+// usuário os campos estruturados `MediaPath`/`MediaPaths` (+ `MediaType`/
+// `MediaTypes`) apontando para o arquivo em `<state>/media/inbound/<arquivo>`.
+// Quando a mensagem chega sem referência `media://` no conteúdo (ex.: o próprio
+// console envia legenda fallback "(anexo)"; canais de mídia usam
+// "[User sent media without caption]"), nada virava attachment e a bolha
+// mostrava só a palavra. Este mapeamento aplica a mesma política de
+// `classifyMediaRef`: caminho sob a raiz inbound (sem travessia), mídia
+// image/* (tipo declarado ou extensão de imagem) e arquivo EXISTENTE em disco
+// — inexistente não vira attachment. Caminhos não-imagem (ex.: PDF) seguem
+// com o comportamento atual (texto preservado, nenhum anexo).
+const USER_MEDIA_PLACEHOLDERS = new Set(["(anexo)", "[User sent media without caption]"]);
+const MAX_MESSAGE_ATTACHMENTS = 8; // ChatMessageSchema.attachments.max(8)
+
+function userInboundMediaAttachments(
+  row: Record<string, unknown>,
+  nested: Record<string, unknown>,
+): NonNullable<ChatMessage["attachments"]> {
+  const rawPaths: unknown[] = Array.isArray(row.MediaPaths) ? row.MediaPaths
+    : Array.isArray(nested.MediaPaths) ? nested.MediaPaths
+    : [row.MediaPath ?? nested.MediaPath];
+  if (rawPaths.length === 0) return [];
+  const rawTypes: unknown[] = Array.isArray(row.MediaTypes) ? row.MediaTypes
+    : Array.isArray(nested.MediaTypes) ? nested.MediaTypes
+    : [];
+  const fallbackType = text(row.MediaType) ?? text(nested.MediaType);
+  const inboundRoot = resolve(mediaStoreRoot(), "inbound");
+  const out: NonNullable<ChatMessage["attachments"]> = [];
+  const seen = new Set<string>();
+  rawPaths.forEach((rawPath, index) => {
+    if (typeof rawPath !== "string" || !rawPath.trim()) return;
+    const candidate = isAbsolute(rawPath)
+      ? resolve(rawPath)
+      // Caminhos sandbox-relative (ex.: `media/inbound/<arquivo>` do staging
+      // de ferramentas) só valem quando terminam em inbound/<arquivo>.
+      : /(?:^|\/)media\/inbound\/[^/]+$/.test(rawPath)
+        ? resolve(inboundRoot, basename(rawPath))
+        : undefined;
+    if (!candidate) return;
+    const rel = relative(inboundRoot, candidate);
+    if (!rel || rel.startsWith("..") || isAbsolute(rel) || rel.includes("/")) return;
+    const type = (typeof rawTypes[index] === "string" ? rawTypes[index] : undefined)
+      ?? (rawPaths.length === 1 ? fallbackType : undefined);
+    const mimeType = type?.trim();
+    const dot = rel.lastIndexOf(".");
+    const imageByExt = dot > 0 && MEDIA_IMAGE_EXTS.has(rel.slice(dot).toLowerCase());
+    if (mimeType && !/^image\//i.test(mimeType)) return;
+    if (!mimeType && !imageByExt) return;
+    if (!mediaFileExists(resolve(inboundRoot, rel))) return;
+    if (seen.has(rel)) return;
+    seen.add(rel);
+    out.push({
+      kind: "image",
+      url: absoluteMediaUrl(`/api/media/inbound/${encodeURIComponent(rel)}`),
+      source: rel,
+      ...(mimeType ? { mimeType } : {}),
+    });
+  });
+  return out;
+}
+
 function toolCalls(value: unknown): Array<{ name: string; input?: string }> {
   if (!Array.isArray(value)) return [];
   return value.flatMap((part) => {
@@ -396,6 +458,25 @@ export function normalizeMessage(value: unknown): ChatMessage | undefined {
   const mediaRefs = extractMediaRefs(body);
   const attachments = mediaRefs.filter((ref) => ref.exists !== false).map(toMessageAttachment);
   if (role === "assistant" && mediaRefs.length > 0) content = stripConvertedMediaRefs(content, mediaRefs);
+  if (role === "user") {
+    // Mescla os attachments estruturados de mídia do usuário com os refs já
+    // extraídos do conteúdo, deduplicando por url/source e respeitando o teto
+    // de 8 do schema. Quando o placeholder de legenda some em favor da imagem,
+    // a bolha mostra o anexo (precedente: OVERSIZED_PLACEHOLDER no painel).
+    const inboundAttachments = userInboundMediaAttachments(row, nested);
+    if (inboundAttachments.length > 0) {
+      const seenSources = new Set(attachments.map((attachment) => attachment.source));
+      const seenUrls = new Set(attachments.map((attachment) => attachment.url));
+      for (const attachment of inboundAttachments) {
+        if (seenSources.has(attachment.source) || seenUrls.has(attachment.url)) continue;
+        seenSources.add(attachment.source);
+        seenUrls.add(attachment.url);
+        attachments.push(attachment);
+      }
+      if (attachments.length > MAX_MESSAGE_ATTACHMENTS) attachments.splice(MAX_MESSAGE_ATTACHMENTS);
+      if (USER_MEDIA_PLACEHOLDERS.has(content.trim())) content = "";
+    }
+  }
   const createdAt = timestamp(row.timestamp) ?? timestamp(row.createdAt) ?? timestamp(row.ts);
   const parsed = ChatMessageSchema.safeParse({
     id,

@@ -622,3 +622,167 @@ test("erro sem stopReason=length mantém unknown/ausente", () => {
   const kind = (out as { errorKind?: string }).errorKind;
   assert.ok(kind === undefined || kind === "unknown");
 });
+
+// task-p19-1432 — MediaPath(s) do registro do usuário no chat.history viram
+// attachments de imagem (anexo visível no chat, não a palavra "(anexo)").
+function inboundMediaRootWith(...files: string[]): string {
+  return mediaRootWith(...files.map((file) => join("inbound", file)));
+}
+
+test("user MediaPath field becomes an image attachment when the inbound file exists", () => {
+  const previous = process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+  const root = inboundMediaRootWith("foto-01.jpg");
+  process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = root;
+  try {
+    const msg = normalizeMessage({
+      id: "m-mp-1",
+      role: "user",
+      content: "olha essa foto",
+      MediaPath: `${root}/media/inbound/foto-01.jpg`,
+      MediaType: "image/jpeg",
+    });
+    assert.ok(msg);
+    assert.equal(msg.content, "olha essa foto");
+    assert.equal(msg.attachments?.length, 1);
+    assert.equal(msg.attachments?.[0]?.kind, "image");
+    assert.equal(msg.attachments?.[0]?.url, "/api/media/inbound/foto-01.jpg");
+    assert.equal(msg.attachments?.[0]?.source, "foto-01.jpg");
+    assert.equal(msg.attachments?.[0]?.mimeType, "image/jpeg");
+  } finally {
+    if (previous === undefined) delete process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+    else process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = previous;
+  }
+});
+
+test("user MediaPaths list maps every existing image (parallel MediaTypes)", () => {
+  const previous = process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+  const root = inboundMediaRootWith("a.png", "b.webp");
+  process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = root;
+  try {
+    const msg = normalizeMessage({
+      id: "m-mp-2",
+      role: "user",
+      content: "duas imagens",
+      MediaPaths: [
+        `${root}/media/inbound/a.png`,
+        `${root}/media/inbound/b.webp`,
+      ],
+      MediaTypes: ["image/png", "image/webp"],
+    });
+    assert.ok(msg);
+    assert.deepEqual(msg.attachments?.map((a) => a.source), ["a.png", "b.webp"]);
+    assert.equal(msg.attachments?.[0]?.mimeType, "image/png");
+    assert.equal(msg.attachments?.[1]?.url, "/api/media/inbound/b.webp");
+  } finally {
+    if (previous === undefined) delete process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+    else process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = previous;
+  }
+});
+
+test("user MediaPath without the file on disk does not create an attachment", () => {
+  const previous = process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+  const root = inboundMediaRootWith();
+  process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = root;
+  try {
+    const msg = normalizeMessage({
+      id: "m-mp-3",
+      role: "user",
+      content: "fantasma",
+      MediaPath: `${root}/media/inbound/sumiu.jpg`,
+      MediaType: "image/jpeg",
+    });
+    assert.ok(msg);
+    assert.equal(msg.attachments, undefined);
+    assert.equal(msg.content, "fantasma");
+  } finally {
+    if (previous === undefined) delete process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+    else process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = previous;
+  }
+});
+
+test("user MediaPath duplicates an existing media://inbound ref in content (dedupe by source)", () => {
+  const previous = process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+  const root = inboundMediaRootWith("dup.png");
+  process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = root;
+  try {
+    const msg = normalizeMessage({
+      id: "m-mp-4",
+      role: "user",
+      content: "MEDIA:media://inbound/dup.png",
+      MediaPath: `${root}/media/inbound/dup.png`,
+      MediaType: "image/png",
+    });
+    assert.ok(msg);
+    assert.equal(msg.attachments?.length, 1);
+    assert.equal(msg.attachments?.[0]?.source, "dup.png");
+  } finally {
+    if (previous === undefined) delete process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+    else process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = previous;
+  }
+});
+
+test("non-image user MediaPaths (pdf) keep the current behavior: no attachment", () => {
+  const previous = process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+  const root = inboundMediaRootWith("doc.pdf");
+  process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = root;
+  try {
+    const msg = normalizeMessage({
+      id: "m-mp-5",
+      role: "user",
+      content: "segue o contrato",
+      MediaPaths: [`${root}/media/inbound/doc.pdf`],
+      MediaTypes: ["application/pdf"],
+    });
+    assert.ok(msg);
+    assert.equal(msg.attachments, undefined);
+    assert.equal(msg.content, "segue o contrato");
+  } finally {
+    if (previous === undefined) delete process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+    else process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = previous;
+  }
+});
+
+test("(anexo) placeholder disappears once the MediaPath becomes an attachment", () => {
+  const previous = process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+  const root = inboundMediaRootWith("shot.png");
+  process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = root;
+  try {
+    const msg = normalizeMessage({
+      id: "m-mp-6",
+      role: "user",
+      content: "(anexo)",
+      MediaPath: `${root}/media/inbound/shot.png`,
+      MediaType: "image/png",
+    });
+    assert.ok(msg);
+    assert.equal(msg.content, "");
+    assert.equal(msg.attachments?.length, 1);
+    assert.equal(msg.attachments?.[0]?.source, "shot.png");
+
+    const gatewayPlaceholder = normalizeMessage({
+      id: "m-mp-7",
+      role: "user",
+      content: "[User sent media without caption]",
+      MediaPaths: [`${root}/media/inbound/shot.png`],
+      MediaTypes: ["image/png"],
+    });
+    assert.ok(gatewayPlaceholder);
+    assert.equal(gatewayPlaceholder.content, "");
+    assert.equal(gatewayPlaceholder.attachments?.length, 1);
+
+    // Legenda real ao lado do anexo NÃO é removida.
+    const withCaption = normalizeMessage({
+      id: "m-mp-8",
+      role: "user",
+      content: "veja (anexo) aqui",
+      MediaPath: `${root}/media/inbound/shot.png`,
+      MediaType: "image/png",
+    });
+    assert.ok(withCaption);
+    assert.equal(withCaption.content, "veja (anexo) aqui");
+    assert.equal(withCaption.attachments?.length, 1);
+  } finally {
+    if (previous === undefined) delete process.env.OPENCLAW_AGENT_WORKSPACE_ROOT;
+    else process.env.OPENCLAW_AGENT_WORKSPACE_ROOT = previous;
+  }
+});
