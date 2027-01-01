@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildViteConfig,
   readDevEnv,
@@ -11,6 +11,9 @@ import {
 } from './vite.config';
 
 const FAKE_TOKEN = 'token-de-teste-falso';
+
+// Porta default do BFF usada como fallback de resolveBffTarget (espelha DEFAULT_BFF_PORT).
+const DEFAULT_BFF_PORT_TEST = 3015;
 
 describe('vite.config', () => {
   const tempDirs: string[] = [];
@@ -105,6 +108,37 @@ describe('vite.config', () => {
     });
   });
 
+  // Ramo failFast=false (commit 5b15244): o caminho `if (!failFast)` só é alcançável
+  // fora dos ambientes de teste — com VITEST/NODE_ENV=test a função retorna antes.
+  // Por isso os stubs abaixo limpam ambos para exercitar explicitamente esse ramo.
+  describe('ramo failFast=false (vite build)', () => {
+    beforeEach(() => {
+      vi.stubEnv('VITEST', '');
+      vi.stubEnv('NODE_ENV', 'development');
+    });
+
+    it('requireAuthProxyToken(undefined, false) retorna undefined sem lançar mesmo fora do ambiente de teste', () => {
+      expect(() => requireAuthProxyToken(undefined, false)).not.toThrow();
+      expect(requireAuthProxyToken(undefined, false)).toBeUndefined();
+      expect(requireAuthProxyToken('', false)).toBeUndefined();
+      expect(requireAuthProxyToken('   ', false)).toBeUndefined();
+    });
+
+    it('buildViteConfig({}, false) não lança sem PAINEL_AUTH_TOKEN e produz proxy /api sem header Authorization', () => {
+      let config: ReturnType<typeof buildViteConfig> | undefined;
+      expect(() => {
+        config = buildViteConfig({}, false);
+      }).not.toThrow();
+
+      const apiProxy = config?.server?.proxy?.['/api'];
+      expect(apiProxy).toBeDefined();
+      if (apiProxy && typeof apiProxy === 'object') {
+        expect((apiProxy as { target?: string }).target).toBe(`http://127.0.0.1:${DEFAULT_BFF_PORT_TEST}`);
+        expect((apiProxy as { headers?: unknown }).headers).toBeUndefined();
+      }
+    });
+  });
+
   describe('readDevEnv', () => {
     it('parseia PORT e PAINEL_AUTH_TOKEN com aspas e prefixo export', () => {
       vi.stubEnv('PORT', '');
@@ -164,6 +198,17 @@ describe('vite.config', () => {
     it('monta esquema + espaco + token exatamente quando o token esta presente', () => {
       const headers = proxyHeaders({ PORT: '3002', PAINEL_AUTH_TOKEN: FAKE_TOKEN });
       expect(headers?.Authorization).toBe(`${scheme} ${FAKE_TOKEN}`);
+    });
+
+    // Contraste negativo do ramo failFast=false: com failFast=true (default) a mesma
+    // ausência de token LANÇA em runtime real — garante que o caso neutro acima é
+    // específico do parâmetro, não de uma relaxação geral da validação.
+    it('contraste: buildViteConfig({}, true) sem PAINEL_AUTH_TOKEN lança em runtime real', () => {
+      vi.stubEnv('VITEST', '');
+      vi.stubEnv('NODE_ENV', 'development');
+
+      expect(() => buildViteConfig({}, true)).toThrow(/PAINEL_AUTH_TOKEN/);
+      expect(() => buildViteConfig({})).toThrow(/PAINEL_AUTH_TOKEN/);
     });
 
     it('apara espacos nas bordas do token antes de montar o header', () => {
