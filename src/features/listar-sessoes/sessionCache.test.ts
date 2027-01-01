@@ -3,6 +3,7 @@ import {
   loadAgentCache,
   saveAgentCache,
   upsertCachedSession,
+  patchCachedSession,
   removeCachedSession,
   isCacheFresh,
   setSessaoCacheStore,
@@ -301,5 +302,91 @@ describe('cache local das listas de sessões por agente', () => {
       'agent:main:dashboard:new',
       'agent:main:dashboard:old',
     ]);
+  });
+
+  // --- patchCachedSession (entrega da subtarefa 1): edições parciais fora de rename/upsert completo ---
+
+  it('patchCachedSession aplica merge parcial por key e preserva as demais sessoes', async () => {
+    const mem = criarMemoria();
+    setSessaoCacheStore({
+      read: async (id) => mem.get(id),
+      write: async (id, entry) => { mem.set(id, entry); return true; },
+    });
+
+    await saveAgentCache('ag-patch', {
+      sessions: [
+        { ...baseSessao, key: 'k-a', updatedAt: 200, model: 'antigo', unread: true },
+        { ...baseSessao, key: 'k-b', updatedAt: 100 },
+      ],
+      nextOffset: 30,
+      hasMore: false,
+    });
+
+    const ok = await patchCachedSession('ag-patch', 'k-a', { model: 'novo', modelProvider: 'x' });
+    expect(ok).toBe(true);
+
+    const lido = await loadAgentCache('ag-patch');
+    const ka = lido?.sessions.find((s) => s.key === 'k-a');
+    expect(ka?.model).toBe('novo'); // patch aplicado
+    expect(ka?.modelProvider).toBe('x');
+    expect(ka?.unread).toBe(true); // campos fora do patch preservados
+    expect(ka?.title).toBe('Chat 01');
+    expect(lido?.sessions).toHaveLength(2); // k-b intacta
+    expect(lido?.sessions.find((s) => s.key === 'k-b')?.updatedAt).toBe(100);
+    expect(lido?.nextOffset).toBe(30); // metadados preservados
+    expect(lido?.hasMore).toBe(false);
+  });
+
+  it('patchCachedSession em key inexistente é no-op sem lançar', async () => {
+    const mem = criarMemoria();
+    setSessaoCacheStore({
+      read: async (id) => mem.get(id),
+      write: async (id, entry) => { mem.set(id, entry); return true; },
+    });
+
+    await saveAgentCache('ag-pmiss', { sessions: [{ ...baseSessao, key: 'k-a' }] });
+    const antes = JSON.stringify(mem.get('ag-pmiss'));
+
+    const ok = await patchCachedSession('ag-pmiss', 'k-que-nao-existe', { model: 'novo' });
+    expect(ok).toBe(false); // no-op sinalizado, sem exceção
+    expect(JSON.stringify(mem.get('ag-pmiss'))).toBe(antes); // registro intocado
+  });
+
+  it('patchCachedSession sem registro ou com registro invalido é no-op', async () => {
+    const mem = criarMemoria();
+    setSessaoCacheStore({
+      read: async (id) => mem.get(id),
+      write: async (id, entry) => { mem.set(id, entry); return true; },
+    });
+
+    await expect(patchCachedSession('ag-pvazio', 'k-a', { model: 'novo' })).resolves.toBe(false); // registro ausente
+
+    mem.set('ag-pcorrupto', { sessions: [{ key: 'x' }] }); // item inválido ⇒ entry inválida
+    await expect(patchCachedSession('ag-pcorrupto', 'k-a', { model: 'novo' })).resolves.toBe(false); // fail-closed, não grava
+    expect(mem.get('ag-pcorrupto')).toEqual({ sessions: [{ key: 'x' }] }); // payload corrompido intocado
+  });
+
+  it('patchCachedSession falha-fechado: patch que invalida a entry não é gravado', async () => {
+    const mem = criarMemoria();
+    setSessaoCacheStore({
+      read: async (id) => mem.get(id),
+      write: async (id, entry) => { mem.set(id, entry); return true; },
+    });
+
+    await saveAgentCache('ag-pinv', { sessions: [{ ...baseSessao, key: 'k-a' }] });
+    const antes = mem.get('ag-pinv');
+
+    const ok = await patchCachedSession('ag-pinv', 'k-a', { state: 'bugiganga' as never });
+    expect(ok).toBe(false); // revalidação Zod recusa ⇒ nada gravado
+    expect(mem.get('ag-pinv')).toEqual(antes); // registro permanece o original válido
+  });
+
+  it('patchCachedSession nunca lança quando o store falha', async () => {
+    setSessaoCacheStore({
+      read: async () => { throw new Error('leitura quebrada'); },
+      write: async () => { throw new Error('escrita quebrada'); },
+    });
+
+    await expect(patchCachedSession('ag-perr', 'k-a', { model: 'novo' })).resolves.toBe(false);
   });
 });
