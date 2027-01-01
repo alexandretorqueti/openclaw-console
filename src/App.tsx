@@ -26,6 +26,7 @@ import {
   queueMarkRunStarted,
   queueNext,
   queuePending,
+  queueResumableSessions,
   queueReturnToIdle,
   savePersistedQueue,
 } from './features/enviar-mensagem/messageQueue';
@@ -469,18 +470,14 @@ export function App() {
     const prevMap = prevStatesRef.current;
     prevStatesRef.current = sessionStates;
 
-    let persistedQueue: ReturnType<typeof loadPersistedQueue> | null = null;
-    for (const [sessionKey, nextState] of Object.entries(sessionStates)) {
-      const prevState = prevMap[sessionKey];
-      if (prevState?.processing && !nextState.processing && !nextState.aborting) {
-        if (!persistedQueue) {
-          persistedQueue = loadPersistedQueue();
-        }
-        const entry = persistedQueue[sessionKey];
-        if (entry && entry.flush === 'IDLE' && entry.items.length > 0) {
-          void drainNextQueuedMessage(sessionKey);
-        }
-      }
+    const persistedQueue = loadPersistedQueue();
+    const resumable = queueResumableSessions({
+      runtimeStates: sessionStates,
+      previousStates: prevMap,
+      queueMap: persistedQueue,
+    });
+    for (const sessionKey of resumable) {
+      void drainNextQueuedMessage(sessionKey);
     }
   }, [sessionStates, drainNextQueuedMessage]);
 
