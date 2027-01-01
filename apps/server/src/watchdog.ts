@@ -61,6 +61,7 @@ const SESSION_TTL_MS = 2 * 60 * 60_000;  // expira estado de sessões ociosas ap
 const SESSION_PRUNE_INTERVAL_MS = 10 * 60_000;
 const SESSION_MAX_ENTRIES = 500;
 const RUNLESS_POST_FINAL_NOISE_MS = 2 * 60_000; // erro sem runId após final sem novo run = ruído tardio
+export const HANG_TIMEOUT_MS = 5 * 60_000;      // run ativo sem NENHUM evento posterior por esse tempo → abort + nudge de retomada (porta d18542f do painel)
 const RUNLESS_ERROR_DEDUP_MS = 15_000;          // janela de dedup para frames de erro sem runId
 const SILENT_FINAL_RE = /^(NO_REPLY|HEARTBEAT_OK)$/i;
 
@@ -103,6 +104,9 @@ interface PendingLoopNudge {
   epoch: number;
 }
 
+/** Resultado da tentativa de entregar um aviso de loop adiado na janela deslizante compartilhada. */
+type LoopNudgeDeliveryResult = "sent" | "skipped-quota";
+
 interface SessionState {
   /** runId → (assinatura ferramenta+args → repetições) */
   toolCounts: Map<string, Map<string, number>>;
@@ -136,8 +140,16 @@ interface SessionState {
   epoch: number;
   /** timer pendente de retomada após erro (cancelável) */
   pendingResume?: PendingTimer;
+  /** agentId mais recente observado na sessão (para o abort/nudge do hang) */
+  lastAgentId?: string;
+  /** runId atualmente em execução no ciclo de atividade atual (base do timer de hang) */
+  activeRunId?: string;
+  /** timestamp dos erros NÃO-IDENTIFICADOS processados nesta sessão (dedupe por rajada) */
+  unidentifiedErrorTimes: number[];
   /** aviso de loop adiado para o encerramento do run (evita chat.send durante run ativo) */
   pendingLoopNudge?: PendingLoopNudge;
+  /** timer pendente de hang duro (cancelável; invalidado por epoch em novos turnos/runs) */
+  pendingHang?: PendingTimer;
   /** última atividade observada na sessão (para limpeza de memória) */
   lastSeenAt: number;
 }
@@ -197,15 +209,19 @@ export class RunWatchdog {
     return this.sessions.size;
   }
 
-  /** Cancela qualquer retomada ou aviso de loop agendado para esta sessão (ex.: usuário enviou mensagem ou clicou Parar). */
+  /** Cancela qualquer retomada, aviso de loop adiado OU timer de hang desta sessão (ex.: usuário enviou mensagem, clicou Parar, ou o turno terminou). */
   cancelPending(sessionKey: string): void {
     const state = this.sessions.get(sessionKey);
     if (!state) return;
-    state.epoch += 1;
+    state.epoch += 1; // invalida callbacks obsoletos de resume E hang já agendados
     state.pendingLoopNudge = undefined;
     if (state.pendingResume) {
       this.clearHandle(state.pendingResume.handle);
       state.pendingResume = undefined;
+    }
+    if (state.pendingHang) {
+      this.clearHandle(state.pendingHang.handle);
+      state.pendingHang = undefined;
     }
   }
 
@@ -235,6 +251,7 @@ export class RunWatchdog {
         contextTimes: [],
         hasActiveRunSinceFinal: false,
         suppressed: false,
+        unidentifiedErrorTimes: [],
         epoch: 0,
         lastSeenAt: now,
       };
@@ -300,10 +317,23 @@ export class RunWatchdog {
     if (!event.sessionKey || isMotorManagedSession(event.sessionKey)) return;
     const message = event.message;
     const state = this.state(event.sessionKey, now);
-    // Se uma ferramenta começou a rodar, já existe run ativo — cancela retomada pendente.
+    // Atividade posterior ⇒ o run está vivo. Tool request marca o início do ciclo de atividade:
+    // se for um NOVO runId, invalida timers obsoletos (epoch avança) e reagenda o timer de hang;
+    // se for o MESMO runId apenas renova o activeRunId sem resetar a janela de 5 min (senão um
+    // run longo com ferramentas repetidas nunca dispararia o hang). Qualquer outro evento de
+    // atividade também cancela resume pendente.
+    if (event.agentId) state.lastAgentId = event.agentId;
     if (message.role === "tool" && message.status === "requested") {
+      const isNewRun = state.activeRunId !== undefined && state.activeRunId !== event.runId;
       state.hasActiveRunSinceFinal = true;
-      if (state.pendingResume) this.cancelPending(event.sessionKey);
+      state.activeRunId = event.runId;
+      if (isNewRun || !this.hangArmedFor(state)) {
+        this.scheduleHang(state, event.sessionKey);
+      } else if (state.pendingResume) {
+        this.cancelPending(event.sessionKey);
+      }
+    } else if (state.pendingResume) {
+      this.cancelPending(event.sessionKey); // delta/resultados/qualquer outra atividade mata resume antigo
     }
     // Xerife de contexto: mede os RESULTADOS de ferramenta (completed/error) do run.
     if (this.config.contextGuardEnabled && message.role === "tool" && (message.status === "completed" || message.status === "error")) {
@@ -411,8 +441,21 @@ export class RunWatchdog {
     const state = this.state(sessionKey, now);
 
     if (event.state === "aborted") {
+      // Critério 2 (porta d18542f do painel): o turno FOI encerrado pelo abort — agora é seguro
+      // entregar o aviso de loop ADIADO (chat.send durante run ativo causaria takeover no Gateway).
+      // Mesma cota RESUME_MAX/RESUME_WINDOW_MS das retomadas automáticas; precisa rodar ANTES do
+      // cancelPending (que avança o epoch e invalida pendingLoopNudge). Abort não zera a cota.
+      const shouldSendAbortedLoopNudge = Boolean(
+        state.pendingLoopNudge
+        && this.config.loopControlEnabled
+        && state.pendingLoopNudge.epoch === state.epoch,
+      );
+      if (shouldSendAbortedLoopNudge) {
+        void this.deliverDeferredLoopNudge(event.sessionKey, state, now, event.agentId, event.runId);
+      }
+      state.pendingLoopNudge = undefined; // consumido — um aborted entrega o aviso uma única vez
       state.hasActiveRunSinceFinal = false;
-      this.cancelPending(sessionKey);
+      this.cancelPending(sessionKey); // mata também resume E hang pendentes (turno encerrado)
       this.clearRunState(state, event.runId);
       return;
     }
@@ -425,6 +468,19 @@ export class RunWatchdog {
         && pendingLoop.epoch === state.epoch
         && (!event.runId || pendingLoop.runId === event.runId),
       );
+      // Criterio 3 (porta d18542f): a entrega do aviso de loop ADIADO acontece aqui, com a cota
+      // RESUME_MAX/RESUME_WINDOW_MS verificada e atualizada em state.resumeTimes — como qualquer
+      // retomada automatica. Precisa rodar ANTES do cancelPending (que avanca o epoch), pois a
+      // armadura pertence ao ciclo que esta terminando. Final com sucesso zera a cota primeiro.
+      const text0 = assistantText(event);
+      const meaningful0 = text0.length > 0 && !SILENT_FINAL_RE.test(text0);
+      if (meaningful0 && !state.suppressed) {
+        state.resumeTimes = [];
+      }
+      if (shouldSendLoopNudge && !state.suppressed) {
+        this.deliverDeferredLoopNudge(sessionKey, state, now, event.agentId, event.runId);
+      }
+      state.pendingLoopNudge = undefined; // consumido (ou descartado pela cota) — nao entrega duas vezes
       state.hasActiveRunSinceFinal = false;
       state.lastFinalAt = now;
       this.cancelPending(sessionKey);
@@ -463,12 +519,6 @@ export class RunWatchdog {
       if (meaningful && !state.suppressed) {
         state.resumeTimes = [];
       }
-      // Run encerrado: agora é seguro enviar o aviso de loop sem colidir com o lock do run.
-      if (shouldSendLoopNudge && !state.suppressed) {
-        const agentId = pendingLoop?.agentId ?? event.agentId;
-        void this.deps.sendNudge({ sessionKey, ...(agentId ? { agentId } : {}), message: WATCHDOG_LOOP_TEXT })
-          .catch((error: unknown) => this.deps.log("warn", "watchdog loop nudge failed", { err: String(error), sessionKey, runId: pendingLoop?.runId ?? event.runId }));
-      }
       return;
     }
 
@@ -496,10 +546,16 @@ export class RunWatchdog {
       });
       return;
     }
-    // Frame `error` SEM runId: sem guarda específica ele furava finalRunIds e
-    // handledErrorRunIds, disparando nudge mesmo após resposta final entregue.
+    // Critério 4 (porta d18542f/adee9b8 do painel): frame de erro COM runId DIVERGENTE nunca visto
+    // na sessão não pode ser bloqueado pela cascata de ruído "sessão + final recente" — ela vale
+    // SOMENTE para frames SEM runId (o bug evidenciado em 30/12 ~15:46 GMT-3 era frame sem runId
+    // disparando retomada com turno já concluído). Erros COM runId seguem o pipeline legado:
+    // dedupe por handledErrorRunIds/finalRunIds acima + cota RESUME_MAX abaixo. Um erro real de um
+    // run que ainda não entregou final NÃO pode ser silenciado só porque outro run terminou antes.
     const normalizedRunId = event.runId?.trim();
     if (!normalizedRunId) {
+      // Critério 4 (porta do painel): a guarda pós-final cobre frames SEM runId — os únicos que
+      // furam as guardas por runId (finalRunIds/handledErrorRunIds só rodam sob `if (event.runId)`).
       if (
         !state.hasActiveRunSinceFinal
         && state.lastFinalAt !== undefined
@@ -595,6 +651,69 @@ export class RunWatchdog {
       reason: `♻️ Agente parou por erro (${kind ?? "desconhecido"}); vou continuar cutucando em ${Math.round(delayMs / 1000)}s: "${WATCHDOG_NUDGE_TEXT}"`,
       at: now,
     });
+  }
+
+  /** Entrega o aviso de loop adiado respeitando a cota RESUME_MAX/RESUME_WINDOW_MS compartilhada. */
+  private deliverDeferredLoopNudge(
+    sessionKey: string,
+    state: SessionState,
+    now: number,
+    agentId?: string,
+    runId?: string,
+  ): LoopNudgeDeliveryResult {
+    if (state.suppressed) return "skipped-quota";
+    const attempts = state.resumeTimes.filter((t) => now - t <= RESUME_WINDOW_MS);
+    if (attempts.length >= RESUME_MAX) {
+      this.emit({
+        sessionKey,
+        ...(agentId ? { agentId } : {}),
+        ...(runId ? { runId } : {}),
+        action: "error-resume-skipped",
+        reason: `⏸️ Teto de continuações automáticas (${RESUME_MAX} na janela de ${Math.round(RESUME_WINDOW_MS / 60_000)} min) — aviso de loop não enviado.`,
+        at: now,
+      });
+      return "skipped-quota";
+    }
+    attempts.push(now); // janela deslizante compartilhada com as retomadas por erro
+    state.resumeTimes = attempts;
+    void this.deps.sendNudge({ sessionKey, ...(agentId ? { agentId } : {}), message: WATCHDOG_LOOP_TEXT })
+      .catch((error: unknown) => this.deps.log("warn", "watchdog loop nudge failed", { err: String(error), sessionKey, runId }));
+    return "sent";
+  }
+
+  /** Um timer de hang já está vivo para o ciclo de atividade atual desta sessão? */
+  private hangArmedFor(state: SessionState): boolean {
+    // scheduleHang faz cancelPending internamente antes de armar; portanto um timer recém-armado tem
+    // pendingHang.epoch IGUAL ao epoch corrente. A comparação com '-1' nunca batia e re-agendava a cada
+    // tool request — o que apagava o pendingLoopNudge armado pelo detector de loop via cancelPending.
+    return Boolean(state.pendingHang && state.pendingHang.epoch === state.epoch && state.activeRunId !== undefined);
+  }
+
+  /** Agenda timeout duro de hang: run ativo sem NENHUM evento posterior por HANG_TIMEOUT_MS → abortRun + nudge. */
+  private scheduleHang(state: SessionState, sessionKey: string): void {
+    // Guardião desligado (retomada por erro off) ⇒ sem timer de hang: não há como nudge/abort.
+    if (!this.config.errorResumeEnabled) return;
+    this.cancelPending(sessionKey); // avança epoch → invalida timers obsoletos deste ou de turnos anteriores
+    const scheduledEpoch = state.epoch;
+    const agentId = state.lastAgentId;
+    const runIdForAbort = state.activeRunId;
+    const schedule = this.deps.timer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
+    let hangFired = false; // disparo único garantido mesmo se o callback for reinvocado à mão/teste
+    const handle = schedule(() => {
+      // Epoch diferente ⇒ um novo turno/run começou depois do agendamento: abort/nudge obsoleto.
+      if (state.pendingHang?.epoch === scheduledEpoch) {
+        state.pendingHang = undefined;
+      }
+      if (hangFired) return;
+      if (state.epoch !== scheduledEpoch || !this.config.errorResumeEnabled || state.suppressed) return;
+      hangFired = true;
+      // Hang duro SEM NENHUM evento posterior ao run ativo → abort + nudge de retomada.
+      void this.deps.abortRun({ sessionKey, ...(agentId ? { agentId } : {}), ...(runIdForAbort ? { runId: runIdForAbort } : {}) })
+        .catch((error: unknown) => this.deps.log("warn", "watchdog hang abort failed", { err: String(error), sessionKey }))
+        .then(() => this.deps.sendNudge({ sessionKey, ...(agentId ? { agentId } : {}), message: WATCHDOG_NUDGE_TEXT }))
+        .catch((error: unknown) => this.deps.log("warn", "watchdog hang nudge failed", { err: String(error), sessionKey }));
+    }, HANG_TIMEOUT_MS);
+    state.pendingHang = { handle, epoch: scheduledEpoch };
   }
 
   /** Run terminou com resultados imensos? Emite aviso (1×/10min) e informa se deve compor o nudge. */
