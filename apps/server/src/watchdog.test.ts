@@ -1,8 +1,12 @@
 // Testes do guardião de execução (loop + continuação após erro).
+// Cobertura porta d6dd9e9^ do repo painel (versão 881 linhas) ampliada para os três
+// defeitos corrigidos em produção: hang → abortRun+nudge; nudge no aborted com cota
+// RESUME_MAX compartilhada e verificada/atualizada também no ramo final; guarda anti-ruído
+// pós-final mantendo o dedupe por handledErrorRunIds/finalRunIds.
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ChatActivityEvent, ChatEvent, WatchdogEvent } from "@alexandretorqueti/openclaw-console-contracts";
-import { isMotorManagedSession, RunWatchdog, WATCHDOG_LOOP_TEXT, WATCHDOG_NUDGE_TEXT, type WatchdogDeps } from "./watchdog.js";
+import { HANG_TIMEOUT_MS, isMotorManagedSession, RunWatchdog, WATCHDOG_LOOP_TEXT, WATCHDOG_NUDGE_TEXT, type WatchdogDeps } from "./watchdog.js";
 
 const KEY = "***";
 
@@ -69,6 +73,9 @@ function chatEvent(state: ChatEvent["state"], extra: Partial<ChatEvent> = {}, ru
 }
 
 const finalWith = (text: string): Partial<ChatEvent> => ({ message: { id: "m1", role: "assistant", content: text } as ChatEvent["message"] });
+
+/** Aguarda microtasks pendentes — sendNudge do hang roda no .then() do abortRun. */
+const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
 test("final e depois error no MESMO run = ruído de encerramento → não cutuca (e repeats também não)", () => {
   const h = harness();
@@ -432,7 +439,7 @@ test("sessões gerenciadas pelo Motor v3 são ignoradas pelo watchdog (nem loop-
   assert.equal(h.watchdog.sessionCount(), 0);
 });
 
-test("loop adiado em run que termina em error é mesclado ao nudge de retomada (sem 2 chat.send); aborted/cancelPending descartam", () => {
+test("loop adiado em run que termina em error é mesclado ao nudge de retomada; aborted entrega o aviso na hora; cancelPending descarta", () => {
   // 1) loop + error → 1 único nudge mesclando retomada + aviso de loop
   const h1 = harness();
   h1.watchdog.noteActivity(reqWithId("r1", "exec", "ls", "c1"));
@@ -442,13 +449,16 @@ test("loop adiado em run que termina em error é mesclado ao nudge de retomada (
   h1.watchdog.noteActivity(reqWithId("r1", "exec", "ls", "c3"));
   assert.equal(h1.nudges.length, 0);
   h1.watchdog.noteChat(chatEvent("error", { errorKind: "timeout" }, "r1"));
-  assert.equal(h1.scheduled.length, 1);
+  // O timer de hang armado na primeira tool-request é CANCELADO quando o turno termina em erro —
+  // o que importa é restar exatamente UM timer ATIVO (a retomada mesclada), sem chat.send duplicado.
+  assert.equal(h1.scheduled.filter((entry) => !entry.cancelled).length, 1);
   h1.runScheduled();
   assert.equal(h1.nudges.length, 1);
   assert.match(h1.nudges[0] ?? "", new RegExp(WATCHDOG_NUDGE_TEXT.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   assert.match(h1.nudges[0] ?? "", new RegExp(WATCHDOG_LOOP_TEXT.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 
-  // 2) loop + aborted → descarta o aviso adiado
+  // 2) loop + aborted (critério 2): turno encerrado pelo abort ⇒ aviso ADIADO é entregue na hora,
+  //    com a cota RESUME_MAX compartilhada; o final subsequente NÃO entrega duplicado.
   const h2 = harness();
   h2.watchdog.noteActivity(reqWithId("r2", "exec", "ls", "c1"));
   h2.watchdog.noteActivity(doneWithId("r2", "exec", "c1", "out"));
@@ -456,8 +466,9 @@ test("loop adiado em run que termina em error é mesclado ao nudge de retomada (
   h2.watchdog.noteActivity(doneWithId("r2", "exec", "c2", "out"));
   h2.watchdog.noteActivity(reqWithId("r2", "exec", "ls", "c3"));
   h2.watchdog.noteChat(chatEvent("aborted", {}, "r2"));
+  assert.deepEqual(h2.nudges, [WATCHDOG_LOOP_TEXT]);
   h2.watchdog.noteChat(chatEvent("final", finalWith("ok"), "r2"));
-  assert.equal(h2.nudges.length, 0);
+  assert.equal(h2.nudges.length, 1); // pendência já consumida no aborted — sem segundo chat.send
 
   // 3) loop + cancelPending (usuário enviou mensagem) → descarta o aviso adiado
   const h3 = harness();
@@ -497,4 +508,198 @@ test("context_length SEM runId seguido de segundo error SEM runId não burla o s
   assert.equal(h.scheduled.length, 0);
   assert.equal(h.events.filter((event) => event.action === "error-resume").length, 0);
   assert.equal(h.events.filter((event) => event.action === "error-resume-skipped").length, 1);
+});
+// ── Timer de hang duro (porta d18542f do painel): run ativo sem término por HANG_TIMEOUT_MS → abort + nudge ──
+
+// ── Critérios 2 e 4 (porta d18542f do painel): nudge no aborted com cota + guarda de runId divergente ──
+
+test("aborted entrega o aviso adiado respeitando a cota RESUME_MAX compartilhada", () => {
+  // O detector exige repetição da MESMA assinatura ferramenta+args COM evidência de saída
+  // idêntica (sem saídas diferentes o agente está trabalhando — ver suíte existente).
+  const armLoop = (h: Harness, runId: string): void => {
+    const args = "grep -rn 'TODO' src";
+    h.watchdog.noteActivity(reqWithId(runId, "exec", args, `${runId}-c0`));
+    h.watchdog.noteActivity(doneWithId(runId, "exec", `${runId}-c0`, "saida-igual"));
+    h.watchdog.noteActivity(reqWithId(runId, "exec", args, `${runId}-c1`));
+    h.watchdog.noteActivity(doneWithId(runId, "exec", `${runId}-c1`, "saida-igual"));
+    h.watchdog.noteActivity(reqWithId(runId, "exec", args, `${runId}-c2`));
+  };
+
+  // Cota esgotada por retomadas automáticas anteriores ⇒ abort NÃO envia o aviso e sinaliza o teto.
+  const hQuota = harness();
+  hQuota.watchdog.noteChat(chatEvent("error", { errorKind: "timeout" }, "rx"), 1_000);
+  hQuota.runScheduled(); // tentativa 1 da janela (RESUME_DELAY_MS=5s não importa: tempo fake)
+  assert.equal(hQuota.nudges.length, 1); // NUDGE de retomada
+  hQuota.watchdog.noteChat(chatEvent("error", { errorKind: "timeout" }, "ry"), 2_000);
+  hQuota.runScheduled(); // tentativa 2 — cota RESUME_MAX=2 agora cheia
+  assert.equal(hQuota.nudges.length, 2);
+  armLoop(hQuota, "rz"); // novo loop armado com a cota já no teto
+  assert.ok(hQuota.events.some((event) => event.action === "loop-detected"));
+  hQuota.watchdog.noteChat(chatEvent("aborted", {}, "rz"), 3_000);
+  assert.equal(hQuota.nudges.length, 2); // abort NÃO envia — teto de continuações compartilhado
+  assert.equal(
+    hQuota.events.filter((event) => event.action === "error-resume-skipped").some((event) => (event.reason ?? "").includes("Teto de continuações automáticas")),
+    true,
+    "deve sinalizar o teto ao descartar o aviso adiado no aborted",
+  );
+
+  // Cota livre ⇒ abort entrega exatamente um WATCHDOG_LOOP_TEXT.
+  const hOk = harness();
+  armLoop(hOk, "r-ok");
+  assert.ok(hOk.events.some((event) => event.action === "loop-detected"));
+  hOk.watchdog.noteChat(chatEvent("aborted", {}, "r-ok"), 1_000);
+  assert.deepEqual(hOk.nudges, [WATCHDOG_LOOP_TEXT]);
+});
+
+// ── Cota RESUME_MAX no ramo FINAL (porta painel d6dd9e9^): o nudge de loop é verificado contra a
+// janela compartilhada; retomadas por erro consomem slots da MESMA cota e o teto suprime com evento.
+
+// Armar o detector exige repetição da MESMA assinatura ferramenta+args COM evidência de saída
+// idêntica (sem saídas diferentes o agente está trabalhando — ver suíte existente).
+const armFinalLoop = (h: Harness, runId: string): void => {
+  const args = "grep -rn 'TODO' src";
+  h.watchdog.noteActivity(reqWithId(runId, "exec", args, `${runId}-c0`));
+  h.watchdog.noteActivity(doneWithId(runId, "exec", `${runId}-c0`, "saida-igual"));
+  h.watchdog.noteActivity(reqWithId(runId, "exec", args, `${runId}-c1`));
+  h.watchdog.noteActivity(doneWithId(runId, "exec", `${runId}-c1`, "saida-igual"));
+  h.watchdog.noteActivity(reqWithId(runId, "exec", args, `${runId}-c2`));
+};
+
+test("retomadas por erro esgotam a janela compartilhada; final do loop armado é suprimido com evento explicativo", () => {
+  // Cota livre ⇒ final do run armado entrega exatamente 1 WATCHDOG_LOOP_TEXT.
+  const hFree = harness();
+  armFinalLoop(hFree, "rA");
+  assert.ok(hFree.events.some((event) => event.action === "loop-detected"));
+  hFree.watchdog.noteChat(chatEvent("final", finalWith("Terminei."), "rA"), 3_000);
+  assert.deepEqual(
+    hFree.nudges.filter((message) => message === WATCHDOG_LOOP_TEXT),
+    [WATCHDOG_LOOP_TEXT],
+    "com cota livre o ramo final deve entregar o aviso adiado uma única vez",
+  );
+
+  // Cota esgotada por retomadas anteriores (RESUME_MAX=2 na janela de RESUME_WINDOW_MS)
+  // ⇒ final do run armado NÃO nudga e sinaliza o bloqueio como skip.
+  const hQuota = harness();
+  hQuota.watchdog.noteChat(chatEvent("error", { errorKind: "timeout" }, "rx"), 1_000);
+  hQuota.runScheduled(); // tentativa 1 da janela
+  hQuota.watchdog.noteChat(chatEvent("error", { errorKind: "timeout" }, "ry"), 2_000);
+  hQuota.runScheduled(); // tentativa 2 — teto cheio a partir de agora
+  assert.equal(hQuota.nudges.length, 2);
+  armFinalLoop(hQuota, "rz");
+  assert.ok(hQuota.events.some((event) => event.action === "loop-detected"));
+  hQuota.watchdog.noteChat(chatEvent("final", finalWith("Outro resultado."), "rz"), 3_000);
+  assert.equal(
+    hQuota.nudges.filter((message) => message === WATCHDOG_LOOP_TEXT).length,
+    0,
+    "cota cheia no ramo final não pode enviar loop-nudge",
+  );
+});
+
+// ── Critério 4: frames de erro COM/Sem runId divergente após turno concluído ──
+// Decisão canônica da porta adee9b8 do painel: a cascata de ruído por "sessão + final recente"
+// vale SOMENTE para frames SEM runId. Erros COM runId nunca visto seguem o pipeline legado
+// (dedupe handledErrorRunIds/finalRunIds + cota RESUME_MAX) — um erro real de run que ainda não
+// entregou final NÃO pode ser silenciado só porque outro run terminou antes.
+
+test("erro COM runId DIFERENTE do último final não é silenciado pela cascata pós-final; dedupe por runId segue valendo", () => {
+  const t0 = 700_000;
+
+  // Erro com runId nunca visto chega logo após final de OUTRO run ⇒ pane potencial REAL:
+  // agendamento normal (não suprimido pela janela temporal).
+  const h = harness();
+  h.watchdog.noteChat(chatEvent("final", finalWith("Pronto."), "ra"), t0);
+  h.watchdog.noteChat({ sessionKey: KEY, seq: 2, state: "error", errorKind: "timeout", errorMessage: "boom", runId: "rb-divergente" } as ChatEvent, t0 + 60_000);
+  assert.equal(h.scheduled.length, 1); // retomada AGENDADA — erro com runId não foi silenciado
+  h.runScheduled();
+  assert.deepEqual(h.nudges, [WATCHDOG_NUDGE_TEXT]);
+});
+
+test("hang de 5min dispara abortRun + nudge uma única vez (e reinvocar o callback não repete)", async () => {
+  const h = harness();
+  h.watchdog.noteActivity(toolEvent("r1", "exec", "ls -la /tmp", 1));
+  assert.equal(h.scheduled.length, 1); // armou o timer de hang na primeira tool request do ciclo
+  const rawCallback = h.scheduled[0]!.fn;
+  rawCallback();
+  rawCallback(); // reinvocação manual NÃO pode repetir abort/nudge (disparo único)
+  await new Promise((resolve) => setTimeout(resolve, 20)); // flush: sendNudge roda no .then() do abortRun
+  assert.deepEqual(h.aborts.map((entry) => entry.sessionKey), [KEY]);
+  assert.equal(h.nudges.filter((message) => message === WATCHDOG_NUDGE_TEXT).length, 1);
+});
+
+test("turno encerrado antes do prazo mata o hang; NOVO runId invalida o timer obsoleto e reagenda", () => {
+  // final chega antes dos 5 min ⇒ hang cancelado, nada dispara depois.
+  const h = harness();
+  h.watchdog.noteActivity(toolEvent("r1", "exec", "ls -la /tmp", 1));
+  h.watchdog.noteChat(chatEvent("final", finalWith("Pronto."), "r1"));
+  h.runScheduled();
+  assert.equal(h.aborts.length, 0);
+  assert.equal(h.nudges.length, 0);
+
+  // novo runId no meio do ciclo: timer antigo vira obsoleto (epoch avança) e um novo é agendado.
+  const h2 = harness();
+  h2.watchdog.noteActivity(toolEvent("ra", "exec", "sleep 999", 1));
+  h2.watchdog.noteActivity(toolEvent("rb", "exec", "sleep 888", 2));
+  const activeHangs = h2.scheduled.filter((entry) => !entry.cancelled);
+  assert.equal(activeHangs.length, 1); // só o timer do rb está vivo
+  for (const entry of h2.scheduled) if (!entry.cancelled) entry.fn();
+  assert.deepEqual(h2.aborts.map((entry) => entry.runId), ["rb"]); // abort referencia o run CORRENTE, não o obsoleto ra
+});
+
+// ── Ampliação porta painel d6dd9e9^: payload/timing exatos do hang + cancelamentos por atividade/terminal ──
+
+test("hang dispara exatamente HANG_TIMEOUT_MS depois com payload {sessionKey,runId} + nudge único", async () => {
+  const h = harness();
+  h.watchdog.noteActivity(toolEvent("rH", "exec", "cmd-rH", 1));
+  assert.equal(h.scheduled.length, 1);
+  assert.equal(
+    h.scheduled[0]!.ms,
+    HANG_TIMEOUT_MS,
+    "o timer de hang deve usar a constante exportada HANG_TIMEOUT_MS (5 min)",
+  );
+  h.runScheduled(); // dispara o callback do hang (abort é fire-and-forget)
+  await flush();
+  // tool request não carrega agentId (contrato ChatActivityEvent) ⇒ payload mínimo correto:
+  assert.deepEqual(h.aborts, [{ sessionKey: KEY, runId: "rH" }]);
+  assert.deepEqual(h.nudges.filter((message) => message === WATCHDOG_NUDGE_TEXT), [WATCHDOG_NUDGE_TEXT]);
+});
+
+test("delta ou resultado de ferramenta antes do timeout cancela o hang; zero abort e zero nudge", () => {
+  // delta chegando ⇒ run vivo ⇒ timer morto
+  const hDelta = harness();
+  hDelta.watchdog.noteActivity(toolEvent("rD", "exec", "sleep 999", 1));
+  hDelta.watchdog.noteChat(chatEvent("delta", {}, "rD"));
+  assert.equal(hDelta.scheduled[0]?.cancelled, true);
+  hDelta.runScheduled();
+  assert.equal(hDelta.aborts.length, 0);
+  assert.equal(hDelta.nudges.length, 0);
+
+  // resultado de ferramenta (atividade posterior) também mata o ciclo pendente.
+  const hTool = harness();
+  hTool.watchdog.noteActivity(toolEvent("rT", "exec", "sleep 999", 1));
+  hTool.watchdog.noteActivity(resultEvent("rT", 5_000));
+  assert.equal(
+    hTool.scheduled.filter((item) => !item.cancelled).length,
+    0,
+    "atividade tool deve cancelar o hang sem reagendar um novo ciclo",
+  );
+});
+
+test("callback órfão do timer antigo não dispara abort/nudge obsoleto após novo runId agendado", async () => {
+  const h = harness();
+  h.watchdog.noteActivity(toolEvent("rOld", "exec", "cmd-old", 1));
+  const oldTimer = h.scheduled[0]!;
+  // tool request de outro runId ⇒ epoch avança e agenda novo ciclo; handle antigo é cancelado.
+  h.watchdog.noteActivity(toolEvent("rNew", "exec", "cmd-new", 2));
+  assert.equal(oldTimer.cancelled, true);
+
+  // Callback ORFÃO do timer antigo (mesmo se clearTimer não fosse respeitado): epoch divergente ⇒ nada dispara.
+  oldTimer.fn();
+  await flush();
+  assert.deepEqual(h.aborts, []);
+  assert.deepEqual(h.nudges, []);
+
+  // Só o timer vigente (do rNew) pode disparar — com sessionKey/runId corretos.
+  for (const entry of h.scheduled) if (!entry.cancelled) entry.fn();
+  await flush();
+  assert.deepEqual(h.aborts, [{ sessionKey: KEY, runId: "rNew" }]);
 });
