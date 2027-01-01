@@ -899,22 +899,29 @@ export function App() {
       if (!res.ok) return;
       const json = (await res.json()) as { key?: string };
       if (typeof json.key === 'string' && json.key) {
-        // Write-through: espelha a sessão nova no cache local para o remount
-        // por sessionsVersion hidratar já com ela (revalidação de background confirma).
-        void upsertCachedSession(agentId, {
-          key: json.key,
-          agentId,
-          title: label,
-          label,
-          state: 'idle',
-          archived: false,
-          pinned: false,
-          unread: false,
-          hasActiveRun: false,
-          contextPercent: 0,
-          updatedAt: Date.now(),
-          createdAt: Date.now(),
-        });
+        // Write-through: espelha a sessão nova no cache local ANTES do remount por
+        // sessionsVersion — sem await, o loadAgentCache do novo mount leria o snapshot
+        // anterior (race leitura+grava no IndexedDB) e, com cache fresco, mostraria a
+        // lista sem o chat novo. Falha de cache não impede o remount.
+        try {
+          await upsertCachedSession(agentId, {
+            key: json.key,
+            agentId,
+            title: label,
+            label,
+            state: 'idle',
+            archived: false,
+            pinned: false,
+            unread: false,
+            hasActiveRun: false,
+            contextPercent: 0,
+            updatedAt: Date.now(),
+            createdAt: Date.now(),
+          });
+        } catch {
+          // upsertCachedSession já trata os próprios erros; este catch é rede de segurança
+          // para nunca deixar de incrementar sessionsVersion (fetch remoto no remount converge).
+        }
         setSessionsVersion((v) => v + 1);
         setSessaoAtiva({
           key: json.key,
