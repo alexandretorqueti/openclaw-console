@@ -73,12 +73,21 @@ export function resolveBffTarget(env: DevEnv = readDevEnv()): string {
 /**
  * Garante fail-fast em runtime real quando `PAINEL_AUTH_TOKEN` não está definido
  * nem no ambiente nem no `.env`. Em testes (`VITEST` ou `NODE_ENV=test`), é neutro.
+ *
+ * `failFast=false` (usado no `vite build`, ou seja, `command !== 'serve'`) também é
+ * neutro: o header `Authorization` do proxy `/api` só existe no dev server; num
+ * build de produção não há servidor Vite e o token legitimo do runtime é o do BFF.
+ * Ambientes limpos (worktrees de gate, CI) sem `.env` não devem morrer no build.
  */
-export function requireAuthProxyToken(token?: string): string | undefined {
+export function requireAuthProxyToken(token?: string, failFast = true): string | undefined {
   const normalized = token?.trim();
   if (normalized) return normalized;
 
   if (process.env.VITEST || process.env.NODE_ENV === 'test') {
+    return undefined;
+  }
+
+  if (!failFast) {
     return undefined;
   }
 
@@ -87,8 +96,8 @@ export function requireAuthProxyToken(token?: string): string | undefined {
   );
 }
 
-export function buildViteConfig(env: DevEnv = readDevEnv()): UserConfig {
-  const token = requireAuthProxyToken(env.PAINEL_AUTH_TOKEN);
+export function buildViteConfig(env: DevEnv = readDevEnv(), failFastOnMissingToken = true): UserConfig {
+  const token = requireAuthProxyToken(env.PAINEL_AUTH_TOKEN, failFastOnMissingToken);
 
   return {
     plugins: [react()],
@@ -108,4 +117,7 @@ export function buildViteConfig(env: DevEnv = readDevEnv()): UserConfig {
   };
 }
 
-export default defineConfig(() => buildViteConfig());
+// Fail-fast do token apenas no dev server (`vite`/`vite dev`). No `vite build`
+// (gate de baseline do motor, CI) o proxy não é usado e a ausência do token não
+// pode quebrar o bundle.
+export default defineConfig(({ command }) => buildViteConfig(undefined, command === 'serve'));
