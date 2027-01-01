@@ -18,7 +18,7 @@ app.get('/api/health', (_req, res) => {
 });
 
 // Registro de fatias (features) entra aqui
-// Ex: app.use('/api/sessoes', listarSessoesRouter);
+// Ex: app.use('/api/sessions', listSessionsRouter);
 
 app.listen(PORT, () => {
   console.log(`[BFF] rodando em http://localhost:${PORT}`);

@@ -21,13 +21,13 @@ interface ConsoleLayoutProps {
 }
 
 const NAV_ITEMS = [
-  { id: 'sessoes', label: 'Sessões', icon: MessageSquare },
+  { id: 'sessions', label: 'Sessões', icon: MessageSquare },
   { id: 'providers', label: 'Providers', icon: Server },
-  { id: 'conexoes', label: 'Conexões', icon: Plug },
-  { id: 'agentes', label: 'Agentes', icon: Bot },
-  { id: 'agendamentos', label: 'Agendamentos', icon: CalendarClock },
-  { id: 'atividade', label: 'Atividade', icon: Activity },
-  { id: 'configuracoes', label: 'Configurações', icon: Settings },
+  { id: 'connections', label: 'Conexões', icon: Plug },
+  { id: 'agents', label: 'Agentes', icon: Bot },
+  { id: 'schedules', label: 'Agendamentos', icon: CalendarClock },
+  { id: 'activity', label: 'Atividade', icon: Activity },
+  { id: 'settings', label: 'Configurações', icon: Settings },
 ];
 
 export function ConsoleLayout({
