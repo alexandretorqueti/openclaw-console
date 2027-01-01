@@ -462,6 +462,28 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [sessaoAtiva?.key, maybeResumeQueuedFlush]);
 
+  // Observa transição processing true→false por sessão (após sessionStatesRef sincronizar)
+  // para disparar o auto-flush da fila persistida quando o run termina.
+  const prevStatesRef = useRef<Record<string, SessionRuntimeState>>(sessionStates);
+  useEffect(() => {
+    const prevMap = prevStatesRef.current;
+    prevStatesRef.current = sessionStates;
+
+    let persistedQueue: ReturnType<typeof loadPersistedQueue> | null = null;
+    for (const [sessionKey, nextState] of Object.entries(sessionStates)) {
+      const prevState = prevMap[sessionKey];
+      if (prevState?.processing && !nextState.processing && !nextState.aborting) {
+        if (!persistedQueue) {
+          persistedQueue = loadPersistedQueue();
+        }
+        const entry = persistedQueue[sessionKey];
+        if (entry && entry.flush === 'IDLE' && entry.items.length > 0) {
+          void drainNextQueuedMessage(sessionKey);
+        }
+      }
+    }
+  }, [sessionStates, drainNextQueuedMessage]);
+
   // Stream SSE global: acompanha todas as sessões sem perder eventos ao trocar de chat
   useChatStream({
     enabled: true,
@@ -526,9 +548,7 @@ export function App() {
         typeof ev.data?.phase === 'string' ? ev.data.phase : undefined;
       const phase = (ev.phase ?? nestedPhase ?? '').toLowerCase();
       if (ev.stream === 'lifecycle' && (phase === 'end' || phase === 'error')) {
-        // Gatilho alternativo de terminal já tratado no stream: tenta retomar o flush
-        // (idempotente — os guards de IDLE/processing evitam disparo duplicado).
-        maybeResumeQueuedFlush(sessionKey);
+        // Terminal já é tratado pelo watcher de transição processing true→false.
         return;
       }
 
@@ -648,8 +668,8 @@ export function App() {
       }, 2200);
 
       // Auto-flush pós-run terminal (subtarefa 3): consolida o slot em voo conforme o
-      // desfecho e retoma a próxima mensagem se a sessão ficou ociosa. Em 'error' o item
-      // volta à frente da fila interrompendo o flush sem perda; em final/aborted segue a cadeia.
+      // desfecho. Em 'error' o item volta à frente da fila interrompendo o flush sem perda;
+      // em final/aborted segue a cadeia via watcher de transição processing true→false.
       const persistedAfterRun = loadPersistedQueue();
       if (persistedAfterRun[sessionKey]) {
         if (ev.state === 'error') {
@@ -657,7 +677,6 @@ export function App() {
           savePersistedQueue(queueReturnToIdle(loadPersistedQueue(), sessionKey));
         } else {
           savePersistedQueue(queueFinishRun(loadPersistedQueue(), sessionKey));
-          maybeResumeQueuedFlush(sessionKey);
         }
       }
     },
