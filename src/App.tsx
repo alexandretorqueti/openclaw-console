@@ -26,6 +26,7 @@ import {
   queueMarkRunStarted,
   queueNext,
   queuePending,
+  queueResumableSessions,
   queueReturnToIdle,
   savePersistedQueue,
 } from './features/enviar-mensagem/messageQueue';
@@ -462,6 +463,24 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [sessaoAtiva?.key, maybeResumeQueuedFlush]);
 
+  // Observa transição processing true→false por sessão (após sessionStatesRef sincronizar)
+  // para disparar o auto-flush da fila persistida quando o run termina.
+  const prevStatesRef = useRef<Record<string, SessionRuntimeState>>(sessionStates);
+  useEffect(() => {
+    const prevMap = prevStatesRef.current;
+    prevStatesRef.current = sessionStates;
+
+    const persistedQueue = loadPersistedQueue();
+    const resumable = queueResumableSessions({
+      runtimeStates: sessionStates,
+      previousStates: prevMap,
+      queueMap: persistedQueue,
+    });
+    for (const sessionKey of resumable) {
+      void drainNextQueuedMessage(sessionKey);
+    }
+  }, [sessionStates, drainNextQueuedMessage]);
+
   // Stream SSE global: acompanha todas as sessões sem perder eventos ao trocar de chat
   useChatStream({
     enabled: true,
@@ -526,9 +545,7 @@ export function App() {
         typeof ev.data?.phase === 'string' ? ev.data.phase : undefined;
       const phase = (ev.phase ?? nestedPhase ?? '').toLowerCase();
       if (ev.stream === 'lifecycle' && (phase === 'end' || phase === 'error')) {
-        // Gatilho alternativo de terminal já tratado no stream: tenta retomar o flush
-        // (idempotente — os guards de IDLE/processing evitam disparo duplicado).
-        maybeResumeQueuedFlush(sessionKey);
+        // Terminal já é tratado pelo watcher de transição processing true→false.
         return;
       }
 
@@ -648,8 +665,8 @@ export function App() {
       }, 2200);
 
       // Auto-flush pós-run terminal (subtarefa 3): consolida o slot em voo conforme o
-      // desfecho e retoma a próxima mensagem se a sessão ficou ociosa. Em 'error' o item
-      // volta à frente da fila interrompendo o flush sem perda; em final/aborted segue a cadeia.
+      // desfecho. Em 'error' o item volta à frente da fila interrompendo o flush sem perda;
+      // em final/aborted segue a cadeia via watcher de transição processing true→false.
       const persistedAfterRun = loadPersistedQueue();
       if (persistedAfterRun[sessionKey]) {
         if (ev.state === 'error') {
@@ -657,7 +674,6 @@ export function App() {
           savePersistedQueue(queueReturnToIdle(loadPersistedQueue(), sessionKey));
         } else {
           savePersistedQueue(queueFinishRun(loadPersistedQueue(), sessionKey));
-          maybeResumeQueuedFlush(sessionKey);
         }
       }
     },
@@ -883,22 +899,29 @@ export function App() {
       if (!res.ok) return;
       const json = (await res.json()) as { key?: string };
       if (typeof json.key === 'string' && json.key) {
-        // Write-through: espelha a sessão nova no cache local para o remount
-        // por sessionsVersion hidratar já com ela (revalidação de background confirma).
-        void upsertCachedSession(agentId, {
-          key: json.key,
-          agentId,
-          title: label,
-          label,
-          state: 'idle',
-          archived: false,
-          pinned: false,
-          unread: false,
-          hasActiveRun: false,
-          contextPercent: 0,
-          updatedAt: Date.now(),
-          createdAt: Date.now(),
-        });
+        // Write-through: espelha a sessão nova no cache local ANTES do remount por
+        // sessionsVersion — sem await, o loadAgentCache do novo mount leria o snapshot
+        // anterior (race leitura+grava no IndexedDB) e, com cache fresco, mostraria a
+        // lista sem o chat novo. Falha de cache não impede o remount.
+        try {
+          await upsertCachedSession(agentId, {
+            key: json.key,
+            agentId,
+            title: label,
+            label,
+            state: 'idle',
+            archived: false,
+            pinned: false,
+            unread: false,
+            hasActiveRun: false,
+            contextPercent: 0,
+            updatedAt: Date.now(),
+            createdAt: Date.now(),
+          });
+        } catch {
+          // upsertCachedSession já trata os próprios erros; este catch é rede de segurança
+          // para nunca deixar de incrementar sessionsVersion (fetch remoto no remount converge).
+        }
         setSessionsVersion((v) => v + 1);
         setSessaoAtiva({
           key: json.key,
