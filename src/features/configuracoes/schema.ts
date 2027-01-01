@@ -93,7 +93,7 @@ export type UpdateOpenClawConfigRequest = z.infer<
 // fallback NÃO É ancorado porque as chaves reais chegam como agent:<agentId>:<chave>; ancorar com ^
 // nunca casaria. Armadilha documentada: `dev-` sem prefixo `:` casa substrings de chave humana
 // (ex.: 'agent:x:code-review-ui' contém 'review-'). Regex inválida → config não corrompe:
-// safeParse falha e o chamador mantém o último valor válido + warn (ver apps/server/src/watchdog.ts).
+// safeParse falha e o chamador mantém o último valor válido + warn (ver o RunWatchdog no console antigo, repo openclaw-console).
 export const WatchdogConfigSchema = z.object({
   loopControlEnabled: z.boolean(),
   loopRepeats: z.number().int().min(2).max(12),
