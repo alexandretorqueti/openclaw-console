@@ -492,11 +492,13 @@ export function App() {
 
   // Observa transição processing true→false por sessão (após sessionStatesRef sincronizar)
   // para disparar o auto-flush da fila persistida quando o run termina.
-  // Gate de retomada: SEMPRE com previousStates → a função exige transição observada e o
-  // ramo "já estava ocioso" NÃO é aceito aqui; qualquer mudança incidental em runtime states
-  // não dispara POST automático. A retomada pós-mount/reload fica exclusivamente no efeito
-  // de 900ms acima (chama queueResumableSessions sem previousStates), preservando a janela
-  // que dá chance ao verifyRemoteSessionStatus/hidratação marcarem processing antes do primeiro envio.
+  // Gate de retomada: SEMPRE com previousStates → a função exige transição estrita
+  // (prev.processing === true) e o ramo "já estava ocioso" NÃO existe mais; qualquer
+  // mudança incidental em runtime states (reloadKey, SSE de outras sessões) não dispara
+  // POST automático. A retomada pós-mount/reload fica exclusivamente no efeito de 900ms
+  // acima — via maybeResumeQueuedFlush/drainNextQueuedMessage, que checam a ref de pausa
+  // e processamento ANTES do primeiro disparo — preservando a janela que dá chance ao
+  // verifyRemoteSessionStatus/hidratação marcarem processing antes do primeiro envio.
   const prevStatesRef = useRef<Record<string, SessionRuntimeState>>(sessionStates);
   useEffect(() => {
     const prevMap = prevStatesRef.current;
