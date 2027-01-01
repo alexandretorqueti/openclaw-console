@@ -221,6 +221,8 @@ export function queuePending(map: QueueMap, sessionKey: string): QueueItem[] {
 export interface QueueRuntimeState {
   processing?: boolean;
   aborting?: boolean;
+  /** Erro visível da sessão (falha de envio ou run encerrado em erro). Quando presente e não vazio, interrompe a cadeia de auto-flush. */
+  error?: string | null;
 }
 
 export interface QueueResumableInput {
@@ -235,19 +237,26 @@ export interface QueueResumableInput {
  *
  * Função pura: sem React, sem fetch e sem localStorage (o chamador passa o
  * mapa já carregado). Retorna chaves de sessão que:
- * - não estão `processing` nem `aborting` no estado atual; quando há histórico
- *   anterior (`previousStates` definido), exige transição observada nesta janela
- *   (`processing: true → false`) — a variante "já estava ocioso" só vale quando o
- *   chamador NÃO fornece histórico (efeito de mount/reload);
+ * - não estão `processing` nem `aborting` no estado atual E não têm `error` não vazio
+ *   (falha de envio ou run encerrado em erro interrompe a cadeia — o erro precisa
+ *   permanecer visível e nenhuma requisição nova é disparada até o usuário interagir);
+ *   quando há histórico anterior (`previousStates` definido), exige transição observada
+ *   nesta janela (`processing: true → false` estrita: `prev?.processing === true` e
+ *   `runtime?.processing !== true`) — a variante "já estava ocioso" (`alreadyIdle`)
+ *   NÃO existe mais: só vale quando o chamador não fornece histórico (mount/reload);
  * - têm fila em flush `IDLE` com itens pendentes (`queuePending` não vazio).
  *
  * Motivo da remoção do ramo `alreadyIdle` no watcher reativo (subtarefa 3, tarefa
  * postdeploy-b2215ca8): qualquer mudança incidental em runtime states com sessão
  * ociosa + fila IDLE disparava drain imediato, contornando a guarda de mount
  * (janela de 900ms + verifyRemoteSessionStatus/hidratação) e arriscando envio contra
- * sessão com run ativo remoto. A retomada pós-mount/reload continua via efeito de
- * 900ms, que chama esta função SEM `previousStates`. Decisão documentada aqui para
- * não reintroduzir o bypass sem aprovação.
+ * sessão com run ativo remoto. A variante tautológica (`becameIdle || alreadyIdle`
+ * ≡ `P || !P`) chegou a tornar `previousStates` código morto no bundle de produção —
+ * proibido reintroduzir. A retomada pós-mount/reload continua via efeito de 900ms,
+ * que chama esta função SEM `previousStates`. Guarda de `error`: sem ela, o catch de
+ * falha de envio (queueReturnToIdle + processing:false + error) fazia o watcher
+ * re-disparar `POST /api/chat/send` em loop sem backoff no render seguinte.
+ * Decisão documentada aqui para não reintroduzir o bypass sem aprovação.
  */
 export function queueResumableSessions(input: QueueResumableInput): string[] {
   const { runtimeStates, previousStates, queueMap } = input;
@@ -258,10 +267,13 @@ export function queueResumableSessions(input: QueueResumableInput): string[] {
 
     const runtime = runtimeStates[sessionKey];
     if (runtime?.processing || runtime?.aborting) continue;
+    // Guarda de erro: sessão com erro visível (falha de envio/run em erro) nunca retoma
+    // automaticamente — interrompe a cadeia e mantém o erro visível até interação manual.
+    if (runtime?.error) continue;
 
     if (previousStates) {
       const prev = previousStates[sessionKey];
-      const becameIdle = Boolean(prev?.processing && !runtime?.processing);
+      const becameIdle = prev?.processing === true && runtime?.processing !== true;
       // Sem `alreadyIdle`: com histórico presente só transição real true→false retoma —
       // ver doc da função (guarda anti-bypass do watcher).
       if (!becameIdle) continue;
