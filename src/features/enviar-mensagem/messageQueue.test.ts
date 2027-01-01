@@ -176,16 +176,44 @@ describe('messageQueue — máquina de estados do flush', () => {
     map = queueMarkRunStarted(map, 'sessao-1', NOW);
     map = queueMarkRunStarted(map, 'sessao-1', NOW); // duplicado: mantém WAITING_RUN
     expect(queueFlushState(map, 'sessao-1')).toBe('WAITING_RUN');
-    map = queueReturnToIdle(map, 'sessao-1', NOW); // WAITING_RUN: não retorna
+    const semInflight = { ...map['sessao-1'], inflightItem: undefined };
+    map = { ...map, ['sessao-1']: semInflight }; // slot WAITING_RUN sem item em voo
+    map = queueReturnToIdle(map, 'sessao-1', NOW); // sem inflight: permanece no-op
     expect(queueFlushState(map, 'sessao-1')).toBe('WAITING_RUN');
   });
 
-  it('returnToIdle devolve o inflight para a frente da fila', () => {
+  it('returnToIdle devolve o inflight para a frente da fila (SENDING → IDLE)', () => {
     let map = seed(['a', 1], ['b', 2]);
     map = queueNext(map, 'sessao-1', NOW).map;
+    expect(queueFlushState(map, 'sessao-1')).toBe('SENDING');
     map = queueReturnToIdle(map, 'sessao-1', NOW);
     expect(queueFlushState(map, 'sessao-1')).toBe('IDLE');
+    expect(map['sessao-1'].inflightItem).toBeUndefined();
     expect(queuePending(map, 'sessao-1').map((i) => i.id)).toEqual(['a', 'b']);
+  });
+
+  it('returnToIdle também funciona a partir de WAITING_RUN (run terminou em erro)', () => {
+    let map = seed(['a', 1], ['b', 2]);
+    map = queueNext(map, 'sessao-1', NOW).map; // SENDING com item 'a' em voo
+    map = queueMarkRunStarted(map, 'sessao-1', NOW); // WAITING_RUN (envio aceito)
+    expect(queueFlushState(map, 'sessao-1')).toBe('WAITING_RUN');
+    map = queueReturnToIdle(map, 'sessao-1', NOW);
+    expect(queueFlushState(map, 'sessao-1')).toBe('IDLE');
+    expect(map['sessao-1'].inflightItem).toBeUndefined();
+    expect(queuePending(map, 'sessao-1').map((i) => i.id)).toEqual(['a', 'b']);
+  });
+
+  it('returnToIdle é no-op quando flush já está IDLE ou não há inflight', () => {
+    const idle = seed(['a', 1]); // IDLE sem inflight
+    const afterNoop = queueReturnToIdle(idle, 'sessao-1', NOW);
+    expect(afterNoop).toBe(idle);
+    expect(queuePending(afterNoop, 'sessao-1').map((i) => i.id)).toEqual(['a']);
+
+    let map = seed(['a', 1], ['b', 2]);
+    map = queueNext(map, 'sessao-1', NOW).map; // SENDING com item em voo
+    map = queueReturnToIdle(map, 'sessao-1', NOW); // → IDLE (item devolvido)
+    const again = queueReturnToIdle(map, 'sessao-1', NOW); // IDLE: segunda chamada no-op
+    expect(again).toBe(map);
   });
 
   it('sessão com fila esgotada some do mapa após finishRun', () => {

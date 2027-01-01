@@ -190,10 +190,19 @@ export function queueFinishRun(map: QueueMap, sessionKey: string, now: number = 
   return commit(map, sessionKey, { ...rest, flush: 'IDLE' }, now);
 }
 
-/** SENDING → IDLE com o item devolvido à frente da fila (falha de envio antes do run). */
+/** SENDING ou WAITING_RUN → IDLE com o item em voo devolvido à frente da fila.
+ * Cobre falha de envio antes do run e término do run em erro (o slot pode já
+ * ter avançado para WAITING_RUN via `queueMarkRunStarted`). No-op quando o
+ * estado é IDLE ou não há inflight. */
 export function queueReturnToIdle(map: QueueMap, sessionKey: string, now: number = Date.now()): QueueMap {
   const current = map[sessionKey];
-  if (!current || current.flush !== 'SENDING' || !current.inflightItem) return map;
+  if (
+    !current ||
+    (current.flush !== 'SENDING' && current.flush !== 'WAITING_RUN') ||
+    !current.inflightItem
+  ) {
+    return map;
+  }
   const item = current.inflightItem;
   const { inflightItem: _drop, ...rest } = current;
   return commit(map, sessionKey, { ...rest, flush: 'IDLE', items: [item, ...rest.items] }, now);
