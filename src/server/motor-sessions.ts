@@ -2,7 +2,7 @@
  * motor-sessions.ts — registro/resync em lote das sessões gerenciadas pelo Motor v3. (Fantasmas E — Desvio 1b, subtarefa 2)
  *
  * MOTIVAÇÃO: o watchdog do BFF nunca deve reanimar/nudjar sessões criadas e supervisionadas pelo
- * Motor v3 (desvios de retomada automática viram corrida/takeover no Gateway). A guarda preferencial é REGISTRO EXPLÍCITO: quem sabe quais chaves são automatizadas é o próprio motor-v3, que cria prefixos novos o tempo todo — qualquer lista fixa de regex escaparia silenciosamente. Este módulo implementa a fonte desse registro; a aplicação da guarda em noteActivity()/noteChat() pertence à subtarefa 1 (módulo apps/server/src/watchdog.ts).
+ * Motor v3 (desvios de retomada automática viram corrida/takeover no Gateway). A guarda preferencial é REGISTRO EXPLÍCITO: quem sabe quais chaves são automatizadas é o próprio motor-v3, que cria prefixos novos o tempo todo — qualquer lista fixa de regex escaparia silenciosamente. Este módulo implementa a fonte desse registro; a aplicação da guarda em noteActivity()/noteChat() vive no RunWatchdog do console antigo (repo openclaw-console), não neste BFF — o arquivo de watchdog órfão aqui criado (sob apps/) nunca era compilado/importado e foi removido.
  *
  * ROTAS montadas por installMotorSessionsRoutes(app):
  *   POST /api/watchdog/motor-sessions  { keys: string[], mode?: "replace" | "merge" } → upsert + persistência JSON atômica
@@ -231,7 +231,7 @@ export function installMotorSessionsRoutes(app: express.Express, deps: MotorSess
  * (Fantasmas E — Desvio 1b, subtarefa 5) Deriva o flag booleano `managed` para as entradas do
  * estado do watchdog exposto em GET/PUT /api/watchdog. Fonte: registro explícito local
  * (`MotorSessionRegistry.has`) — as mesmas chaves que o Motor v3 informou ao criar as sessões.
- * A regex transitória de apps/server/src/watchdog.ts (`cfg.managedSessionKeyPattern`) NÃO é
+ * A regex transitória do RunWatchdog (`cfg.managedSessionKeyPattern`) NÃO é
  * aplicada nesta camada: ela só
  * existe no estado vivo do RunWatchdog (console antigo) e vale para a guarda de noteActivity/noteChat
  * (subtarefa 4), não para o registro local deste BFF — aqui a fonte preferencial é o registro
