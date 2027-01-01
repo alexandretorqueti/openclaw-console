@@ -184,6 +184,50 @@ export function queuePending(map: QueueMap, sessionKey: string): QueueItem[] {
   return map[sessionKey]?.items ?? [];
 }
 
+export interface QueueRuntimeState {
+  processing?: boolean;
+  aborting?: boolean;
+}
+
+export interface QueueResumableInput {
+  runtimeStates: Record<string, QueueRuntimeState>;
+  previousStates?: Record<string, QueueRuntimeState>;
+  queueMap: QueueMap;
+  now?: number;
+}
+
+/**
+ * Decide quais sessões podem retomar o flush da fila de mensagens.
+ *
+ * Função pura: sem React, sem fetch e sem localStorage (o chamador passa o
+ * mapa já carregado). Retorna chaves de sessão que:
+ * - não estão `processing` nem `aborting` no estado atual (cruzaram de
+ *   `processing: true` para `false` ou já estavam ociosas com fila consistente);
+ * - têm fila em flush `IDLE` com itens pendentes (`queuePending` não vazio).
+ */
+export function queueResumableSessions(input: QueueResumableInput): string[] {
+  const { runtimeStates, previousStates, queueMap } = input;
+  const resumable: string[] = [];
+
+  for (const [sessionKey, entry] of Object.entries(queueMap)) {
+    if (entry.flush !== 'IDLE' || entry.items.length === 0) continue;
+
+    const runtime = runtimeStates[sessionKey];
+    if (runtime?.processing || runtime?.aborting) continue;
+
+    if (previousStates) {
+      const prev = previousStates[sessionKey];
+      const becameIdle = Boolean(prev?.processing && !runtime?.processing);
+      const alreadyIdle = !prev?.processing && !runtime?.processing;
+      if (!becameIdle && !alreadyIdle) continue;
+    }
+
+    resumable.push(sessionKey);
+  }
+
+  return resumable;
+}
+
 // ---------------------------------------------------------------------------
 // Persistência (localStorage) — padrão de pendingMessages.ts
 // ---------------------------------------------------------------------------
