@@ -223,6 +223,34 @@ export async function upsertCachedSession(
   }
 }
 
+/**
+ * Aplica um patch parcial à sessão de `key` no registro do agente (edições fora de rename/upsert completo).
+ * Key inexistente, registro ausente ou inválido ⇒ no-op (retorna false) sem lançar.
+ * A entry resultante é revalidada (fail-closed) antes de gravar; como escrita parcial que é,
+ * preserva o savedAt do snapshot (mesma regra promovida para upsert/remove — nunca re-fresca o TTL).
+ */
+export async function patchCachedSession(
+  agentId: string,
+  key: string,
+  patch: Partial<SessaoItem>,
+): Promise<boolean> {
+  try {
+    const atual = validarPayload(await resolverStore().read(agentId)); // lê-modifica-grava sempre sobre o registro persistido
+    if (!atual) return false; // registro ausente/inválido ⇒ no-op
+    const indice = atual.sessions.findIndex((s) => s.key === key);
+    if (indice < 0) return false; // key inexistente ⇒ no-op (patch não cria sessão)
+    const sessions = [...atual.sessions];
+    sessions[indice] = { ...sessions[indice], ...patch }; // merge do patch preservando a ordem do restante
+    const entry: AgentSessionCacheEntry = { ...atual, sessions }; // escrita parcial: mesma regra do upsert/remove — nunca re-fresca o snapshot
+    const validada = validarPayload(entry); // fail-closed: patch que invide a entry não é gravado
+    if (!validada) return false;
+    return await resolverStore().write(agentId, validada);
+  } catch (err) {
+    console.warn('[session-cache] falha ao aplicar patch de sessão no cache', err);
+    return false;
+  }
+}
+
 /** Remove uma sessão do registro do agente, preservando nextOffset/hasMore/savedAt originais. */
 export async function removeCachedSession(
   agentId: string,

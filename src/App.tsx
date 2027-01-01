@@ -54,7 +54,17 @@ import {
   ListarSessoesResponseSchema,
   type SessaoItem,
 } from './features/listar-sessoes/schema';
-import { upsertCachedSession } from './features/listar-sessoes/sessionCache';
+import {
+  patchCachedSession,
+  upsertCachedSession,
+} from './features/listar-sessoes/sessionCache';
+
+// Callback do composition root p/ useChatNotifications: espelha no cache local as sessões marcadas como lidas.
+const handleSessoesMarcadasLidas = (items: Array<{ key: string; agentId: string }>) => {
+  for (const item of items) {
+    void patchCachedSession(item.agentId, item.key, { unread: false });
+  }
+};
 
 interface SessionRuntimeState {
   processing: boolean;
@@ -178,6 +188,7 @@ export function App() {
   } = useChatNotifications({
     activeNav,
     activeSessionKey: sessaoAtiva?.key ?? null,
+    onSessoesMarcadasLidas: handleSessoesMarcadasLidas,
   });
 
   const touchAgentActivity = useCallback((targetAgentId: string | undefined, ts: number) => {
@@ -1038,6 +1049,12 @@ export function App() {
     setSessaoAtiva((prev) =>
       prev ? { ...prev, model, ...(modelProvider ? { modelProvider } : {}) } : prev,
     );
+    // Write-through no cache: sem isso, trocar de agente/voltar/recarregar dentro
+    // do TTL de 60s restaura a sessão com model/modelProvider antigos.
+    void patchCachedSession(sessaoAtiva.agentId, sessaoAtiva.key, {
+      model,
+      ...(modelProvider !== undefined ? { modelProvider } : {}),
+    });
   }
 
   const currentModelRef = sessaoAtiva?.model
