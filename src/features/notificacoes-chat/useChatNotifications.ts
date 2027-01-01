@@ -28,11 +28,20 @@ const SessionsVerifySchema = z.object({
 interface UseChatNotificationsOptions {
   activeNav: string;
   activeSessionKey: string | null;
+  /**
+   * Callback de composição (composition root): invocado pelo composition root
+   * para espelhar no cache local as sessões marcadas como lidas via PATCH exitoso.
+   * A fatia notificacoes-chat nao conhece o cache local (regra de ouro VSA).
+   */
+  onSessoesMarcadasLidas?: (
+    items: Array<{ key: string; agentId: string }>,
+  ) => void;
 }
 
 export function useChatNotifications({
   activeNav,
   activeSessionKey,
+  onSessoesMarcadasLidas,
 }: UseChatNotificationsOptions) {
   const [notifications, setNotifications] = useState<ChatNotificationItem[]>([]);
   const [toast, setToast] = useState<ChatNotificationItem | null>(null);
@@ -263,7 +272,7 @@ export function useChatNotifications({
       );
       setToast((curr) => (curr && keys.has(curr.session.key) ? null : curr));
 
-      await Promise.allSettled(
+      const results = await Promise.allSettled(
         sessionsToMark.map((session) =>
           fetch('/api/sessions', {
             method: 'PATCH',
@@ -273,11 +282,24 @@ export function useChatNotifications({
               agentId: session.agentId,
               unread: false,
             }),
-          }),
+          }).then((res) => ({ res, session })),
         ),
       );
+      // Write-through no cache local apenas para os PATCHs bem-sucedidos (res.ok);
+      // a fatia não conhece o cache — quem espelha é o composition root via callback.
+      if (onSessoesMarcadasLidas) {
+        const lidas = results
+          .filter(
+            (r): r is PromiseFulfilledResult<{
+              res: Response;
+              session: { key: string; agentId: string };
+            }> => r.status === 'fulfilled' && r.value.res.ok,
+          )
+          .map((r) => ({ key: r.value.session.key, agentId: r.value.session.agentId }));
+        if (lidas.length > 0) onSessoesMarcadasLidas(lidas);
+      }
     },
-    [],
+    [onSessoesMarcadasLidas],
   );
 
   // Quando o usuário abre uma sessão na tela de Sessões, marca como lida automaticamente

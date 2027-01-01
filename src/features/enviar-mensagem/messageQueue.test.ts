@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  QUEUE_CHANGED_EVENT,
   QUEUE_STORAGE_KEY,
   QUEUE_TTL_MS,
   loadPersistedQueue,
@@ -16,6 +17,7 @@ import {
   queueReturnToIdle,
   reconcileQueueFromStorage,
   savePersistedQueue,
+  subscribeQueueChanges,
   type QueueMap,
 } from './messageQueue';
 import type { SessionQueue } from './schema';
@@ -352,5 +354,107 @@ describe('messageQueue — sincronização cross-tab (reconcile)', () => {
     const merged = reconcileQueueFromStorage(local, {}, otherRemote, NOW);
     expect(merged.s1).toBe(local.s1);
     expect(merged.s2).toBeDefined();
+  });
+});
+
+describe('messageQueue — notificação interna (mesma aba)', () => {
+  it('emite notificação para assinantes em cada caminho de escrita persistido', () => {
+    const store = createMemoryStorage();
+    const events: QueueMap[] = [];
+    const unsubscribe = subscribeQueueChanges((snapshot) => {
+      events.push(snapshot);
+    });
+
+    try {
+      // 1. enqueue
+      let state = queueEnqueue({}, 's1', { id: 'id-1', text: 'msg 1' }, NOW);
+      savePersistedQueue(state, store);
+      expect(events).toHaveLength(1);
+      expect(queuePending(events[0], 's1').map((i) => i.id)).toEqual(['id-1']);
+
+      // 2. enqueue segundo item + remove
+      state = queueEnqueue(state, 's1', { id: 'id-2', text: 'msg 2' }, NOW + 1);
+      savePersistedQueue(state, store);
+      expect(events).toHaveLength(2);
+
+      state = queueRemove(state, 's1', 'id-2', NOW + 2);
+      savePersistedQueue(state, store);
+      expect(events).toHaveLength(3);
+      expect(queuePending(events[2], 's1').map((i) => i.id)).toEqual(['id-1']);
+
+      // 3. queueNext (IDLE → SENDING)
+      let nextResult = queueNext(state, 's1', NOW + 3);
+      state = nextResult.map;
+      savePersistedQueue(state, store);
+      expect(events).toHaveLength(4);
+      expect(events[3].s1?.inflightItem?.id).toBe('id-1');
+
+      // 4. queueReturnToIdle (SENDING → IDLE, devolve item à frente)
+      state = queueReturnToIdle(state, 's1', NOW + 4);
+      savePersistedQueue(state, store);
+      expect(events).toHaveLength(5);
+      expect(events[4].s1?.flush).toBe('IDLE');
+      expect(queuePending(events[4], 's1').map((i) => i.id)).toEqual(['id-1']);
+
+      // 5. queueNext + queueMarkRunStarted (SENDING → WAITING_RUN)
+      nextResult = queueNext(state, 's1', NOW + 5);
+      state = queueMarkRunStarted(nextResult.map, 's1', NOW + 6);
+      savePersistedQueue(state, store);
+      expect(events).toHaveLength(6);
+      expect(events[5].s1?.flush).toBe('WAITING_RUN');
+
+      // 6. queueFinishRun (WAITING_RUN → IDLE, remove última entrada e limpa storage)
+      state = queueFinishRun(state, 's1', NOW + 7);
+      savePersistedQueue(state, store);
+      expect(events).toHaveLength(7);
+      expect(events[6].s1).toBeUndefined();
+      expect(store.getItem(QUEUE_STORAGE_KEY)).toBeNull();
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('cancela assinatura sem vazar listeners após unsubscribe', () => {
+    const store = createMemoryStorage();
+    let calls = 0;
+    const unsubscribe = subscribeQueueChanges(() => {
+      calls += 1;
+    });
+
+    const state = queueEnqueue({}, 's1', { id: 'id-1', text: 'oi' }, NOW);
+    savePersistedQueue(state, store);
+    expect(calls).toBe(1);
+
+    unsubscribe();
+    savePersistedQueue(state, store);
+    expect(calls).toBe(1);
+  });
+
+  it('dispara CustomEvent no window quando disponível e mantém a chave v1', () => {
+    const store = createMemoryStorage();
+    expect(QUEUE_STORAGE_KEY).toBe('painel:chat-queue:v1');
+
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const dispatched: Array<{ type: string; detail: unknown }> = [];
+    (globalThis as { window?: unknown }).window = {
+      dispatchEvent: (ev: Event) => {
+        dispatched.push({ type: ev.type, detail: (ev as CustomEvent).detail });
+        return true;
+      },
+    };
+
+    try {
+      const state = queueEnqueue({}, 's1', { id: 'id-ev', text: 'evento' }, NOW);
+      savePersistedQueue(state, store);
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0].type).toBe(QUEUE_CHANGED_EVENT);
+      expect(queuePending(dispatched[0].detail as QueueMap, 's1').map((i) => i.id)).toEqual(['id-ev']);
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
   });
 });
