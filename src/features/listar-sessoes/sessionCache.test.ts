@@ -238,4 +238,68 @@ describe('cache local das listas de sessões por agente', () => {
     expect(removerSessaoPorKey(lista, 'b').map((s) => s.key)).toEqual(['a', 'c']);
     expect(lista).toHaveLength(3); // entrada original intacta (função pura)
   });
+
+  // Regressão pós-deploy (task-p19-1407): store assíncrono com latência não-nula (5ms)
+  const criarStoreAssincrono = (mem: Map<string, unknown>, delayMs = 5) => ({
+    read: async (id: string) => {
+      await new Promise((r) => setTimeout(r, delayMs));
+      return mem.get(id);
+    },
+    write: async (id: string, entry: unknown) => {
+      await new Promise((r) => setTimeout(r, delayMs));
+      mem.set(id, entry);
+      return true;
+    },
+  });
+
+  it('CENARIO_1_RACE: com store assíncrono (5ms), aguardar upsertCachedSession antes do loadAgentCache preserva a nova sessão', async () => {
+    const mem = criarMemoria();
+    setSessaoCacheStore(criarStoreAssincrono(mem, 5));
+
+    await saveAgentCache('main', {
+      sessions: [{ ...baseSessao, key: 'agent:main:dashboard:old', updatedAt: 100 }],
+    });
+
+    const ok = await upsertCachedSession('main', {
+      ...baseSessao,
+      key: 'agent:main:dashboard:new',
+      updatedAt: 200,
+    });
+    expect(ok).toBe(true);
+
+    const lido = await loadAgentCache('main');
+    const loadedKeys = lido?.sessions.map((s) => s.key) ?? [];
+    expect(loadedKeys).toContain('agent:main:dashboard:new');
+    expect(loadedKeys).toContain('agent:main:dashboard:old');
+  });
+
+  it('CENARIO_2_COLD_CREATE: upsert em cache frio com store assíncrono (5ms) não fica isCacheFresh=true com lista parcial', async () => {
+    const mem = criarMemoria();
+    setSessaoCacheStore(criarStoreAssincrono(mem, 5));
+
+    const ok = await upsertCachedSession('main', {
+      ...baseSessao,
+      key: 'agent:main:dashboard:new',
+      updatedAt: 200,
+    });
+    expect(ok).toBe(true);
+
+    const lido = await loadAgentCache('main');
+    expect(lido?.sessions.map((s) => s.key)).toEqual(['agent:main:dashboard:new']);
+    expect(isCacheFresh(lido)).toBe(false); // força fetch remoto para recuperar demais sessões
+
+    // Revalidação remota traz a lista completa e volta a marcar o cache como fresco
+    await saveAgentCache('main', {
+      sessions: [
+        { ...baseSessao, key: 'agent:main:dashboard:new', updatedAt: 200 },
+        { ...baseSessao, key: 'agent:main:dashboard:old', updatedAt: 100 },
+      ],
+    });
+    const revalidado = await loadAgentCache('main');
+    expect(isCacheFresh(revalidado)).toBe(true);
+    expect(revalidado?.sessions.map((s) => s.key)).toEqual([
+      'agent:main:dashboard:new',
+      'agent:main:dashboard:old',
+    ]);
+  });
 });
