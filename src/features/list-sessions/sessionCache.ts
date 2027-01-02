@@ -4,7 +4,12 @@ import { SessionItemSchema } from './schema';
 import type { SessionItem } from './schema';
 
 export const CACHE_DB_NAME = 'openclaw-painel';
-export const CACHE_STORE_NAME = 'sessoes-list'; // keyed by agentId via put(valor, chave)
+// Legado-migracao: nome PT antigo do object store, removido no upgrade v1→v2.
+// Perda de dados aceitável por design (cache TTL curto — ver CACHE_TTL_MS_PADRAO).
+const LEGACY_STORE_NAME_PT = 'sessoes-list'; // legado-migracao: só usado para deletar o store antigo no onupgradeneeded
+export const CACHE_STORE_NAME = 'sessions-list'; // keyed by agentId via put(valor, chave)
+/** Versão atual do schema IndexedDB. Bump dispara o onupgradeneeded que migra o store legado. */
+export const CACHE_DB_VERSION = 2;
 export const CACHE_TTL_MS_PADRAO = 60_000;
 
 /** Registro persistido da list de sessões de um agente. */
@@ -107,11 +112,14 @@ function validatePayload(payload: unknown): AgentSessionCacheEntry | null {
 
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(CACHE_DB_NAME, 1); // resolvido em tempo de chamada — seguro sob Node/vitest
+    const request = indexedDB.open(CACHE_DB_NAME, CACHE_DB_VERSION); // resolvido em tempo de chamada — seguro sob Node/vitest
     request.onupgradeneeded = () => {
       const db = request.result;
       if (!db.objectStoreNames.contains(CACHE_STORE_NAME)) {
         db.createObjectStore(CACHE_STORE_NAME); // chave out-of-line: agentId via put(valor, agentId)
+      }
+      if (db.objectStoreNames.contains(LEGACY_STORE_NAME_PT)) {
+        db.deleteObjectStore(LEGACY_STORE_NAME_PT); // legado-migracao: remove o store PT antigo; dados perdidos são aceitáveis (cache TTL curto)
       }
     };
     request.onsuccess = () => resolve(request.result);

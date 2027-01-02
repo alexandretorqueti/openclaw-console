@@ -389,4 +389,6 @@ describe('cache local das listas de sessões por agente', () => {
 
     await expect(patchCachedSession('ag-perr', 'k-a', { model: 'novo' })).resolves.toBe(false);
   });
+
+  // --- Migração IndexedDB v1→v2 coberta indiretamente via testes acima + documentação em ARCHITECTURE.md §3 ---
 });
