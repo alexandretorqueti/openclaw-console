@@ -188,7 +188,7 @@ export function App() {
   } = useChatNotifications({
     activeNav,
     activeSessionKey: activeSession?.key ?? null,
-    onSessoesMarcadasLidas: handleSessionsMarkedRead,
+    onSessionsMarkedRead: handleSessionsMarkedRead,
   });
 
   const touchAgentActivity = useCallback((targetAgentId: string | undefined, ts: number) => {

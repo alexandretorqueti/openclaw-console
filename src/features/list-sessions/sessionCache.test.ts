@@ -43,17 +43,17 @@ describe('cache local das listas de sessões por agente', () => {
     });
     expect(gravado).toBe(true);
 
-    const lido = await loadAgentCache('ag-1');
-    expect(lido?.sessions).toHaveLength(1);
-    expect(lido?.nextOffset).toBe(50);
-    expect(lido?.hasMore).toBe(true);
-    expect(typeof lido?.savedAt).toBe('number');
+    const read = await loadAgentCache('ag-1');
+    expect(read?.sessions).toHaveLength(1);
+    expect(read?.nextOffset).toBe(50);
+    expect(read?.hasMore).toBe(true);
+    expect(typeof read?.savedAt).toBe('number');
   });
 
   it('loadAgentCache devolve null para agente sem cache', async () => {
     setSessionCacheStore({ read: async () => undefined, write: async () => true });
-    const lido = await loadAgentCache('ag-vazio');
-    expect(lido).toBeNull();
+    const read = await loadAgentCache('ag-vazio');
+    expect(read).toBeNull();
   });
 
   it('upsertCachedSession substitui sessão da mesma key e reordena por recência', async () => {
@@ -78,10 +78,10 @@ describe('cache local das listas de sessões por agente', () => {
     });
 
     expect(ok).toBe(true);
-    const lido = await loadAgentCache('ag-up');
-    expect(lido?.sessions).toHaveLength(2); // substituiu k-a em vez de duplicar
-    expect(lido?.sessions[0]?.key).toBe('k-a'); // mais recente primeiro após upsert
-    expect(lido?.sessions[0]?.title).toBe('Chat A atualizado');
+    const read = await loadAgentCache('ag-up');
+    expect(read?.sessions).toHaveLength(2); // substituiu k-a em vez de duplicar
+    expect(read?.sessions[0]?.key).toBe('k-a'); // mais recente primeiro após upsert
+    expect(read?.sessions[0]?.title).toBe('Chat A atualizado');
   });
 
   it('removeCachedSession remove a sessão da key sem afetar as demais', async () => {
@@ -102,10 +102,10 @@ describe('cache local das listas de sessões por agente', () => {
 
     const ok = await removeCachedSession('ag-rm', 'k-x');
     expect(ok).toBe(true);
-    const lido = await loadAgentCache('ag-rm');
-    expect(lido?.sessions.map((s) => s.key)).toEqual(['k-y']); // só k-x saiu
-    expect(lido?.nextOffset).toBe(40); // metadados preservados após remoção
-    expect(lido?.hasMore).toBe(true);
+    const read = await loadAgentCache('ag-rm');
+    expect(read?.sessions.map((s) => s.key)).toEqual(['k-y']); // só k-x saiu
+    expect(read?.nextOffset).toBe(40); // metadados preservados após remoção
+    expect(read?.hasMore).toBe(true);
   });
 
   it('upsertCachedSession sobre registro inexistente grava entrada não-fresca (força fetch remoto)', async () => {
@@ -118,9 +118,9 @@ describe('cache local das listas de sessões por agente', () => {
     const ok = await upsertCachedSession('ag-frio', { ...baseSessao, key: 'k-nova' });
     expect(ok).toBe(true);
 
-    const lido = await loadAgentCache('ag-frio');
-    expect(lido?.sessions.map((s) => s.key)).toEqual(['k-nova']); // sessão presente no registro
-    expect(isCacheFresh(lido)).toBe(false); // escrita parcial sem base nunca re-fresca o TTL
+    const read = await loadAgentCache('ag-frio');
+    expect(read?.sessions.map((s) => s.key)).toEqual(['k-nova']); // sessão presente no registro
+    expect(isCacheFresh(read)).toBe(false); // escrita parcial sem base nunca re-fresca o TTL
   });
 
   it('upsertCachedSession sobre registro existente preserva o savedAt anterior (não re-fresca)', async () => {
@@ -141,12 +141,12 @@ describe('cache local das listas de sessões por agente', () => {
     const ok = await upsertCachedSession('ag-pres', { ...baseSessao, key: 'k-nova', updatedAt: 20 });
     expect(ok).toBe(true);
 
-    const lido = await loadAgentCache('ag-pres');
-    expect(lido?.savedAt).toBe(savedAtAntigo); // frescor original intocado pela escrita parcial
-    expect(lido?.nextOffset).toBe(7); // metadados do registro existente preservados
-    expect(lido?.hasMore).toBe(true);
-    expect(lido?.sessions.map((s) => s.key)).toEqual(['k-nova', 'k-velha']); // merge/order por recência mantidos
-    expect(isCacheFresh(lido)).toBe(false); // expirado continua expirado ⇒ fetch remoto não é pulado
+    const read = await loadAgentCache('ag-pres');
+    expect(read?.savedAt).toBe(savedAtAntigo); // frescor original intocado pela escrita parcial
+    expect(read?.nextOffset).toBe(7); // metadados do registro existente preservados
+    expect(read?.hasMore).toBe(true);
+    expect(read?.sessions.map((s) => s.key)).toEqual(['k-nova', 'k-velha']); // merge/order por recência mantidos
+    expect(isCacheFresh(read)).toBe(false); // expirado continua expirado ⇒ fetch remoto não é pulado
   });
 
   it('removeCachedSession com registro existente preserva o savedAt (não re-fresca)', async () => {
@@ -167,10 +167,10 @@ describe('cache local das listas de sessões por agente', () => {
 
     const ok = await removeCachedSession('ag-rm-pres', 'k-x');
     expect(ok).toBe(true);
-    const lido = await loadAgentCache('ag-rm-pres');
-    expect(lido?.sessions.map((s) => s.key)).toEqual(['k-y']);
-    expect(lido?.savedAt).toBe(savedAtAntigo); // mesma regra de escrita parcial do upsert
-    expect(isCacheFresh(lido)).toBe(false);
+    const read = await loadAgentCache('ag-rm-pres');
+    expect(read?.sessions.map((s) => s.key)).toEqual(['k-y']);
+    expect(read?.savedAt).toBe(savedAtAntigo); // mesma regra de escrita parcial do upsert
+    expect(isCacheFresh(read)).toBe(false);
   });
 
   it('removeCachedSession sem registro válido é no-op (não escreve nada)', async () => {
@@ -198,15 +198,15 @@ describe('cache local das listas de sessões por agente', () => {
 
   it('payload corrompido vira cache perdido (null) na leitura', async () => {
     setSessionCacheStore({ read: async () => ({ sessions: [{ key: 'x' }] }), write: async () => true });
-    const lido = await loadAgentCache('ag-corrompido');
-    expect(lido).toBeNull(); // item inválido ⇒ registro inteiro descartado
+    const read = await loadAgentCache('ag-corrompido');
+    expect(read).toBeNull(); // item inválido ⇒ registro inteiro descartado
   });
 
   it('sem IndexedDB o módulo não lança: leitura null e escrita no-op', async () => {
     setSessionCacheStore(null); // restaura o store padrão (no-op sem indexedDB no ambiente Node)
 
-    const lido = await loadAgentCache('ag-sem-idb');
-    expect(lido).toBeNull(); // sem IDB ⇒ cache perdido, nunca lança
+    const read = await loadAgentCache('ag-sem-idb');
+    expect(read).toBeNull(); // sem IDB ⇒ cache perdido, nunca lança
 
     const gravado = await saveAgentCache('ag-sem-idb', {
       sessions: [baseSessao],
@@ -268,8 +268,8 @@ describe('cache local das listas de sessões por agente', () => {
     });
     expect(ok).toBe(true);
 
-    const lido = await loadAgentCache('main');
-    const loadedKeys = lido?.sessions.map((s) => s.key) ?? [];
+    const read = await loadAgentCache('main');
+    const loadedKeys = read?.sessions.map((s) => s.key) ?? [];
     expect(loadedKeys).toContain('agent:main:dashboard:new');
     expect(loadedKeys).toContain('agent:main:dashboard:old');
   });
@@ -285,9 +285,9 @@ describe('cache local das listas de sessões por agente', () => {
     });
     expect(ok).toBe(true);
 
-    const lido = await loadAgentCache('main');
-    expect(lido?.sessions.map((s) => s.key)).toEqual(['agent:main:dashboard:new']);
-    expect(isCacheFresh(lido)).toBe(false); // força fetch remoto para recuperar demais sessões
+    const read = await loadAgentCache('main');
+    expect(read?.sessions.map((s) => s.key)).toEqual(['agent:main:dashboard:new']);
+    expect(isCacheFresh(read)).toBe(false); // força fetch remoto para recuperar demais sessões
 
     // Revalidação remota traz a list completa e volta a marcar o cache como fresco
     await saveAgentCache('main', {
@@ -325,16 +325,16 @@ describe('cache local das listas de sessões por agente', () => {
     const ok = await patchCachedSession('ag-patch', 'k-a', { model: 'novo', modelProvider: 'x' });
     expect(ok).toBe(true);
 
-    const lido = await loadAgentCache('ag-patch');
-    const ka = lido?.sessions.find((s) => s.key === 'k-a');
+    const read = await loadAgentCache('ag-patch');
+    const ka = read?.sessions.find((s) => s.key === 'k-a');
     expect(ka?.model).toBe('novo'); // patch aplicado
     expect(ka?.modelProvider).toBe('x');
     expect(ka?.unread).toBe(true); // campos fora do patch preservados
     expect(ka?.title).toBe('Chat 01');
-    expect(lido?.sessions).toHaveLength(2); // k-b intacta
-    expect(lido?.sessions.find((s) => s.key === 'k-b')?.updatedAt).toBe(100);
-    expect(lido?.nextOffset).toBe(30); // metadados preservados
-    expect(lido?.hasMore).toBe(false);
+    expect(read?.sessions).toHaveLength(2); // k-b intacta
+    expect(read?.sessions.find((s) => s.key === 'k-b')?.updatedAt).toBe(100);
+    expect(read?.nextOffset).toBe(30); // metadados preservados
+    expect(read?.hasMore).toBe(false);
   });
 
   it('patchCachedSession em key inexistente é no-op sem lançar', async () => {
