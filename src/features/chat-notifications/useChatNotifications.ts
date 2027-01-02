@@ -33,7 +33,7 @@ interface UseChatNotificationsOptions {
    * para espelhar no cache local as sessões marcadas como lidas via PATCH exitoso.
    * A fatia notificacoes-chat nao conhece o cache local (regra de ouro VSA).
    */
-  onSessoesMarcadasLidas?: (
+  onSessionsMarkedRead?: (
     items: Array<{ key: string; agentId: string }>,
   ) => void;
 }
@@ -41,7 +41,7 @@ interface UseChatNotificationsOptions {
 export function useChatNotifications({
   activeNav,
   activeSessionKey,
-  onSessoesMarcadasLidas,
+  onSessionsMarkedRead,
 }: UseChatNotificationsOptions) {
   const [notifications, setNotifications] = useState<ChatNotificationItem[]>([]);
   const [toast, setToast] = useState<ChatNotificationItem | null>(null);
@@ -287,8 +287,8 @@ export function useChatNotifications({
       );
       // Write-through no cache local apenas para os PATCHs bem-sucedidos (res.ok);
       // a fatia não conhece o cache — quem espelha é o composition root via callback.
-      if (onSessoesMarcadasLidas) {
-        const lidas = results
+      if (onSessionsMarkedRead) {
+        const readKeys = results
           .filter(
             (r): r is PromiseFulfilledResult<{
               res: Response;
@@ -296,10 +296,10 @@ export function useChatNotifications({
             }> => r.status === 'fulfilled' && r.value.res.ok,
           )
           .map((r) => ({ key: r.value.session.key, agentId: r.value.session.agentId }));
-        if (lidas.length > 0) onSessoesMarcadasLidas(lidas);
+        if (readKeys.length > 0) onSessionsMarkedRead(readKeys);
       }
     },
-    [onSessoesMarcadasLidas],
+    [onSessionsMarkedRead],
   );
 
   // Quando o usuário abre uma sessão na tela de Sessões, marca como lida automaticamente
