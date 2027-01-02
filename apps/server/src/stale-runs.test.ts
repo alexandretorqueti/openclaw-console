@@ -4,6 +4,7 @@ import type { Session } from "@alexandretorqueti/openclaw-console-contracts";
 import {
   applyStaleRunGuard,
   DEFAULT_STALE_RUN_MS,
+  TERMINAL_RUN_GRACE_MS,
   isTerminalSessionStatus,
   resolveStaleRun,
 } from "./stale-runs.js";
@@ -11,7 +12,11 @@ import {
 const NOW = 1_800_000_000_000;
 const MIN = 60_000;
 
-function session(overrides: Partial<Session> = {}): Session {
+// lastSeen NÃO é campo do contrato Session — é o heartbeat injetado pelo BFF.
+// O helper aceita overrides extra para os testes da cascata.
+type SessionOverrides = Partial<Session> & { lastSeen?: number };
+
+function session(overrides: SessionOverrides = {}): Session {
   return {
     key: overrides.key ?? "agent:main:dashboard:a",
     sessionId: "sid-1",
@@ -86,6 +91,67 @@ test("sessão já ociosa nunca é marcada (hasActiveRun false)", () => {
   assert.equal(decision.stale, false);
 });
 
+// ── Heartbeat lastSeen por sessão (tarefa RAIZ postdeploy-6f5b8732) ───────────────
+// Falso-sucesso #817/#822/#823: run parado além da janela mas com frames WS
+// recentes era marcado como fantasma. lastSeen recente deve segurar a decisão.
+
+test("Teste 1 — heartbeat recente segura a sessão mesmo com updatedAt/lastActivityAt antigos", () => {
+  // Critério exato da spec: sem status terminal, timestamps persistidos velhos
+  // (NOW - 119min > staleMs de 60min), heartbeat há 30s (< threshold).
+  const decision = resolveStaleRun(
+    session({ updatedAt: NOW - 119 * MIN, lastActivityAt: NOW - 119 * MIN, lastSeen: NOW - 30_000 }),
+    { now: NOW },
+  );
+  assert.equal(decision.stale, false);
+});
+
+test("Teste 2a — sem heartbeat e timestamps velhos continua no-activity (sem regressão)", () => {
+  const decision = resolveStaleRun(session({ updatedAt: NOW - 119 * MIN, lastActivityAt: NOW - 119 * MIN }), { now: NOW });
+  assert.equal(decision.stale, true);
+  assert.equal(decision.reason, "no-activity");
+});
+
+test("Teste 2b — heartbeat antigo demais (> staleMs) não salva a sessão", () => {
+  // Sem outros timestamps persistidos, o único sinal é um heartbeat velho
+  // além da janela → continua fantasma no-activity.
+  const decision = resolveStaleRun(session({ lastSeen: NOW - DEFAULT_STALE_RUN_MS }), { now: NOW });
+  assert.equal(decision.stale, true);
+  assert.equal(decision.reason, "no-activity");
+});
+
+test("Teste 3a — cascata ~83: anchor = max(lastSignal, endedAt) respeita lastSeen", () => {
+  // Sem status terminal: anchor = Math.max(lastSignal, endedAt). Com endedAt
+  // velho (próprio de um encerramento antigo) mas frames WS recentes,
+  // lastSeen vence na cascata e o guarda NÃO opina (sem falso-positivo).
+  const heldByHeartbeat = resolveStaleRun(
+    session({ updatedAt: NOW - 200 * MIN, lastActivityAt: NOW - 200 * MIN, endedAt: NOW - 500 * MIN, lastSeen: NOW - MIN }),
+    { now: NOW },
+  );
+  assert.equal(heldByHeartbeat.stale, false);
+
+  // Ramo no-activity sem heartbeat usa os timestamps velhos e o idleMs reflete
+  // a âncora Math.max(lastSignal, endedAt) — aqui todos iguais há 119min.
+  const staleWithout = resolveStaleRun(session({ updatedAt: NOW - 119 * MIN }), { now: NOW });
+  assert.equal(staleWithout.stale, true);
+  assert.equal(staleWithout.idleMs, 119 * MIN);
+});
+
+test("Teste 3b — cascata ~76 terminal sem endedAt: âncora vira lastSignal e heartbeat recente impede fantasma", () => {
+  // Status terminal SEM endedAt: anchor = endedAt || lastSignal. Antes do fix,
+  // só updatedAt/lastActivityAt entravam; com lastSeen dentro da carência
+  // (TERMINAL_RUN_GRACE_MS) a sessão é salva.
+  const saved = resolveStaleRun(
+    session({ status: "done", updatedAt: NOW - 266 * MIN, lastSeen: NOW - TERMINAL_RUN_GRACE_MS + MIN }),
+    { now: NOW },
+  );
+  assert.equal(saved.stale, false);
+
+  // Sem heartbeat, o mesmo estado continua fantasma terminal (sem regressão).
+  const stillGhost = resolveStaleRun(session({ status: "done", updatedAt: NOW - 266 * MIN }), { now: NOW });
+  assert.equal(stillGhost.stale, true);
+  assert.equal(stillGhost.reason, "terminal");
+});
+
 test("applyStaleRunGuard limpa o flag, devolve a lista de resgatadas e preserva archived", () => {
   const input = [
     { ...session({ key: "agent:main:a", status: "done", endedAt: NOW - 266 * MIN }), state: "active" as const },
@@ -105,4 +171,23 @@ test("applyStaleRunGuard limpa o flag, devolve a lista de resgatadas e preserva 
   ]);
   // não muta a entrada original
   assert.equal(input[0]!.hasActiveRun, true);
+});
+
+test("applyStaleRunGuard injeta lastSeen via lastSeenOf e salva sessão viva", () => {
+  const input = [
+    { ...session({ key: "agent:main:a", updatedAt: NOW - 119 * MIN }), state: "active" as const },
+    { ...session({ key: "agent:main:b", updatedAt: NOW - 119 * MIN }), state: "active" as const },
+  ];
+  const heartbeats = new Map<string, number>([["agent:main:a", NOW - 30_000]]);
+  const { sessions, rescued } = applyStaleRunGuard(input, {
+    now: NOW,
+    lastSeenOf: (key) => heartbeats.get(key),
+  });
+
+  // `a` tem heartbeat recente → sobrevive; `b` sem entrada no Map → fantasma.
+  assert.deepEqual(sessions.map((s) => ({ key: s.key, hasActiveRun: s.hasActiveRun })), [
+    { key: "agent:main:a", hasActiveRun: true },
+    { key: "agent:main:b", hasActiveRun: false },
+  ]);
+  assert.deepEqual(rescued.map((r) => r.key), ["agent:main:b"]);
 });

@@ -110,6 +110,7 @@ setInterval(() => {
   const cutoff = Date.now() - 15 * 60_000;
   for (const [runId, seenAt] of activeRuns) if (seenAt < cutoff) activeRuns.delete(runId);
 }, 60_000).unref?.();
+
 async function waitForNoActiveRuns(timeoutMs: number): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (activeRuns.size > 0 && Date.now() < deadline) await new Promise((done) => setTimeout(done, 1_500));
@@ -308,8 +309,16 @@ gateway.on("event", (frame: GatewayEventFrame) => {
   // Gateway. Sem repassar, o front só os vê quando o histórico é rebuscado no
   // fim da execução (final/aborted/error) ou num F5.
   const activity = normalizeAgentEvent(frame); if (activity) { watchdog.noteActivity(activity); sse("activity", activity); }
+  // Heartbeat por sessão: TODO frame que carregar sessionKey conta como sinal de
+  // vida para o guarda stale-runs (ver sessionHeartbeats abaixo). chat/activity já
+  // vieram normalizados acima; sessions.changed extrai a key logo abaixo e também
+  // registra aqui — sem duplicar decisão em dois ramos.
+  if (typeof event?.sessionKey === "string") sessionHeartbeats.set(event.sessionKey, Date.now());
+  else if (typeof activity?.sessionKey === "string") sessionHeartbeats.set(activity.sessionKey, Date.now());
   if (frame.event === "sessions.changed") {
     const payload = record(frame.payload);
+    const changedSessionKey = typeof payload.sessionKey === "string" ? payload.sessionKey : typeof payload.key === "string" ? payload.key : undefined;
+    if (changedSessionKey !== undefined) sessionHeartbeats.set(changedSessionKey, Date.now());
     // O gateway aninha a sessão em payload.session (buildSessionEventSnapshot /
     // buildGatewaySessionSnapshot); campos como unread, lastReadAt, lastActivityAt,
     // lastMessagePreview e archived só existem dentro desse objeto aninhado.
@@ -320,7 +329,7 @@ gateway.on("event", (frame: GatewayEventFrame) => {
     const sessionSource = nestedSession ?? payload;
     const hasSessionData = ["active", "hasActiveRun", "model", "modelProvider", "label", "displayName", "title", "sessionId", "updatedAt", "updatedAtMs", "contextTokens", "totalTokens", "unread", "lastReadAt", "lastActivityAt", "lastMessagePreview", "archived"].some((key) => key in sessionSource);
     const normalized = hasSessionData ? guardStaleRuns(normalizeSessions({ sessions: [sessionSource] })).sessions[0] : undefined;
-    const changed = SessionChangedEventSchema.safeParse({ sessionKey: typeof payload.sessionKey === "string" ? payload.sessionKey : typeof payload.key === "string" ? payload.key : undefined, agentId: typeof payload.agentId === "string" ? payload.agentId : undefined, reason: typeof payload.reason === "string" ? payload.reason : "changed", ...(normalized ? { session: normalized } : {}) });
+    const changed = SessionChangedEventSchema.safeParse({ sessionKey: changedSessionKey, agentId: typeof payload.agentId === "string" ? payload.agentId : undefined, reason: typeof payload.reason === "string" ? payload.reason : "changed", ...(normalized ? { session: normalized } : {}) });
     if (changed.success) sse("sessions", changed.data);
   }
 });
@@ -339,8 +348,23 @@ const staleRunMs = (() => {
   const raw = Number(process.env.OPENCLAW_CONSOLE_STALE_RUN_MS);
   return Number.isFinite(raw) && raw >= 60_000 ? raw : DEFAULT_STALE_RUN_MS;
 })();
+
+// ── Heartbeat last-seen por sessão (tarefa RAIZ postdeploy-6f5b8732, 2027-01-02) ──
+// Último frame Gateway→BFF recebido POR SESSÃO. O guarda de runs fantasmas só
+// enxergava atividade persistida; uma sessão viva que recebe frames mas cujo run
+// ficou parado além da janela era falsa-positivo (#817/#822/#823). Chave =
+// sessionKey cru, igual ao normalizado via row.key/row.sessionKey.
+// Poda anti-vazamento: varredura a cada 60s remove entradas com idade > staleRunMs
+// — invariante: entrada mais velha que a janela stale é NEUTRA para o Math.max da
+// cascata (updatedAt/lastActivityAt já são mais antigos), logo a poda nunca muda a
+// decisão do guarda. Sem persistência nova.
+const sessionHeartbeats = new Map<string, number>();
+setInterval(() => {
+  const cutoff = Date.now() - staleRunMs;
+  for (const [key, seenAt] of sessionHeartbeats) if (seenAt < cutoff) sessionHeartbeats.delete(key);
+}, 60_000).unref?.();
 function guardStaleRuns<T extends { sessions: SessionsResponse["sessions"] }>(response: T): T {
-  const { sessions, rescued } = applyStaleRunGuard(response.sessions, { now: Date.now(), staleMs: staleRunMs });
+  const { sessions, rescued } = applyStaleRunGuard(response.sessions, { now: Date.now(), staleMs: staleRunMs, lastSeenOf: (key) => sessionHeartbeats.get(key) });
   for (const item of rescued) {
     app.log.warn({ ...item, idleMin: Math.round(item.idleMs / 60_000) }, "run fantasma: sessão marcada como ociosa (hasActiveRun sem atividade)");
   }
