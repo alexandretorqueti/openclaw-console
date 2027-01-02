@@ -19,10 +19,20 @@
 // dados que o próprio Gateway persiste:
 //   - `status` terminal (done|failed|killed|timeout) + `endedAt` (ou
 //     `updatedAt`) com mais de TERMINAL_RUN_GRACE_MS → run morto, sem dúvida.
-//   - `hasActiveRun` sem NENHUM sinal de vida (updatedAt/lastActivityAt) há mais
-//     de staleRunMs → run presumidamente morto (o Gateway derruba run ocioso
-//     bem antes disso; 60 min é folga larga).
+//   - `hasActiveRun` sem NENHUM sinal de vida (updatedAt/lastActivityAt/
+//     lastSeen do heartbeat WS — ver abaixo) há mais de staleRunMs → run
+//     presumivelmente morto (o Gateway derruba run ocioso bem antes disso;
+//     60 min é folga larga).
 // Sem timestamp algum o guarda NÃO opina (conservador): não inventa ociosidade.
+//
+// Heartbeat por sessão (tarefa RAIZ postdeploy-6f5b8732, 2027-01-02): a cascata
+// acima só enxergava atividade PERSISTIDA. Uma sessão viva que está recebendo
+// frames WebSocket mas cujo run ficou parado além da janela era marcada como
+// fantasma (falso-sucesso #817/#822/#823). O BFF agora registra em memória o
+// último frame recebido por sessão (`sessionHeartbeats`, index.ts) e injeta esse
+// valor como `lastSeen` opcional; uma âncora mais recente impede o falso-
+// positivo. Entrada podada quando envelhece além de staleRunMs é neutra para o
+// Math.max — a poda nunca muda a decisão.
 
 import type { Session } from "@alexandretorqueti/openclaw-console-contracts";
 
@@ -39,6 +49,12 @@ export interface StaleRunOptions {
   now?: number;
   staleMs?: number;
   terminalGraceMs?: number;
+  /**
+   * Recupera o heartbeat WS (ms epoch) de UMA sessão específica pelo key.
+   * Injetado pelo BFF lendo sessionHeartbeats; ausente = sem heartbeat (o
+   * guarda mantém a função pura/testável, sem estado externo).
+   */
+  lastSeenOf?: (key: string) => number | undefined;
 }
 
 export interface RescuedSession {
@@ -58,9 +74,13 @@ export function isTerminalSessionStatus(status: string | undefined): boolean {
   return status !== undefined && TERMINAL_SESSION_STATUSES.has(status.trim().toLowerCase());
 }
 
-/** Decide se um `hasActiveRun` é fantasma. Puro — testável sem Gateway. */
+/**
+ * Decide se um `hasActiveRun` é fantasma. Puro — testável sem Gateway.
+ * `lastSeen` (opcional) é o heartbeat WS da sessão em ms epoch: frame recente
+ * recebido pelo BFF conta como sinal de vida e entra na cascata das âncoras.
+ */
 export function resolveStaleRun(
-  session: Pick<Session, "hasActiveRun" | "status" | "updatedAt" | "lastActivityAt" | "endedAt">,
+  session: Pick<Session, "hasActiveRun" | "status" | "updatedAt" | "lastActivityAt" | "endedAt"> & { lastSeen?: number },
   options: StaleRunOptions = {},
 ): { stale: boolean; reason?: StaleRunReason; idleMs?: number } {
   if (!session.hasActiveRun) return { stale: false };
@@ -69,7 +89,11 @@ export function resolveStaleRun(
   const terminalGraceMs = options.terminalGraceMs ?? TERMINAL_RUN_GRACE_MS;
   const updatedAt = session.updatedAt ?? 0;
   const lastActivityAt = session.lastActivityAt ?? 0;
-  const lastSignal = Math.max(updatedAt, lastActivityAt);
+  // Heartbeat do gateway.on('event') — ausente quando a sessão nunca mandou
+  // frame ou já foi podada por idade > janela stale (neutra para o Math.max).
+  const lastSeen = session.lastSeen ?? 0;
+  // Cascata completa: NENHUMA âncora abaixo pode usar só updatedAt/lastActivityAt.
+  const lastSignal = Math.max(updatedAt, lastActivityAt, lastSeen);
   const endedAt = session.endedAt ?? 0;
 
   if (isTerminalSessionStatus(session.status)) {
@@ -93,9 +117,13 @@ export function resolveStaleRun(
  * `archived`. Devolve também a lista de sessões "resgatadas" para o log.
  */
 export function applyStaleRunGuard(sessions: Session[], options: StaleRunOptions = {}): GuardedSessions {
+  const { lastSeenOf } = options;
   const rescued: RescuedSession[] = [];
   const guarded = sessions.map((session) => {
-    const decision = resolveStaleRun(session, options);
+    // Injeta o heartbeat WS da sessão antes de decidir; sem lastSeenOf (ou sem
+    // entrada no Map), lastSeen fica ausente e a cascata cai em `?? 0`.
+    const withHeartbeat = lastSeenOf ? { ...session, ...(lastSeenOf(session.key) !== undefined ? { lastSeen: lastSeenOf(session.key) } : {}) } : session;
+    const decision = resolveStaleRun(withHeartbeat, options);
     if (!decision.stale) return session;
     rescued.push({
       key: session.key,
