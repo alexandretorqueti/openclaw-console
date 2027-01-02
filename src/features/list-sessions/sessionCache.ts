@@ -1,4 +1,4 @@
-// Cache local das listas de sessões por agente (IndexedDB) — fatia listar-sessoes.
+// Cache local das listas de sessões por agente (IndexedDB) — fatia list-sessions.
 // Nenhum método público lança: erros viram null/no-op + console.warn.
 import { SessionItemSchema } from './schema';
 import type { SessionItem } from './schema';
@@ -250,9 +250,9 @@ export async function patchCachedSession(
     const sessions = [...current.sessions];
     sessions[index] = { ...sessions[index], ...patch }; // merge do patch preservando a ordem do restante
     const entry: AgentSessionCacheEntry = { ...current, sessions }; // escrita parcial: mesma regra do upsert/remove — nunca re-fresca o snapshot
-    const validada = validatePayload(entry); // fail-closed: patch que invide a entry não é gravado
-    if (!validada) return false;
-    return await resolveStore().write(agentId, validada);
+    const validatedEntry = validatePayload(entry); // fail-closed: patch que invalide a entry não é gravado
+    if (!validatedEntry) return false;
+    return await resolveStore().write(agentId, validatedEntry);
   } catch (err) {
     console.warn('[session-cache] falha ao aplicar patch de sessão no cache', err);
     return false;

@@ -39,6 +39,7 @@ src/
 - **Código: 100% em inglês.** Pastas em `src/features/`, nomes de arquivos, componentes, schemas/tipos, props, funções, variáveis, chaves de estilo (CSS) e IDs de navegação usam exclusivamente termos em EN. Ex.: `list-agents/AgentSelect.tsx`, `SessionListView`, `manage-connections/ConnectionsView.tsx`.
 - **Rotas da API (`/api/*`): em inglês.** Ex.: `/api/sessions`, `/api/agents`.
 - **Textos de UI exibidos ao usuário final: PT-BR.** Labels, mensagens de erro visíveis, títulos de seções e textos de ajuda permanecem em português.
+- **Versionamento do cache IndexedDB (`list-sessions/sessionCache.ts`):** DB `openclaw-painel`, versão **2** em diante; object store ativo é **`sessions-list`** (EN). O store legado PT **`sessoes-list`** (v1) é removido automaticamente no `onupgradeneeded` do upgrade v1→v2 — perda de dados aceitável por design (cache TTL curto, ver `CACHE_TTL_MS_PADRAO`). Esse literal PT em `sessionCache.ts` é exceção documentada desta seção, mesma finalidade da regra do proxy abaixo.
 - **Exceção documentada (retrocompatibilidade do proxy):** `src/server/index.ts` e `vite.config.ts` mantêm regras de *rewrite* que mapeiam caminhos legados PT do console antigo (`/api/agentes` → `/api/agents`, `/api/sessoes` → `/api/sessions`) para não quebrar consumidores do túnel existente. Esses literais PT são contrato legado do proxy, não código novo; não renomear sem plano de migração do console antigo.
 
 ## 4. Verificação Obrigatória
